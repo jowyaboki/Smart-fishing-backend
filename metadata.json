@@ -1,0 +1,5 @@
+{
+  "name": "Smart Fishing Morocco Backend",
+  "description": "Smart Fishing Morocco Backend API service with marine forecasting, tides, hydrographic validation, encyclopedia, and AI assistant.",
+  "capabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
