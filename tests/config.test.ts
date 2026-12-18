@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import jwt from 'jsonwebtoken';
 import { loadConfig } from '../src/config';
 
 describe('Configuration Security Hardening', () => {
@@ -220,7 +221,132 @@ describe('Configuration Security Hardening', () => {
       });
     }).toThrow('Wildcard CORS_ORIGIN ("*") is prohibited in test mode');
   });
+
+  it('rejects whitespace-only JWT_SECRET in production even when raw length >= 32', () => {
+    const spacesOnly = ' '.repeat(40);
+    const tabsAndNewlines = '\t\n '.repeat(15);
+
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: spacesOnly,
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: tabsAndNewlines,
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+  });
+
+  it('rejects short JWT_SECRET padded with spaces or tabs in production', () => {
+    const spacePadded = `${' '.repeat(18)}short-secret${' '.repeat(18)}`;
+    const tabPadded = `${'\t'.repeat(16)}short-secret${'\t'.repeat(16)}`;
+    const internalSpacePadded = `short${' '.repeat(32)}key`;
+
+    for (const candidate of [spacePadded, tabPadded, internalSpacePadded]) {
+      let caughtError: Error | undefined;
+      try {
+        loadConfig({
+          NODE_ENV: 'production',
+          JWT_SECRET: candidate,
+          CORS_ORIGIN: 'https://smartfishing.ma',
+        });
+      } catch (err) {
+        caughtError = err as Error;
+      }
+
+      expect(caughtError).toBeDefined();
+      expect(caughtError?.message).toContain('JWT_SECRET must be at least 32 characters long in production');
+      expect(caughtError?.message).not.toContain(candidate.trim());
+    }
+  });
+
+  it('rejects whitespace-padded known insecure secrets in production', () => {
+    const paddedInsecure = '  supersecretkey_change_in_production  ';
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: paddedInsecure,
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET cannot use a known default or insecure development value');
+  });
+
+  it('rejects whitespace-padded weak secrets when NODE_ENV is omitted (fail-closed production)', () => {
+    expect(() => {
+      loadConfig({
+        JWT_SECRET: `${' '.repeat(20)}short${' '.repeat(20)}`,
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET must be at least 32 characters long in production');
+
+    expect(() => {
+      loadConfig({
+        JWT_SECRET: '\t'.repeat(40),
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+  });
+
+  it('normalizes valid >= 32 non-whitespace character secrets consistently for JWT signing and verification', () => {
+    const trimmedValidSecret = 'strong-production-secret-key-9876543210-morocco';
+    const paddedValidSecret = `  \t${trimmedValidSecret}\t  `;
+
+    const loaded = loadConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: paddedValidSecret,
+      CORS_ORIGIN: 'https://smartfishing.ma',
+    });
+
+    expect(loaded.jwtSecret).toBe(trimmedValidSecret);
+    expect(loaded.jwtSecret.replace(/\s+/g, '').length).toBeGreaterThanOrEqual(32);
+
+    const token = jwt.sign({ sub: 'user-1', email: 'angler@smartfishing.ma' }, loaded.jwtSecret, {
+      algorithm: 'HS256',
+    });
+    const verified = jwt.verify(token, trimmedValidSecret, { algorithms: ['HS256'] }) as {
+      sub: string;
+      email: string;
+    };
+
+    expect(verified.sub).toBe('user-1');
+    expect(verified.email).toBe('angler@smartfishing.ma');
+    expect(() => jwt.verify(token, paddedValidSecret, { algorithms: ['HS256'] })).toThrow();
+  });
+
+  it('uses fallbacks in development and test for whitespace-only secrets without logging secret values', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const devWhitespace = loadConfig({
+        NODE_ENV: 'development',
+        JWT_SECRET: '   \t   ',
+      });
+      expect(devWhitespace.jwtSecret).toBe('dev-temporary-jwt-secret-do-not-use-in-prod-32chars!');
+
+      const shortPaddedDevSecret = `${' '.repeat(25)}short-dev-sentinel${' '.repeat(25)}`;
+      const devWeak = loadConfig({
+        NODE_ENV: 'development',
+        JWT_SECRET: shortPaddedDevSecret,
+      });
+      expect(devWeak.jwtSecret).toBe('short-dev-sentinel');
+
+      for (const call of warnSpy.mock.calls) {
+        expect(call.join(' ')).not.toContain('short-dev-sentinel');
+      }
+
+      const testWhitespace = loadConfig({
+        NODE_ENV: 'test',
+        JWT_SECRET: '   \t   ',
+      });
+      expect(testWhitespace.jwtSecret).toBe('test-environment-jwt-secret-key-32chars!!');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
-
-
-

@@ -54,7 +54,14 @@ const envSchema = z
         }
         return lower as 'development' | 'test' | 'production';
       }),
-    JWT_SECRET: z.string().optional(),
+    JWT_SECRET: z
+      .string()
+      .optional()
+      .transform((val) => {
+        if (val === undefined) return undefined;
+        const trimmed = val.trim();
+        return trimmed === '' ? undefined : trimmed;
+      }),
     JWT_EXPIRES_IN: z
       .string()
       .default('7d')
@@ -83,29 +90,29 @@ const envSchema = z
     const cors = data.CORS_ORIGIN;
 
     if (isProd) {
-      if (!secret || secret.trim() === '') {
+      if (!secret) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['JWT_SECRET'],
           message: 'JWT_SECRET is mandatory in production environment',
         });
-        return;
-      }
+      } else {
+        const nonWhitespaceLength = secret.replace(/\s+/g, '').length;
+        if (secret.length < 32 || nonWhitespaceLength < 32) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['JWT_SECRET'],
+            message: 'JWT_SECRET must be at least 32 characters long in production',
+          });
+        }
 
-      if (secret.length < 32) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['JWT_SECRET'],
-          message: 'JWT_SECRET must be at least 32 characters long in production',
-        });
-      }
-
-      if (KNOWN_INSECURE_SECRETS.has(secret.trim())) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['JWT_SECRET'],
-          message: 'JWT_SECRET cannot use a known default or insecure development value',
-        });
+        if (KNOWN_INSECURE_SECRETS.has(secret)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['JWT_SECRET'],
+            message: 'JWT_SECRET cannot use a known default or insecure development value',
+          });
+        }
       }
 
       if (!cors || cors.trim() === '' || hasWildcardToken(cors)) {
@@ -125,11 +132,15 @@ const envSchema = z
       }
     } else {
       // Development mode
-      if (!secret || secret.trim() === '') {
+      if (!secret) {
         console.warn(
           '[SECURITY WARNING] JWT_SECRET is not set in development mode. Using a temporary dev secret. DO NOT USE IN PRODUCTION!'
         );
-      } else if (KNOWN_INSECURE_SECRETS.has(secret.trim()) || secret.length < 32) {
+      } else if (
+        KNOWN_INSECURE_SECRETS.has(secret) ||
+        secret.length < 32 ||
+        secret.replace(/\s+/g, '').length < 32
+      ) {
         console.warn(
           '[SECURITY WARNING] Using a weak or well-known JWT_SECRET in development mode. Please set a strong secret.'
         );
@@ -162,14 +173,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   let finalCors = data.CORS_ORIGIN;
 
   if (data.NODE_ENV === 'test') {
-    if (!finalSecret || finalSecret.trim() === '') {
+    if (!finalSecret) {
       finalSecret = 'test-environment-jwt-secret-key-32chars!!';
     }
     if (!finalCors || finalCors.trim() === '') {
       finalCors = 'http://localhost:3000';
     }
   } else if (data.NODE_ENV === 'development') {
-    if (!finalSecret || finalSecret.trim() === '') {
+    if (!finalSecret) {
       finalSecret = 'dev-temporary-jwt-secret-do-not-use-in-prod-32chars!';
     }
     if (!finalCors || finalCors.trim() === '') {
@@ -177,7 +188,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
   } else {
     // Production: JWT_SECRET and CORS_ORIGIN are strictly validated by superRefine and cannot be fallback-populated
-    if (!finalSecret || finalSecret.trim() === '') {
+    if (!finalSecret) {
       throw new Error('Configuration validation failed:\n  - JWT_SECRET: JWT_SECRET is mandatory in production environment');
     }
   }
