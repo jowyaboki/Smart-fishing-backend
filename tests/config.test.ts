@@ -184,6 +184,43 @@ describe('Configuration Security Hardening', () => {
       });
     }).toThrow('JWT_SECRET is mandatory in production environment');
   });
+
+  it('rejects mixed wildcard CORS tokens in production', () => {
+    const validSecret = 'strong-production-secret-key-9876543210-morocco';
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: validSecret,
+        CORS_ORIGIN: 'https://app.example.com,*',
+      });
+    }).toThrow('Unrestricted wildcard CORS_ORIGIN ("*") is prohibited in production');
+
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: validSecret,
+        CORS_ORIGIN: '*,https://app.example.com',
+      });
+    }).toThrow('Unrestricted wildcard CORS_ORIGIN ("*") is prohibited in production');
+
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: validSecret,
+        CORS_ORIGIN: 'https://app.example.com, * ',
+      });
+    }).toThrow('Unrestricted wildcard CORS_ORIGIN ("*") is prohibited in production');
+  });
+
+  it('rejects mixed wildcard CORS tokens in test mode', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'test',
+        CORS_ORIGIN: 'http://localhost:3000,*',
+      });
+    }).toThrow('Wildcard CORS_ORIGIN ("*") is prohibited in test mode');
+  });
 });
+
 
 

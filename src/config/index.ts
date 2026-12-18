@@ -15,6 +15,12 @@ const KNOWN_INSECURE_SECRETS = new Set([
   'replace_with_a_secure_random_32_chars_secret_in_production',
 ]);
 
+function hasWildcardToken(corsValue: string | undefined): boolean {
+  if (!corsValue) return false;
+  const tokens = corsValue.split(',').map((t) => t.trim());
+  return tokens.includes('*');
+}
+
 const envSchema = z
   .object({
     PORT: z
@@ -73,7 +79,6 @@ const envSchema = z
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
     const isTest = data.NODE_ENV === 'test';
-    const isDev = data.NODE_ENV === 'development';
     const secret = data.JWT_SECRET;
     const cors = data.CORS_ORIGIN;
 
@@ -103,7 +108,7 @@ const envSchema = z
         });
       }
 
-      if (!cors || cors.trim() === '' || cors.trim() === '*') {
+      if (!cors || cors.trim() === '' || hasWildcardToken(cors)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['CORS_ORIGIN'],
@@ -111,7 +116,7 @@ const envSchema = z
         });
       }
     } else if (isTest) {
-      if (cors && cors.trim() === '*') {
+      if (hasWildcardToken(cors)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['CORS_ORIGIN'],

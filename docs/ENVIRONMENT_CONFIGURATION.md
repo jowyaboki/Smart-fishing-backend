@@ -14,7 +14,7 @@ Ce document décrit toutes les variables d'environnement prises en charge par le
 | `JWT_EXPIRES_IN` | Chaîne (durée ms/zeit) | `7d` | Non | Durée de validité des tokens JWT générés (ex: `7d`, `24h`, `15m`). |
 | `DATABASE_PATH` | Chaîne (chemin fichier) | `smart_fishing.db` | Non | Chemin vers le fichier de base de données SQLite. |
 | `GEMINI_API_KEY` | Chaîne | *(vide)* | Non | Clé API Google Gemini pour les fonctionnalités de conseil assisté par IA. |
-| `CORS_ORIGIN` | Chaîne | `*` (dev uniquement) | **OUI (en prod)** | Origines autorisées pour les requêtes web cross-origin (séparées par une virgule si multiples). En production, le wildcard `*` est interdit. Les requêtes natives Android (sans header Origin) sont toujours autorisées. |
+| `CORS_ORIGIN` | Chaîne | `*` (dev) / `http://localhost:3000` (test) | **OUI (en prod)** | Origines autorisées pour les requêtes web cross-origin (séparées par une virgule). Le token wildcard `*` (isolé ou combiné dans une liste) est strictement interdit en production et en mode test. Les requêtes natives Android sans header Origin restent permises. |
 | `TRUST_PROXY` | Booléen / Entier / Chaîne | `false` | Selon infra | Configuration de `trust proxy` d'Express (ex: `true`, `1`, ou plage IP). À activer impérativement lorsque le serveur est placé derrière Nginx, Cloudflare ou un load balancer. |
 
 ---
