@@ -1,0 +1,386 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import request from 'supertest';
+import Database, { Database as DatabaseType } from 'better-sqlite3';
+import jwt from 'jsonwebtoken';
+import { createApp } from '../src/app';
+import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
+import { HydrographicService } from '../src/services/hydrographicService';
+import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { HYDROGRAPHIC_VALIDATION_RATE_LIMIT_MAX } from '../src/middlewares/rateLimiter';
+import { config } from '../src/config';
+
+describe('Hydrographic Validation Execution Protection (P2.12)', () => {
+  let app: any;
+  let db: DatabaseType;
+
+  async function registerUser(tag: string): Promise<{ userId: string; token: string }> {
+    const res = await request(app).post('/api/v1/auth/register').send({
+      email: `hydro-${tag}-${Math.random().toString(36).slice(2)}@morocco.ma`,
+      password: 'strongPassword123',
+      name: `Hydro Tester ${tag}`,
+    });
+    expect(res.status).toBe(201);
+    return { userId: res.body.user.id, token: res.body.token };
+  }
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    setDatabaseForTesting(db);
+    new HydrographicRepository(db);
+    app = createApp();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    closeDatabase();
+  });
+
+  describe('1. Authentication enforcement on POST /validate', () => {
+    it('rejects unauthenticated POST /api/v1/hydrographic/stations/:stationId/validate with 401 and does not execute validation', async () => {
+      const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .send({});
+
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('Unauthorized: missing or invalid authorization header');
+      expect(res.body.stack).toBeUndefined();
+      expect(spy).not.toHaveBeenCalled();
+
+      const countRow = db.prepare('SELECT COUNT(*) as count FROM tide_validation_runs').get() as {
+        count: number;
+      };
+      expect(countRow.count).toBe(0);
+    });
+
+    it('rejects invalid, expired, or alg=none JWT tokens with 401 without leaking internals', async () => {
+      const malformedRes = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', 'Bearer not.a.valid.jwt')
+        .send({});
+      expect(malformedRes.status).toBe(401);
+      expect(malformedRes.body.error).toBe('Unauthorized: invalid or expired token');
+      expect(malformedRes.body.stack).toBeUndefined();
+
+      const expiredToken = jwt.sign(
+        { sub: 'expired-user', email: 'expired@morocco.ma' },
+        config.jwtSecret,
+        { algorithm: 'HS256', expiresIn: '-5s' }
+      );
+      const expiredRes = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${expiredToken}`)
+        .send({});
+      expect(expiredRes.status).toBe(401);
+      expect(expiredRes.body.error).toBe('Unauthorized: token has expired');
+
+      const noneToken = jwt.sign(
+        { sub: 'none-user', email: 'none@morocco.ma' },
+        '',
+        { algorithm: 'none' }
+      );
+      const noneRes = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${noneToken}`)
+        .send({});
+      expect(noneRes.status).toBe(401);
+      expect(noneRes.body.error).toBe('Unauthorized: invalid or expired token');
+    });
+  });
+
+  describe('2. Authenticated execution & hydrographic invariants', () => {
+    it('allows authenticated POST /validate with valid UTC bounds and preserves NOT_VERIFIED and isCalibrationEnabled=false', async () => {
+      const { token } = await registerUser('valid-exec');
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          startDateUtc: '2026-11-01T00:00:00Z',
+          endDateUtc: '2026-11-10T00:00:00Z',
+          allowMarginalData: false,
+          // Attempt to tamper with locked invariants via extra body fields
+          isCalibrationEnabled: true,
+          status: 'EMPIRICALLY_VALIDATED',
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.id).toBeDefined();
+      expect(res.body.stationId).toBe('casablanca-port');
+      expect(res.body.status).toBe('NOT_VERIFIED');
+      expect(res.body.isCalibrationEnabled).toBe(false);
+      expect(res.body.periodStartUtc).toBe('2026-11-01T00:00:00Z');
+      expect(res.body.periodEndUtc).toBe('2026-11-10T00:00:00Z');
+    });
+
+    it('preserves existing behavior when startDateUtc and endDateUtc are omitted and enforces simulated data exclusion invariant', async () => {
+      const { token } = await registerUser('omitted-dates');
+
+      // Insert a simulated observation to verify it is excluded and never treated as real observation
+      db.prepare(`
+        INSERT INTO hydrographic_observations (
+          id, station_id, timestamp_utc, water_level_meters, vertical_datum,
+          raw_value, raw_unit, quality_tier, data_status, provenance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        'sim-obs-1',
+        'casablanca-port',
+        '2026-11-08T12:00:00Z',
+        2.1,
+        'ZH',
+        2.1,
+        'm',
+        'simulated',
+        'prediction',
+        JSON.stringify({
+          provider: 'SimulatedTideProvider',
+          retrievedAt: '2026-11-08T12:00:00Z',
+          quality: 'simulated',
+          status: 'prediction',
+          coordinates: { latitude: 33.6, longitude: -7.6 },
+          units: { waterLevel: 'm', rawUnit: 'm' },
+          isSimulatedFallback: true,
+        })
+      );
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({});
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('NOT_VERIFIED');
+      expect(res.body.isCalibrationEnabled).toBe(false);
+      expect(res.body.suitability.observationCount).toBe(0);
+      expect(res.body.excludedCount).toBe(1);
+      expect(res.body.exclusionReasons.INVALID_PROVENANCE).toBe(1);
+    });
+  });
+
+  describe('3. Dedicated rate limiting on POST /validate', () => {
+    it('enforces the dedicated validation rate limit deterministically with 429 and isolates users', async () => {
+      const user1 = await registerUser('rate-limit-u1');
+      const user2 = await registerUser('rate-limit-u2');
+
+      for (let i = 0; i < HYDROGRAPHIC_VALIDATION_RATE_LIMIT_MAX; i++) {
+        const res = await request(app)
+          .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+          .set('Authorization', `Bearer ${user1.token}`)
+          .send({});
+        expect(res.status).toBe(200);
+        expect(res.headers['ratelimit-limit']).toBe(String(HYDROGRAPHIC_VALIDATION_RATE_LIMIT_MAX));
+      }
+
+      const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
+
+      const blockedRes = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${user1.token}`)
+        .send({});
+
+      expect(blockedRes.status).toBe(429);
+      expect(blockedRes.body.error).toBe(
+        'Too many hydrographic validation requests. Please try again later.'
+      );
+      expect(blockedRes.body.stack).toBeUndefined();
+      expect(spy).not.toHaveBeenCalled();
+
+      // Another authenticated user retains their own independent validation quota
+      const user2Res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${user2.token}`)
+        .send({});
+      expect(user2Res.status).toBe(200);
+    });
+  });
+
+  describe('4. Strict UTC date and workload period validation', () => {
+    it('rejects malformed, non-UTC, or invalid calendar dates with 400 before running validation', async () => {
+      const { token } = await registerUser('invalid-dates');
+      const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
+
+      const invalidPayloads = [
+        { startDateUtc: 'not-a-date', endDateUtc: '2026-11-10T00:00:00Z' },
+        { startDateUtc: '2026-11-01', endDateUtc: '2026-11-10T00:00:00Z' },
+        { startDateUtc: '2026-11-01T00:00:00+01:00', endDateUtc: '2026-11-10T00:00:00Z' },
+        { startDateUtc: '2026-11-01T00:00:00', endDateUtc: '2026-11-10T00:00:00Z' },
+        { startDateUtc: '2026-02-30T00:00:00Z', endDateUtc: '2026-03-01T00:00:00Z' },
+        { startDateUtc: '2026-11-01T00:00:00Z', endDateUtc: '2026-11-10T25:00:00Z' },
+        { startDateUtc: '' },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const res = await request(app)
+          .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+          .set('Authorization', `Bearer ${token}`)
+          .send(payload);
+
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+        expect(Array.isArray(res.body.details)).toBe(true);
+        expect(res.body.stack).toBeUndefined();
+      }
+
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('rejects startDateUtc > endDateUtc with 400 before running validation', async () => {
+      const { token } = await registerUser('reversed-bounds');
+      const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          startDateUtc: '2026-11-10T00:00:01Z',
+          endDateUtc: '2026-11-10T00:00:00Z',
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Validation failed');
+      expect(res.body.details).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            field: 'startDateUtc',
+            message: 'startDateUtc must not be later than endDateUtc',
+          }),
+        ])
+      );
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('rejects excessive period exceeding 50,000 points with 400 BEFORE launching calculation or DB persistence', async () => {
+      const { token } = await registerUser('excessive-period');
+      const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
+
+      // 50,000 points at 10-min resolution = 49,999 * 10 min; 50,000 * 10 min = 50,001 points (exceeds 50,000)
+      const startMs = new Date('2026-01-01T00:00:00Z').getTime();
+      const exceededEndUtc = new Date(startMs + 50000 * 10 * 60 * 1000).toISOString();
+
+      const resExceeded = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          startDateUtc: '2026-01-01T00:00:00Z',
+          endDateUtc: exceededEndUtc,
+        });
+
+      expect(resExceeded.status).toBe(400);
+      expect(resExceeded.body.error).toBe('Validation failed');
+      expect(resExceeded.body.details).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            field: 'endDateUtc',
+            message: 'Validation period exceeds maximum allowed workload of 50000 prediction points',
+          }),
+        ])
+      );
+      expect(spy).not.toHaveBeenCalled();
+
+      // Exact boundary 50,000 points (49,999 * 10 min) is permitted
+      const permittedEndUtc = new Date(startMs + 49999 * 10 * 60 * 1000).toISOString();
+      const resPermitted = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          startDateUtc: '2026-01-01T00:00:00Z',
+          endDateUtc: permittedEndUtc,
+        });
+      expect(resPermitted.status).toBe(200);
+      expect(resPermitted.body.status).toBe('NOT_VERIFIED');
+      expect(resPermitted.body.isCalibrationEnabled).toBe(false);
+    });
+  });
+
+  describe('5. Public GET hydrographic endpoints remain accessible without authentication', () => {
+    it('keeps GET stations, station detail, quality, and historical validations public', async () => {
+      // Seed one validation run using an authenticated user
+      const { token } = await registerUser('public-get-seed');
+      const validateRes = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({});
+      expect(validateRes.status).toBe(200);
+      const runId = validateRes.body.id;
+
+      // Verify all GET endpoints work without Authorization header
+      const stationsRes = await request(app).get('/api/v1/hydrographic/stations');
+      expect(stationsRes.status).toBe(200);
+      expect(stationsRes.body.count).toBe(5);
+
+      const stationDetailRes = await request(app).get(
+        '/api/v1/hydrographic/stations/casablanca-port'
+      );
+      expect(stationDetailRes.status).toBe(200);
+      expect(stationDetailRes.body.id).toBe('casablanca-port');
+
+      const qualityRes = await request(app).get(
+        '/api/v1/hydrographic/stations/casablanca-port/quality'
+      );
+      expect(qualityRes.status).toBe(200);
+      expect(qualityRes.body.stationId).toBe('casablanca-port');
+      expect(qualityRes.body.calibrationReadiness.isCalibrationEnabled).toBe(false);
+
+      const listRunsRes = await request(app).get(
+        '/api/v1/hydrographic/stations/casablanca-port/validations'
+      );
+      expect(listRunsRes.status).toBe(200);
+      expect(listRunsRes.body.count).toBe(1);
+      expect(listRunsRes.body.runs[0].id).toBe(runId);
+
+      const singleRunRes = await request(app).get(`/api/v1/hydrographic/validations/${runId}`);
+      expect(singleRunRes.status).toBe(200);
+      expect(singleRunRes.body.id).toBe(runId);
+      expect(singleRunRes.body.status).toBe('NOT_VERIFIED');
+      expect(singleRunRes.body.isCalibrationEnabled).toBe(false);
+    });
+  });
+
+  describe('6. Safe error handling without internal leakage', () => {
+    it('returns sanitized 400 error if service rejects single-bound workload and never leaks stack traces', async () => {
+      const { token } = await registerUser('safe-errors');
+
+      // Insert an observation in 2026, then pass only startDateUtc far in the past (> 50,000 points)
+      db.prepare(`
+        INSERT INTO hydrographic_observations (
+          id, station_id, timestamp_utc, water_level_meters, vertical_datum,
+          raw_value, raw_unit, quality_tier, data_status, provenance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        'obs-2026-anchor',
+        'casablanca-port',
+        '2026-11-08T12:00:00Z',
+        2.1,
+        'ZH',
+        2.1,
+        'm',
+        'observed',
+        'observation',
+        JSON.stringify({
+          provider: 'ANP',
+          retrievedAt: '2026-11-08T12:05:00Z',
+          quality: 'observed',
+          status: 'observation',
+          coordinates: { latitude: 33.6, longitude: -7.6 },
+          units: { waterLevel: 'm', rawUnit: 'm' },
+          isSimulatedFallback: false,
+        })
+      );
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          startDateUtc: '2020-01-01T00:00:00Z',
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      expect(JSON.stringify(res.body)).not.toContain('EmpiricalValidationEngine');
+      expect(JSON.stringify(res.body)).not.toContain('src/');
+      expect(res.body.stack).toBeUndefined();
+    });
+  });
+});

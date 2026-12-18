@@ -2,18 +2,54 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { HydrographicService } from '../services/hydrographicService';
 import { validateQuery, validateBody } from '../middlewares/validationMiddleware';
+import { authMiddleware } from '../middlewares/authMiddleware';
+import { hydrographicValidationRateLimiter } from '../middlewares/rateLimiter';
+import { isValidCalendarUtcIso } from '../services/hydrographic/validationStatistics';
 
 const router = Router();
+
+const DEFAULT_PREDICTION_RESOLUTION_MINUTES = 10;
+const MAX_PREDICTION_POINTS = 50000;
 
 function getHydroService(): HydrographicService {
   return new HydrographicService();
 }
 
-const validateTideSchema = z.object({
-  startDateUtc: z.string().optional(),
-  endDateUtc: z.string().optional(),
-  allowMarginalData: z.boolean().optional(),
+const utcIsoDateSchema = z.string().refine((val) => isValidCalendarUtcIso(val), {
+  message: 'Timestamp must be a valid ISO 8601 UTC string ending in Z (e.g. 2026-11-08T00:00:00Z)',
 });
+
+const validateTideSchema = z
+  .object({
+    startDateUtc: utcIsoDateSchema.optional(),
+    endDateUtc: utcIsoDateSchema.optional(),
+    allowMarginalData: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.startDateUtc !== undefined && data.endDateUtc !== undefined) {
+      const startMs = new Date(data.startDateUtc).getTime();
+      const endMs = new Date(data.endDateUtc).getTime();
+
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['startDateUtc'],
+          message: 'startDateUtc must not be later than endDateUtc',
+        });
+        return;
+      }
+
+      const stepMs = DEFAULT_PREDICTION_RESOLUTION_MINUTES * 60 * 1000;
+      const estimatedPoints = Math.floor((endMs - startMs) / stepMs) + 1;
+      if (!Number.isFinite(estimatedPoints) || estimatedPoints > MAX_PREDICTION_POINTS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['endDateUtc'],
+          message: `Validation period exceeds maximum allowed workload of ${MAX_PREDICTION_POINTS} prediction points`,
+        });
+      }
+    }
+  });
 
 const listValidationsSchema = z.object({
   limit: z.coerce.number().min(1).max(100).optional(),
@@ -63,10 +99,12 @@ router.get('/stations/:stationId/quality', (req: Request, res: Response, next: N
 
 /**
  * POST /api/v1/hydrographic/stations/:stationId/validate
- * Run empirical validation for station
+ * Run empirical validation for station (authenticated & rate-limited)
  */
 router.post(
   '/stations/:stationId/validate',
+  authMiddleware,
+  hydrographicValidationRateLimiter,
   validateBody(validateTideSchema),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -82,8 +120,15 @@ router.post(
 
       res.status(200).json(result);
     } catch (err: any) {
-      if (err.message && err.message.includes('Station not found')) {
+      if (err?.message && err.message.includes('Station not found')) {
         return res.status(404).json({ error: err.message });
+      }
+      if (
+        err?.message &&
+        (err.message.includes('Excessive prediction workload') ||
+          err.message.includes('Invalid prediction period bounds'))
+      ) {
+        return res.status(400).json({ error: 'Invalid validation period or excessive workload' });
       }
       next(err);
     }

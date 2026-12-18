@@ -1566,11 +1566,19 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
 
   describe('Hydrographic & Validation API Integration Endpoints', () => {
     let app: any;
+    let authToken: string;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       const testDb = new Database(':memory:');
       setDatabaseForTesting(testDb);
       app = createApp();
+
+      const authRes = await request(app).post('/api/v1/auth/register').send({
+        email: `hydro-tester-${Math.random().toString(36).slice(2)}@morocco.ma`,
+        password: 'securePassword123',
+        name: 'Hydrographic Tester',
+      });
+      authToken = authRes.body.token;
     });
 
     afterEach(() => {
@@ -1601,6 +1609,7 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
     it('POST /api/v1/hydrographic/stations/:stationId/validate runs empirical validation and stores run', async () => {
       const res = await request(app)
         .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${authToken}`)
         .send({});
 
       expect(res.status).toBe(200);
@@ -1629,6 +1638,7 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
     it('POST /api/v1/hydrographic/stations/:stationId/validate returns 404 for unknown station', async () => {
       const res = await request(app)
         .post('/api/v1/hydrographic/stations/unknown-port/validate')
+        .set('Authorization', `Bearer ${authToken}`)
         .send({});
 
       expect(res.status).toBe(404);

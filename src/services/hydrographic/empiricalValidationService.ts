@@ -321,6 +321,24 @@ export class EmpiricalValidationEngine {
       if (!periodStartUtc) periodStartUtc = validPairs[0].timestampUtc;
       if (!periodEndUtc) periodEndUtc = validPairs[validPairs.length - 1].timestampUtc;
 
+      // Enforce period bounds and max workload BEFORE evaluateSuitability iterates hourly slots
+      const preCheckStartMs = new Date(periodStartUtc).getTime();
+      const preCheckEndMs = new Date(periodEndUtc).getTime();
+      if (!Number.isFinite(preCheckStartMs) || !Number.isFinite(preCheckEndMs) || preCheckStartMs > preCheckEndMs) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Invalid prediction period bounds: startMs (${preCheckStartMs}) must be <= endMs (${preCheckEndMs})`
+        );
+      }
+
+      const preCheckStepMs = predictionResolutionMinutes * 60 * 1000;
+      const preCheckEstimatedPoints = Math.floor((preCheckEndMs - preCheckStartMs) / preCheckStepMs) + 1;
+      const MAX_PREDICTION_POINTS = 50000;
+      if (!Number.isFinite(preCheckEstimatedPoints) || preCheckEstimatedPoints > MAX_PREDICTION_POINTS) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Excessive prediction workload: ${preCheckEstimatedPoints} points exceeds safe limit of ${MAX_PREDICTION_POINTS}`
+        );
+      }
+
       // Actual observation timespan is between first and last valid observation
       const firstObsMs = new Date(validPairs[0].timestampUtc).getTime();
       const lastObsMs = new Date(validPairs[validPairs.length - 1].timestampUtc).getTime();
