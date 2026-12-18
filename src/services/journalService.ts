@@ -27,6 +27,10 @@ export interface CreateCatchDTO {
 
 export class JournalService {
   public static createSession(userId: string, data: CreateSessionDTO): FishingSession {
+    if (!userId || typeof userId !== 'string' || userId.trim() === '') {
+      throw new Error('Authenticated user ID is required');
+    }
+
     const db = getDatabase();
     const id = randomUUID();
     const createdAt = new Date().toISOString();
@@ -47,7 +51,7 @@ export class JournalService {
       data.longitude,
       data.startTime,
       data.endTime || null,
-      data.waterTemperature || null,
+      data.waterTemperature ?? null,
       data.notes || null,
       createdAt
     );
@@ -68,6 +72,10 @@ export class JournalService {
   }
 
   public static getSessions(userId: string): FishingSession[] {
+    if (!userId || typeof userId !== 'string' || userId.trim() === '') {
+      return [];
+    }
+
     const db = getDatabase();
     const rows = db
       .prepare('SELECT * FROM fishing_sessions WHERE user_id = ? ORDER BY start_time DESC')
@@ -89,6 +97,17 @@ export class JournalService {
   }
 
   public static getSessionById(userId: string, sessionId: string): (FishingSession & { catches: CatchRecord[] }) | null {
+    if (
+      !userId ||
+      typeof userId !== 'string' ||
+      userId.trim() === '' ||
+      !sessionId ||
+      typeof sessionId !== 'string' ||
+      sessionId.trim() === ''
+    ) {
+      return null;
+    }
+
     const db = getDatabase();
     const session = db
       .prepare('SELECT * FROM fishing_sessions WHERE id = ? AND user_id = ?')
@@ -96,9 +115,10 @@ export class JournalService {
 
     if (!session) return null;
 
+    // Enforce user_id isolation on catch_records as well as session ownership
     const catches = db
-      .prepare('SELECT * FROM catch_records WHERE session_id = ? ORDER BY caught_at ASC')
-      .all(sessionId) as any[];
+      .prepare('SELECT * FROM catch_records WHERE session_id = ? AND user_id = ? ORDER BY caught_at ASC')
+      .all(sessionId, userId) as any[];
 
     return {
       id: session.id,
@@ -130,6 +150,10 @@ export class JournalService {
   }
 
   public static addCatch(userId: string, data: CreateCatchDTO): CatchRecord {
+    if (!userId || typeof userId !== 'string' || userId.trim() === '') {
+      throw new Error('Authenticated user ID is required');
+    }
+
     const db = getDatabase();
     // Validate session ownership
     const session = db
@@ -156,10 +180,10 @@ export class JournalService {
       data.sessionId,
       userId,
       data.speciesName,
-      data.weightKg || null,
-      data.lengthCm || null,
+      data.weightKg ?? null,
+      data.lengthCm ?? null,
       data.baitUsed || null,
-      data.depthMeters || null,
+      data.depthMeters ?? null,
       caughtAt,
       data.notes || null,
       data.photoUrl || null,
@@ -183,6 +207,10 @@ export class JournalService {
   }
 
   public static getCatches(userId: string): CatchRecord[] {
+    if (!userId || typeof userId !== 'string' || userId.trim() === '') {
+      return [];
+    }
+
     const db = getDatabase();
     const rows = db
       .prepare('SELECT * FROM catch_records WHERE user_id = ? ORDER BY caught_at DESC')
