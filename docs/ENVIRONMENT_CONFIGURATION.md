@@ -86,11 +86,11 @@ Avant tout déploiement en production, générez un secret cryptographique robus
 openssl rand -base64 32
 ```
 
-Exemple de configuration `.env` de production complète :
+Exemple de configuration `.env` de production complète (notez que `JWT_SECRET` doit impérativement être configuré avec une clé unique d'au moins 32 caractères, faute de quoi le démarrage de l'application sera refusé) :
 ```dotenv
 PORT=3000
 NODE_ENV=production
-JWT_SECRET=replace_with_a_secure_random_32_chars_secret_in_production
+JWT_SECRET=
 JWT_EXPIRES_IN=7d
 DATABASE_PATH=/var/data/smart_fishing.db
 GEMINI_API_KEY=your_gemini_api_key_here
