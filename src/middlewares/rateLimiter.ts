@@ -71,6 +71,7 @@ export const hydrographicValidationRateLimiter = createHydrographicValidationRat
 
 export const AI_ASSISTANT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 export const AI_ASSISTANT_RATE_LIMIT_MAX = 10; // 10 requests per IP per 15-minute window
+export const AI_ASSISTANT_UNKNOWN_IP_KEY = 'ai-assistant:unknown-ip';
 
 export function createAiAssistantRateLimiter(options?: {
   windowMs?: number;
@@ -86,8 +87,21 @@ export function createAiAssistantRateLimiter(options?: {
     max,
     standardHeaders: true,
     legacyHeaders: false,
-    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
-    keyGenerator: (req: Request) => ipKeyGenerator(req.ip || req.socket?.remoteAddress || '127.0.0.1'),
+    validate: { xForwardedForHeader: false },
+    keyGenerator: (req: Request) => {
+      const rawIp =
+        typeof req.ip === 'string' && req.ip.trim() !== ''
+          ? req.ip.trim()
+          : typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.trim() !== ''
+            ? req.socket.remoteAddress.trim()
+            : undefined;
+
+      if (!rawIp) {
+        return AI_ASSISTANT_UNKNOWN_IP_KEY;
+      }
+
+      return ipKeyGenerator(rawIp);
+    },
     message: {
       error: 'Too many AI fishing assistant requests from this IP, please try again after 15 minutes',
     },

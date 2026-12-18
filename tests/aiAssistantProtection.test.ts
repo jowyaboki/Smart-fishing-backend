@@ -8,6 +8,8 @@ import { aiAdvisorSchema, createAiRouter } from '../src/routes/aiRoutes';
 import {
   AI_ASSISTANT_RATE_LIMIT_MAX,
   AI_ASSISTANT_RATE_LIMIT_WINDOW_MS,
+  AI_ASSISTANT_UNKNOWN_IP_KEY,
+  aiAssistantRateLimiter,
   createAiAssistantRateLimiter,
 } from '../src/middlewares/rateLimiter';
 import { AiAssistantService } from '../src/services/aiAssistantService';
@@ -22,14 +24,21 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
   describe('Production createApp() rate limit & anonymous Android compatibility', () => {
     let app: express.Express;
 
-    beforeEach(() => {
+    const resetProductionSingletonForLocalhost = async () => {
+      await Promise.resolve(aiAssistantRateLimiter.resetKey('127.0.0.1'));
+      await Promise.resolve(aiAssistantRateLimiter.resetKey('::1'));
+    };
+
+    beforeEach(async () => {
+      await resetProductionSingletonForLocalhost();
       const db = new Database(':memory:');
       setDatabaseForTesting(db);
       app = createApp();
     });
 
-    afterEach(() => {
+    afterEach(async () => {
       closeDatabase();
+      await resetProductionSingletonForLocalhost();
     });
 
     it('accepts valid anonymous requests below the 10-request limit and returns HTTP 429 once exceeded', async () => {
@@ -67,6 +76,23 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         error: 'Too many AI fishing assistant requests from this IP, please try again after 15 minutes',
       });
       expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('starts with an isolated quota across createApp() tests regardless of execution order', async () => {
+      const res = await request(app)
+        .post('/api/v1/ai/fishing-assistant')
+        .send({
+          query: 'Tactics for Dorade Royale in Agadir',
+          context: {
+            location: { latitude: 30.42, longitude: -9.6, name: 'Agadir' },
+            targetSpecies: 'Dorade Royale',
+          },
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(AI_ASSISTANT_RATE_LIMIT_MAX));
+      expect(res.headers['ratelimit-remaining']).toBe(String(AI_ASSISTANT_RATE_LIMIT_MAX - 1));
+      expect(res.body.source).toBe('rule_engine');
     });
   });
 
@@ -149,6 +175,73 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         .send({ query: 'Valid query three' });
       expect(r3.status).toBe(429);
     });
+
+    it('uses a distinct deterministic bucket when client IP is absent without sharing localhost quota', async () => {
+      expect(AI_ASSISTANT_UNKNOWN_IP_KEY).not.toBe('127.0.0.1');
+
+      const createMissingIpTestApp = (max: number) => {
+        const testApp = express();
+        testApp.use(express.json());
+        testApp.use((req, _res, next) => {
+          if (req.headers['x-simulate-missing-ip'] === '1') {
+            Object.defineProperty(req, 'ip', { value: undefined, configurable: true });
+            Object.defineProperty(req, 'socket', {
+              value: { remoteAddress: undefined },
+              configurable: true,
+            });
+          }
+          next();
+        });
+        testApp.use('/api/v1/ai', createAiRouter(createAiAssistantRateLimiter({ max })));
+        testApp.use(errorHandler);
+        return testApp;
+      };
+
+      const appA = createMissingIpTestApp(2);
+
+      // Missing-IP requests still get rate limited under their own deterministic bucket
+      const missing1 = await request(appA)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('x-simulate-missing-ip', '1')
+        .send({ query: 'Missing IP query 1' });
+      expect(missing1.status).toBe(200);
+
+      const missing2 = await request(appA)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('x-simulate-missing-ip', '1')
+        .send({ query: 'Missing IP query 2' });
+      expect(missing2.status).toBe(200);
+
+      const missingBlocked = await request(appA)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('x-simulate-missing-ip', '1')
+        .send({ query: 'Missing IP query 3' });
+      expect(missingBlocked.status).toBe(429);
+
+      // Localhost bucket remains unaffected by exhausted missing-IP bucket
+      const localhostAllowed = await request(appA)
+        .post('/api/v1/ai/fishing-assistant')
+        .send({ query: 'Localhost query after missing IP exhaustion' });
+      expect(localhostAllowed.status).toBe(200);
+
+      // Conversely, exhausting localhost does not exhaust the missing-IP bucket
+      const appB = createMissingIpTestApp(1);
+      const localOk = await request(appB)
+        .post('/api/v1/ai/fishing-assistant')
+        .send({ query: 'Localhost query 1' });
+      expect(localOk.status).toBe(200);
+
+      const localBlocked = await request(appB)
+        .post('/api/v1/ai/fishing-assistant')
+        .send({ query: 'Localhost query 2' });
+      expect(localBlocked.status).toBe(429);
+
+      const missingStillAllowed = await request(appB)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('x-simulate-missing-ip', '1')
+        .send({ query: 'Missing IP still allowed' });
+      expect(missingStillAllowed.status).toBe(200);
+    });
   });
 
   describe('Zod payload validation & AI service non-invocation guard', () => {
@@ -161,28 +254,26 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
       isolatedApp.use(errorHandler);
     });
 
-    it('rejects query below 2 characters or above 2,000 characters without invoking AiAssistantService', async () => {
+    it('trims query and rejects empty, whitespace-only, short (<2), and oversized (>2000) queries without invoking AiAssistantService', async () => {
       const spy = vi.spyOn(AiAssistantService, 'askAdvisor');
 
-      const emptyRes = await request(isolatedApp)
-        .post('/api/v1/ai/fishing-assistant')
-        .send({ query: '' });
-      expect(emptyRes.status).toBe(400);
-      expect(emptyRes.body.error).toBe('Validation failed');
-
-      const shortRes = await request(isolatedApp)
-        .post('/api/v1/ai/fishing-assistant')
-        .send({ query: 'a' });
-      expect(shortRes.status).toBe(400);
-      expect(shortRes.body.error).toBe('Validation failed');
-
-      const oversizedRes = await request(isolatedApp)
-        .post('/api/v1/ai/fishing-assistant')
-        .send({ query: 'q'.repeat(2001) });
-      expect(oversizedRes.status).toBe(400);
-      expect(oversizedRes.body.error).toBe('Validation failed');
+      const rejectedQueries = ['', ' ', '     ', ' a ', 'q'.repeat(2001)];
+      for (const badQuery of rejectedQueries) {
+        const res = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send({ query: badQuery });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+      }
 
       expect(spy).not.toHaveBeenCalled();
+
+      // Whitespace around a valid query is trimmed before reaching the service
+      const paddedRes = await request(isolatedApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .send({ query: '  ok  ' });
+      expect(paddedRes.status).toBe(200);
+      expect(spy).toHaveBeenCalledWith({ query: 'ok' });
 
       // Exact boundary lengths (2 and 2000) are accepted
       const minBoundaryRes = await request(isolatedApp)
@@ -194,6 +285,62 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         .post('/api/v1/ai/fishing-assistant')
         .send({ query: 'q'.repeat(2000) });
       expect(maxBoundaryRes.status).toBe(200);
+    });
+
+    it('rejects unexpected properties at root, context, and location via strict Zod schemas while accepting valid Android payloads', async () => {
+      const spy = vi.spyOn(AiAssistantService, 'askAdvisor');
+
+      const unexpectedPropertyPayloads = [
+        {
+          query: 'Best bait for Loubina?',
+          unexpectedRootField: 'should-fail',
+        },
+        {
+          query: 'Best bait for Loubina?',
+          context: {
+            targetSpecies: 'Loubina',
+            unexpectedContextField: 'should-fail',
+          },
+        },
+        {
+          query: 'Best bait for Loubina?',
+          context: {
+            location: {
+              latitude: 33.58,
+              longitude: -7.61,
+              name: 'Casablanca',
+              unexpectedLocationField: 42,
+            },
+          },
+        },
+      ];
+
+      for (const payload of unexpectedPropertyPayloads) {
+        const res = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send(payload);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+      }
+
+      expect(spy).not.toHaveBeenCalled();
+
+      const validAndroidPayload = {
+        query: 'Best rig for Loubina in Casablanca?',
+        context: {
+          location: { latitude: 33.58, longitude: -7.61, name: 'Casablanca' },
+          targetSpecies: 'European Seabass',
+          tide: 'Rising',
+          weather: 'Light onshore breeze',
+        },
+      };
+
+      const validRes = await request(isolatedApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .send(validAndroidPayload);
+      expect(validRes.status).toBe(200);
+      expect(validRes.body.source).toBe('rule_engine');
+      expect(spy).toHaveBeenCalledWith(validAndroidPayload);
     });
 
     it('rejects NaN, Infinity, -Infinity, and out-of-range coordinates without invoking AiAssistantService', async () => {
@@ -357,6 +504,52 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         expect(Array.isArray(fallbackRes.body.tips)).toBe(true);
         expect(fallbackRes.body.recommendedGear).toBeDefined();
         expect(fallbackRes.body.safetyNotice).toBeDefined();
+      } finally {
+        config.geminiApiKey = originalKey;
+      }
+    });
+
+    it('falls back deterministically to rule_engine on Gemini TimeoutError or AbortError without waiting 5 seconds', async () => {
+      const originalKey = config.geminiApiKey;
+      try {
+        config.geminiApiKey = 'test-gemini-key-for-timeout-mock';
+
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+          .mockRejectedValueOnce(new DOMException('The operation was aborted.', 'AbortError'));
+
+        const timeoutRes = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send({
+            query: 'Best bait for Loubina during swell?',
+            context: { targetSpecies: 'Loubina', tide: 'Rising' },
+          });
+
+        expect(timeoutRes.status).toBe(200);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+        expect(timeoutRes.body.source).toBe('rule_engine');
+        expect(timeoutRes.body.answer).toContain('Loubina');
+        expect(Array.isArray(timeoutRes.body.tips)).toBe(true);
+        expect(timeoutRes.body.recommendedGear).toBeDefined();
+        expect(timeoutRes.body.safetyNotice).toBeDefined();
+
+        const abortRes = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send({
+            query: 'How to catch Courbine in Dakhla?',
+            context: { targetSpecies: 'Courbine', weather: 'Clear night' },
+          });
+
+        expect(abortRes.status).toBe(200);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(fetchSpy.mock.calls[1]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+        expect(abortRes.body.source).toBe('rule_engine');
+        expect(abortRes.body.answer).toContain('Courbine');
+        expect(Array.isArray(abortRes.body.tips)).toBe(true);
+        expect(abortRes.body.recommendedGear).toBeDefined();
+        expect(abortRes.body.safetyNotice).toBeDefined();
       } finally {
         config.geminiApiKey = originalKey;
       }
