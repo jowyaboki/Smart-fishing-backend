@@ -68,3 +68,36 @@ export function createHydrographicValidationRateLimiter(options?: {
 }
 
 export const hydrographicValidationRateLimiter = createHydrographicValidationRateLimiter();
+
+export const AI_ASSISTANT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+export const AI_ASSISTANT_RATE_LIMIT_MAX = 10; // 10 requests per IP per 15-minute window
+
+export function createAiAssistantRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  const windowMs = options?.windowMs ?? AI_ASSISTANT_RATE_LIMIT_WINDOW_MS;
+  const max = options?.max ?? AI_ASSISTANT_RATE_LIMIT_MAX;
+  const skipInTests = options?.skipInTests ?? false;
+
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
+    keyGenerator: (req: Request) => ipKeyGenerator(req.ip || req.socket?.remoteAddress || '127.0.0.1'),
+    message: {
+      error: 'Too many AI fishing assistant requests from this IP, please try again after 15 minutes',
+    },
+    skip: (_req: Request, _res: Response) => {
+      if (skipInTests && process.env.NODE_ENV === 'test') {
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+export const aiAssistantRateLimiter = createAiAssistantRateLimiter();
