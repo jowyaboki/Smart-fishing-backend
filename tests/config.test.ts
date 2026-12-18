@@ -146,19 +146,44 @@ describe('Configuration Security Hardening', () => {
     }).toThrow('Invalid NODE_ENV value: "staging"');
   });
 
-  it('correctly handles explicit development, test, and production modes', () => {
-    const devConfig = loadConfig({ NODE_ENV: 'development', JWT_SECRET: '' });
-    expect(devConfig.nodeEnv).toBe('development');
+  it('treats undefined NODE_ENV as production (fail-closed)', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: undefined,
+        JWT_SECRET: '',
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+  });
 
-    const testConfig = loadConfig({ NODE_ENV: 'test' });
-    expect(testConfig.nodeEnv).toBe('test');
+  it('treats whitespace-only NODE_ENV as production (fail-closed)', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: '   ',
+        JWT_SECRET: '',
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+  });
 
-    const prodConfig = loadConfig({
-      NODE_ENV: 'production',
-      JWT_SECRET: 'strong-production-secret-key-9876543210-morocco',
-      CORS_ORIGIN: 'https://smartfishing.ma',
-    });
-    expect(prodConfig.nodeEnv).toBe('production');
+  it('rejects wildcard CORS (*) in test mode', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'test',
+        CORS_ORIGIN: '*',
+      });
+    }).toThrow('Wildcard CORS_ORIGIN ("*") is prohibited in test mode');
+  });
+
+  it('never returns development fallback secret in production', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: '',
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
   });
 });
+
 

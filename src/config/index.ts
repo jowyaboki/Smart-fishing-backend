@@ -36,7 +36,7 @@ const envSchema = z
       .optional()
       .transform((val, ctx) => {
         if (!val || val.trim() === '') {
-          return 'production';
+          return 'production'; // Fail-closed standard
         }
         const lower = val.trim().toLowerCase();
         if (!['development', 'test', 'production'].includes(lower)) {
@@ -57,7 +57,7 @@ const envSchema = z
       }),
     DATABASE_PATH: z.string().min(1).default('smart_fishing.db'),
     GEMINI_API_KEY: z.string().default(''),
-    CORS_ORIGIN: z.string().default('*'),
+    CORS_ORIGIN: z.string().optional(),
     TRUST_PROXY: z
       .string()
       .default('false')
@@ -73,7 +73,9 @@ const envSchema = z
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
     const isTest = data.NODE_ENV === 'test';
+    const isDev = data.NODE_ENV === 'development';
     const secret = data.JWT_SECRET;
+    const cors = data.CORS_ORIGIN;
 
     if (isProd) {
       if (!secret || secret.trim() === '') {
@@ -101,8 +103,7 @@ const envSchema = z
         });
       }
 
-      // In production, CORS_ORIGIN cannot be unrestricted wildcard '*'
-      if (data.CORS_ORIGIN.trim() === '*') {
+      if (!cors || cors.trim() === '' || cors.trim() === '*') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['CORS_ORIGIN'],
@@ -110,7 +111,13 @@ const envSchema = z
         });
       }
     } else if (isTest) {
-      // In test mode, allow whatever is provided or fallback to isolated test key
+      if (cors && cors.trim() === '*') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['CORS_ORIGIN'],
+          message: 'Wildcard CORS_ORIGIN ("*") is prohibited in test mode. Use a deterministic test origin.',
+        });
+      }
     } else {
       // Development mode
       if (!secret || secret.trim() === '') {
@@ -147,23 +154,37 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const data = result.data;
   let finalSecret = data.JWT_SECRET;
+  let finalCors = data.CORS_ORIGIN;
 
-  if (!finalSecret || finalSecret.trim() === '') {
-    if (data.NODE_ENV === 'test') {
+  if (data.NODE_ENV === 'test') {
+    if (!finalSecret || finalSecret.trim() === '') {
       finalSecret = 'test-environment-jwt-secret-key-32chars!!';
-    } else {
+    }
+    if (!finalCors || finalCors.trim() === '') {
+      finalCors = 'http://localhost:3000';
+    }
+  } else if (data.NODE_ENV === 'development') {
+    if (!finalSecret || finalSecret.trim() === '') {
       finalSecret = 'dev-temporary-jwt-secret-do-not-use-in-prod-32chars!';
+    }
+    if (!finalCors || finalCors.trim() === '') {
+      finalCors = '*';
+    }
+  } else {
+    // Production: JWT_SECRET and CORS_ORIGIN are strictly validated by superRefine and cannot be fallback-populated
+    if (!finalSecret || finalSecret.trim() === '') {
+      throw new Error('Configuration validation failed:\n  - JWT_SECRET: JWT_SECRET is mandatory in production environment');
     }
   }
 
   return {
     port: data.PORT,
     nodeEnv: data.NODE_ENV,
-    jwtSecret: finalSecret,
+    jwtSecret: finalSecret!,
     jwtExpiresIn: data.JWT_EXPIRES_IN,
     databasePath: data.DATABASE_PATH,
     geminiApiKey: data.GEMINI_API_KEY,
-    corsOrigin: data.CORS_ORIGIN,
+    corsOrigin: finalCors!,
     trustProxy: data.TRUST_PROXY,
   };
 }

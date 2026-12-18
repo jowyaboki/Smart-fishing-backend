@@ -90,10 +90,10 @@ Exemple de configuration `.env` de production complète :
 ```dotenv
 PORT=3000
 NODE_ENV=production
-JWT_SECRET=b6N4R+jQ7zV9P0L2sW1kY4eX8aC3vB5nE7rT9uI1oP0=
+JWT_SECRET=replace_with_a_secure_random_32_chars_secret_in_production
 JWT_EXPIRES_IN=7d
 DATABASE_PATH=/var/data/smart_fishing.db
-GEMINI_API_KEY=AIzaSy...
+GEMINI_API_KEY=your_gemini_api_key_here
 CORS_ORIGIN=https://app.smartfishing.ma,https://admin.smartfishing.ma
 TRUST_PROXY=1
 ```
