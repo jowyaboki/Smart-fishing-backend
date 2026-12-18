@@ -32,8 +32,22 @@ const envSchema = z
         return port;
       }),
     NODE_ENV: z
-      .enum(['development', 'test', 'production'])
-      .default('development'),
+      .string()
+      .optional()
+      .transform((val, ctx) => {
+        if (!val || val.trim() === '') {
+          return 'production';
+        }
+        const lower = val.trim().toLowerCase();
+        if (!['development', 'test', 'production'].includes(lower)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Invalid NODE_ENV value: "${val}". Expected "development", "test", or "production".`,
+          });
+          return z.NEVER;
+        }
+        return lower as 'development' | 'test' | 'production';
+      }),
     JWT_SECRET: z.string().optional(),
     JWT_EXPIRES_IN: z
       .string()

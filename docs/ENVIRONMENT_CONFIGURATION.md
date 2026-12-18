@@ -9,7 +9,7 @@ Ce document décrit toutes les variables d'environnement prises en charge par le
 | Variable | Type | Valeur par défaut | Obligatoire en Production ? | Description / Contraintes |
 |---|---|---|---|---|
 | `PORT` | Entier (1-65535) | `3000` | Non | Port d'écoute du serveur HTTP Express. |
-| `NODE_ENV` | Chaîne | `development` | Oui | Environnement d'exécution : `development`, `test` ou `production`. |
+| `NODE_ENV` | Chaîne | `production` (fail-closed) | Oui | Environnement d'exécution : `development`, `test` ou `production`. **Note de sécurité :** Si `NODE_ENV` est omis, l'application applique par défaut la politique de production (fail-closed) afin d'éviter tout mode de développement accidentel. |
 | `JWT_SECRET` | Chaîne | *Voir règles ci-dessous* | **OUI** | Clé secrète de signature et vérification des jetons JWT. En production, doit comporter au moins 32 caractères et ne pas être une valeur connue par défaut. |
 | `JWT_EXPIRES_IN` | Chaîne (durée ms/zeit) | `7d` | Non | Durée de validité des tokens JWT générés (ex: `7d`, `24h`, `15m`). |
 | `DATABASE_PATH` | Chaîne (chemin fichier) | `smart_fishing.db` | Non | Chemin vers le fichier de base de données SQLite. |

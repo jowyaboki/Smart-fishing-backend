@@ -126,4 +126,39 @@ describe('Configuration Security Hardening', () => {
       });
     }).toThrow('Invalid JWT_EXPIRES_IN format');
   });
+
+  it('fails closed (treats missing NODE_ENV as production and rejects missing JWT_SECRET)', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: '',
+        JWT_SECRET: '',
+        CORS_ORIGIN: 'https://smartfishing.ma',
+      });
+    }).toThrow('JWT_SECRET is mandatory in production environment');
+  });
+
+  it('rejects invalid NODE_ENV values', () => {
+    expect(() => {
+      loadConfig({
+        NODE_ENV: 'staging',
+        JWT_SECRET: 'strong-production-secret-key-9876543210-morocco',
+      });
+    }).toThrow('Invalid NODE_ENV value: "staging"');
+  });
+
+  it('correctly handles explicit development, test, and production modes', () => {
+    const devConfig = loadConfig({ NODE_ENV: 'development', JWT_SECRET: '' });
+    expect(devConfig.nodeEnv).toBe('development');
+
+    const testConfig = loadConfig({ NODE_ENV: 'test' });
+    expect(testConfig.nodeEnv).toBe('test');
+
+    const prodConfig = loadConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'strong-production-secret-key-9876543210-morocco',
+      CORS_ORIGIN: 'https://smartfishing.ma',
+    });
+    expect(prodConfig.nodeEnv).toBe('production');
+  });
 });
+
