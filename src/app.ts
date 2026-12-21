@@ -12,6 +12,18 @@ import aiRoutes from './routes/aiRoutes';
 import encyclopediaRoutes from './routes/encyclopediaRoutes';
 import hydrographicRoutes from './routes/hydrographicRoutes';
 import { errorHandler } from './middlewares/errorHandler';
+import { requestIdMiddleware } from './middlewares/requestId';
+
+// Define custom Morgan tokens for request correlation and query param sanitization
+morgan.token('id', (req: express.Request) => req.id || '-');
+morgan.token('sanitized-url', (req: express.Request) => {
+  const url = req.originalUrl || req.url || '';
+  return url
+    .replace(/([?&](?:key|token|api_key|apiKey|password|secret)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[^\s,;]+/gi, '$1[REDACTED]');
+});
+
+export const MORGAN_LOG_FORMAT = '[:id] :method :sanitized-url :status :response-time ms - :res[content-length]';
 
 export function configureCors(corsOrigin: string = config.corsOrigin): CorsOptions {
   return {
@@ -42,11 +54,19 @@ export function configureCors(corsOrigin: string = config.corsOrigin): CorsOptio
   };
 }
 
-export function createApp(): Express {
+export interface CreateAppOptions {
+  morganStream?: { write: (message: string) => void };
+  enableMorganInTest?: boolean;
+}
+
+export function createApp(options?: CreateAppOptions): Express {
   // Ensure database initialization
   getDatabase();
 
   const app = express();
+
+  // 1. Request ID Middleware - first in pipeline to assign unique ID to every incoming request
+  app.use(requestIdMiddleware);
 
   // Trust proxy configuration (only enable when explicitly configured, e.g. behind Nginx)
   if (config.trustProxy !== false) {
@@ -55,18 +75,22 @@ export function createApp(): Express {
     app.set('trust proxy', false);
   }
 
-  // Security headers with Helmet
+  // 2. HTTP Logging Middleware (Morgan) - placed immediately after Request ID and before any filters or parsers
+  // to ensure all requests, including those failing in Helmet, CORS (403), JSON limit (413), or malformed JSON (400),
+  // are observed and logged with their corresponding X-Request-ID.
+  if (config.nodeEnv !== 'test' || options?.enableMorganInTest) {
+    const morganOptions = options?.morganStream ? { stream: options.morganStream } : undefined;
+    app.use(morgan(MORGAN_LOG_FORMAT, morganOptions));
+  }
+
+  // 3. Security headers with Helmet
   app.use(helmet());
 
-  // CORS configuration
+  // 4. CORS configuration
   app.use(cors(configureCors()));
 
-  // Payload limitation
+  // 5. Payload limitation
   app.use(express.json({ limit: '1mb' }));
-
-  if (config.nodeEnv !== 'test') {
-    app.use(morgan('dev'));
-  }
 
   // Health check
   app.get('/health', (_req, res) => {

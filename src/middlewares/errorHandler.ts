@@ -15,10 +15,22 @@ function redactSecrets(text: string): string {
 
 export function errorHandler(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction
 ): void {
+  const reqObj = typeof req === 'object' && req !== null ? (req as unknown as Record<string, unknown>) : undefined;
+  const requestId =
+    typeof reqObj?.id === 'string' && reqObj.id.trim() !== ''
+      ? (reqObj.id as string)
+      : typeof res.getHeader === 'function' && typeof res.getHeader('x-request-id') === 'string'
+        ? (res.getHeader('x-request-id') as string)
+        : undefined;
+
+  if (requestId && typeof res.setHeader === 'function' && typeof res.getHeader === 'function' && !res.getHeader('x-request-id')) {
+    res.setHeader('X-Request-ID', requestId);
+  }
+
   const errObj = typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : undefined;
 
   // CORS policy error
@@ -64,6 +76,7 @@ export function errorHandler(
     const errName =
       typeof errObj?.name === 'string' && errObj.name.trim() !== '' ? errObj.name : 'Error';
     console.error('Unhandled server error:', {
+      ...(requestId ? { requestId } : {}),
       status,
       name: errName,
       message: safeMessage,
