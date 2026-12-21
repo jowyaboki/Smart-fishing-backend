@@ -1,4 +1,5 @@
 import { classifyError, FailureCategory } from './failureClassifier';
+import { MAX_RETRY_AFTER_MS } from '../providers/openMeteoProvider';
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
 
@@ -6,6 +7,7 @@ export interface CircuitBreakerOptions {
   failureThreshold?: number; // Consecutive availability failures to trip (default: 3)
   cooldownMs?: number;       // Duration to remain OPEN before probing (default: 30,000ms)
   maxHalfOpenProbes?: number;// Concurrent probe limit in HALF_OPEN (default: 1)
+  maxRetryAfterMs?: number;  // Upper bound for Retry-After cooldown extension (default: 300,000ms)
   clock?: () => number;      // Pluggable clock for deterministic tests
 }
 
@@ -41,9 +43,11 @@ export class CircuitBreaker {
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
   private readonly maxHalfOpenProbes: number;
+  private readonly maxRetryAfterMs: number;
   private readonly clock: () => number;
 
   private state: CircuitState = 'CLOSED';
+  private activeCooldownMs: number;
   private consecutiveFailures = 0;
   private lastFailureTime: number | null = null;
   private lastFailureCategory: FailureCategory | null = null;
@@ -59,6 +63,12 @@ export class CircuitBreaker {
     this.failureThreshold = Math.max(1, options.failureThreshold ?? 3);
     this.cooldownMs = Math.max(100, options.cooldownMs ?? 30000);
     this.maxHalfOpenProbes = Math.max(1, options.maxHalfOpenProbes ?? 1);
+    const configuredMaxRetryAfter = options.maxRetryAfterMs ?? MAX_RETRY_AFTER_MS;
+    this.maxRetryAfterMs =
+      Number.isFinite(configuredMaxRetryAfter) && configuredMaxRetryAfter >= 0
+        ? Math.max(this.cooldownMs, Math.floor(configuredMaxRetryAfter))
+        : Math.max(this.cooldownMs, MAX_RETRY_AFTER_MS);
+    this.activeCooldownMs = this.cooldownMs;
     this.clock = options.clock ?? (() => Date.now());
     this.lastStateChange = this.clock();
   }
@@ -74,11 +84,11 @@ export class CircuitBreaker {
     // Check state transitions based on cooldown time
     if (this.state === 'OPEN') {
       const elapsed = now - (this.lastFailureTime ?? this.lastStateChange);
-      if (elapsed >= this.cooldownMs) {
+      if (elapsed >= this.activeCooldownMs) {
         this.transitionTo('HALF_OPEN');
       } else {
         this.totalRejections++;
-        throw new CircuitBreakerOpenError(this.providerId, this.cooldownMs - elapsed);
+        throw new CircuitBreakerOpenError(this.providerId, this.activeCooldownMs - elapsed);
       }
     }
 
@@ -107,7 +117,7 @@ export class CircuitBreaker {
     const now = this.clock();
     if (this.state === 'OPEN') {
       const elapsed = now - (this.lastFailureTime ?? this.lastStateChange);
-      if (elapsed >= this.cooldownMs) {
+      if (elapsed >= this.activeCooldownMs) {
         this.transitionTo('HALF_OPEN');
       }
     }
@@ -136,6 +146,7 @@ export class CircuitBreaker {
   public reset(): void {
     this.consecutiveFailures = 0;
     this.currentHalfOpenProbes = 0;
+    this.activeCooldownMs = this.cooldownMs;
     this.lastFailureTime = null;
     this.lastFailureCategory = null;
     this.transitionTo('CLOSED');
@@ -145,6 +156,7 @@ export class CircuitBreaker {
    * Manually trips the circuit breaker to OPEN.
    */
   public trip(): void {
+    this.activeCooldownMs = this.cooldownMs;
     this.lastFailureTime = this.clock();
     this.transitionTo('OPEN');
   }
@@ -153,16 +165,18 @@ export class CircuitBreaker {
     if (this.state === 'HALF_OPEN') {
       this.currentHalfOpenProbes = 0;
       this.consecutiveFailures = 0;
+      this.activeCooldownMs = this.cooldownMs;
       this.transitionTo('CLOSED');
     } else if (this.state === 'CLOSED') {
       this.consecutiveFailures = 0;
+      this.activeCooldownMs = this.cooldownMs;
     }
   }
 
   private onFailure(error: unknown): void {
     const classified = classifyError(error);
     if (!classified.isAvailabilityFailure) {
-      // Client/validation errors do NOT count toward provider availability failures
+      // Client/validation/data/cancellation errors do NOT count toward provider availability failures
       if (this.state === 'HALF_OPEN') {
         this.currentHalfOpenProbes = Math.max(0, this.currentHalfOpenProbes - 1);
       }
@@ -176,6 +190,15 @@ export class CircuitBreaker {
 
     if (this.state === 'HALF_OPEN' || this.consecutiveFailures >= this.failureThreshold) {
       this.currentHalfOpenProbes = 0;
+      const retryAfterMs = classified.retryAfterMs;
+      if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+        this.activeCooldownMs = Math.max(
+          this.cooldownMs,
+          Math.min(retryAfterMs, this.maxRetryAfterMs)
+        );
+      } else {
+        this.activeCooldownMs = this.cooldownMs;
+      }
       this.transitionTo('OPEN');
     }
   }

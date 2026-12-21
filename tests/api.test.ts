@@ -1,11 +1,19 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import { createApp } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
+import { MarineService } from '../src/services/marineService';
+import {
+  DEFAULT_MARINE_UNITS,
+  IMarineForecastProvider,
+  NormalizedMarineForecast,
+} from '../src/domain/marineModels';
 
 describe('Smart Fishing Backend API Endpoints', () => {
   let app: any;
+  const originalFetch = global.fetch;
+  let fetchGuard: ReturnType<typeof vi.fn>;
 
   beforeAll(() => {
     // In-memory isolated database for tests
@@ -14,8 +22,25 @@ describe('Smart Fishing Backend API Endpoints', () => {
     app = createApp();
   });
 
+  beforeEach(() => {
+    fetchGuard = vi.fn().mockRejectedValue(new Error('Unexpected real network call in test'));
+    global.fetch = fetchGuard as unknown as typeof global.fetch;
+    MarineService.clearCache();
+  });
+
+  afterEach(() => {
+    expect(fetchGuard).not.toHaveBeenCalled();
+    MarineService.resetProviders();
+    MarineService.clearCache();
+    global.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
   afterAll(() => {
     closeDatabase();
+    MarineService.resetProviders();
+    MarineService.clearCache();
+    global.fetch = originalFetch;
   });
 
   it('GET /health returns 200 and ok status', async () => {
@@ -85,11 +110,68 @@ describe('Smart Fishing Backend API Endpoints', () => {
 
   describe('Marine API (/api/v1/marine)', () => {
     it('GET /api/v1/marine/forecast returns hourly marine conditions', async () => {
+      const mockForecastProvider: IMarineForecastProvider = {
+        providerId: 'mock-api-forecast-provider',
+        isAvailable: async () => true,
+        getForecast: async (params): Promise<NormalizedMarineForecast> => ({
+          location: {
+            latitude: params.latitude,
+            longitude: params.longitude,
+            name: 'Rabat - Casablanca Atlantic Coast',
+          },
+          hourly: [
+            {
+              time: '2026-11-08T00:00:00.000Z',
+              waveHeightMeters: 1.4,
+              wavePeriodSeconds: 10,
+              waveDirectionDegrees: 310,
+              windSpeedKmh: 16,
+              windDirectionDegrees: 40,
+              surfaceTemperatureCelsius: 18.8,
+              pressureHpa: 1016,
+            },
+            {
+              time: '2026-11-08T01:00:00.000Z',
+              waveHeightMeters: 1.6,
+              wavePeriodSeconds: 11,
+              waveDirectionDegrees: 315,
+              windSpeedKmh: 18,
+              windDirectionDegrees: 45,
+              surfaceTemperatureCelsius: 18.6,
+              pressureHpa: 1015,
+            },
+          ],
+          dailySummary: {
+            maxWaveHeight: 1.6,
+            minWaveHeight: 1.4,
+            avgWindSpeed: 17,
+            recommendedTime: '2026-11-08T00:00:00.000Z',
+          },
+          provenance: {
+            provider: 'mock-api-forecast-provider',
+            retrievedAt: '2026-11-08T00:00:00.000Z',
+            sourceGeneratedAt: '2026-11-08T00:00:00.000Z',
+            forecastHorizonHours: 2,
+            quality: 'numerical_forecast',
+            status: 'forecast',
+            coordinates: { latitude: params.latitude, longitude: params.longitude },
+            units: { ...DEFAULT_MARINE_UNITS },
+            isSimulatedFallback: false,
+            confidenceScore: 0.9,
+          },
+        }),
+      };
+
+      MarineService.setProviders({ forecastProvider: mockForecastProvider });
+
       const res = await request(app).get('/api/v1/marine/forecast?latitude=33.58&longitude=-7.61&days=2');
       expect(res.status).toBe(200);
+      expect(fetchGuard).not.toHaveBeenCalled();
       expect(res.body.location).toBeDefined();
       expect(res.body.hourly.length).toBeGreaterThan(0);
       expect(res.body.dailySummary).toBeDefined();
+      expect(res.body.provenance.provider).toBe('mock-api-forecast-provider');
+      expect(res.body.provenance.isSimulatedFallback).toBe(false);
     });
 
     it('GET /api/v1/marine/tides returns tide predictions and solunar rating', async () => {
