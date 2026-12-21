@@ -2,6 +2,8 @@ import Database, { Database as DatabaseType } from 'better-sqlite3';
 import { config } from '../config';
 import { SEED_KNOTS, SEED_SPECIES } from './seedData';
 
+export const SQLITE_BUSY_TIMEOUT_MS = 5000;
+
 let dbInstance: DatabaseType | null = null;
 
 export function getDatabase(dbPath: string = config.databasePath): DatabaseType {
@@ -10,6 +12,7 @@ export function getDatabase(dbPath: string = config.databasePath): DatabaseType 
   }
 
   dbInstance = new Database(dbPath);
+  dbInstance.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
   dbInstance.pragma('journal_mode = WAL');
   dbInstance.pragma('foreign_keys = ON');
 
@@ -20,10 +23,13 @@ export function getDatabase(dbPath: string = config.databasePath): DatabaseType 
 }
 
 export function closeDatabase(): void {
-  if (dbInstance) {
-    dbInstance.close();
-    dbInstance = null;
+  if (!dbInstance) {
+    return;
   }
+
+  const current = dbInstance;
+  dbInstance = null;
+  current.close();
 }
 
 export function setDatabaseForTesting(db: DatabaseType): void {
