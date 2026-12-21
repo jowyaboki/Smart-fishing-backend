@@ -10,6 +10,7 @@ import {
   DatumVerificationBenchmarkProof,
   DatumVerificationStatus,
   EmpiricalValidationStatus,
+  isValidBenchmarkProof,
   TideValidationOptions,
   TideValidationRun,
   ValidationExclusionCounters,
@@ -20,6 +21,7 @@ import {
   calculatePeakValidationMetrics,
   calculateStatisticalMetrics,
   DiscreteWaterLevelPoint,
+  parseValidCalendarUtcIsoMs,
 } from './validationStatistics';
 
 export const HOUR_MS = 3600 * 1000;
@@ -91,27 +93,6 @@ export class ExcessiveHourlySlotsError extends Error {
   }
 }
 
-/**
- * Checks whether a benchmark proof object contains all 5 required traceable fields
- */
-function isValidBenchmarkProof(proof: unknown): proof is DatumVerificationBenchmarkProof {
-  if (!proof || typeof proof !== 'object') return false;
-  const p = proof as Record<string, unknown>;
-  return (
-    typeof p.benchmarkCertificateId === 'string' &&
-    p.benchmarkCertificateId.trim().length > 0 &&
-    typeof p.surveyReference === 'string' &&
-    p.surveyReference.trim().length > 0 &&
-    typeof p.verificationAuthority === 'string' &&
-    p.verificationAuthority.trim().length > 0 &&
-    typeof p.verificationDateUtc === 'string' &&
-    p.verificationDateUtc.endsWith('Z') &&
-    !isNaN(new Date(p.verificationDateUtc).getTime()) &&
-    typeof p.verificationDocumentReference === 'string' &&
-    p.verificationDocumentReference.trim().length > 0
-  );
-}
-
 export class EmpiricalValidationEngine {
   private repo: HydrographicRepository;
   private tideProvider: MoroccanHarmonicTideProvider;
@@ -159,6 +140,39 @@ export class EmpiricalValidationEngine {
     const predictionResolutionMinutes = Math.max(1, options.predictionResolutionMinutes || 10);
     const hourlySlotToleranceMinutes = Math.max(5, options.hourlySlotToleranceMinutes || 30);
 
+    // F003: Strictly validate temporal bounds BEFORE any repository/SQLite query or persistence
+    let parsedOptionStartMs: number | undefined;
+    if (options.startDateUtc !== undefined) {
+      const ms = parseValidCalendarUtcIsoMs(options.startDateUtc);
+      if (ms === null) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Invalid prediction period bounds: startDateUtc must be a valid calendar ISO 8601 UTC string ending in Z`
+        );
+      }
+      parsedOptionStartMs = ms;
+    }
+
+    let parsedOptionEndMs: number | undefined;
+    if (options.endDateUtc !== undefined) {
+      const ms = parseValidCalendarUtcIsoMs(options.endDateUtc);
+      if (ms === null) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Invalid prediction period bounds: endDateUtc must be a valid calendar ISO 8601 UTC string ending in Z`
+        );
+      }
+      parsedOptionEndMs = ms;
+    }
+
+    if (
+      parsedOptionStartMs !== undefined &&
+      parsedOptionEndMs !== undefined &&
+      parsedOptionStartMs > parsedOptionEndMs
+    ) {
+      throw new Error(
+        `[EmpiricalValidationEngine] Invalid prediction period bounds: startMs (${parsedOptionStartMs}) must be <= endMs (${parsedOptionEndMs})`
+      );
+    }
+
     const station = this.repo.getStation(options.stationId);
     if (!station) {
       throw new Error(`Station not found: '${options.stationId}'`);
@@ -187,7 +201,7 @@ export class EmpiricalValidationEngine {
     const validPairEntries: Array<{ pair: ValidationObservationPair; timeMs: number }> = [];
     const observedPoints: DiscreteWaterLevelPoint[] = [];
 
-    const seenTimestamps = new Set<string>();
+    const seenTimestampMs = new Set<number>();
 
     // Determine datum verification proof from station metadata
     const stationMeta = (station.metadata || {}) as Record<string, unknown>;
@@ -205,24 +219,29 @@ export class EmpiricalValidationEngine {
 
     // 2. Validate observations with strict, mutually exclusive single-assignment classification
     for (const obs of observations) {
-      // 2.1 Timestamp format validation
-      if (!obs.timestampUtc || typeof obs.timestampUtc !== 'string' || !obs.timestampUtc.endsWith('Z')) {
+      // 2.1 Strict calendar ISO 8601 UTC timestamp validation (rejects impossible dates & silent Date rollovers)
+      const timestampMs = parseValidCalendarUtcIsoMs(obs.timestampUtc);
+      if (timestampMs === null) {
         exclude('INVALID_TIMESTAMP');
         continue;
       }
 
-      const date = new Date(obs.timestampUtc);
-      if (isNaN(date.getTime())) {
-        exclude('INVALID_TIMESTAMP');
+      // Guard against SQLite lexicographic '.' vs 'Z' leakage at window boundaries
+      if (
+        (parsedOptionStartMs !== undefined && timestampMs < parsedOptionStartMs) ||
+        (parsedOptionEndMs !== undefined && timestampMs > parsedOptionEndMs)
+      ) {
         continue;
       }
 
-      // 2.2 Duplicate timestamp check
-      if (seenTimestamps.has(obs.timestampUtc)) {
+      const date = new Date(timestampMs);
+
+      // 2.2 Normalized UTC instant duplicate check (e.g. ...00Z === ...00.000Z)
+      if (seenTimestampMs.has(timestampMs)) {
         exclude('DUPLICATE_TIMESTAMP');
         continue;
       }
-      seenTimestamps.add(obs.timestampUtc);
+      seenTimestampMs.add(timestampMs);
 
       // 2.3 Datum check: strictly match station vertical datum
       if (obs.verticalDatum !== station.verticalDatum) {
@@ -329,16 +348,13 @@ export class EmpiricalValidationEngine {
       }
 
       // 2.8 Rigorous Provenance Validation:
-      // provider non-empty, retrievedAt valid UTC, qualityTier === observed, dataStatus === observation, no fallback/simulated
+      // provider non-empty, retrievedAt strict calendar UTC, qualityTier === observed, dataStatus === observation, no fallback/simulated
       if (
         !prov ||
         !prov.provider ||
         typeof prov.provider !== 'string' ||
         prov.provider.trim() === '' ||
-        !prov.retrievedAt ||
-        typeof prov.retrievedAt !== 'string' ||
-        !prov.retrievedAt.endsWith('Z') ||
-        isNaN(new Date(prov.retrievedAt).getTime()) ||
+        parseValidCalendarUtcIsoMs(prov.retrievedAt) === null ||
         obs.qualityTier !== 'observed' ||
         obs.dataStatus !== 'observation' ||
         prov.quality === 'simulated' ||
@@ -361,8 +377,8 @@ export class EmpiricalValidationEngine {
         continue;
       }
 
-      const residual = Math.round((predictedHeight - obs.waterLevelMeters) * 10000) / 10000;
-      const timeMs = date.getTime();
+      const residual = predictedHeight - obs.waterLevelMeters;
+      const timeMs = timestampMs;
 
       validPairEntries.push({
         pair: {
@@ -375,12 +391,6 @@ export class EmpiricalValidationEngine {
         },
         timeMs,
       });
-
-      observedPoints.push({
-        timestampUtc: obs.timestampUtc,
-        timeMs,
-        heightMeters: obs.waterLevelMeters,
-      });
     }
 
     // 4. Determine temporal coverage and duration
@@ -389,20 +399,31 @@ export class EmpiricalValidationEngine {
     let timeSpanDays = 0;
     let validPairs: ValidationObservationPair[] = [];
     let validPairTimesMs: number[] = [];
+    observedPoints.length = 0;
 
     if (validPairEntries.length > 0) {
-      // Sort valid pairs chronologically using precomputed epoch timestamps
-      validPairEntries.sort((a, b) => a.timeMs - b.timeMs);
+      // Sort valid pairs chronologically using precomputed epoch timestamps and deterministic timestampUtc tie-breaker
+      validPairEntries.sort((a, b) => {
+        if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+        return a.pair.timestampUtc < b.pair.timestampUtc ? -1 : a.pair.timestampUtc > b.pair.timestampUtc ? 1 : 0;
+      });
       validPairs = validPairEntries.map((entry) => entry.pair);
       validPairTimesMs = validPairEntries.map((entry) => entry.timeMs);
+      for (const entry of validPairEntries) {
+        observedPoints.push({
+          timestampUtc: entry.pair.timestampUtc,
+          timeMs: entry.timeMs,
+          heightMeters: entry.pair.observedWaterLevelMeters,
+        });
+      }
 
       if (!periodStartUtc) periodStartUtc = validPairs[0].timestampUtc;
       if (!periodEndUtc) periodEndUtc = validPairs[validPairs.length - 1].timestampUtc;
 
       // Enforce period bounds and max workload BEFORE evaluateSuitability iterates hourly slots
-      const preCheckStartMs = new Date(periodStartUtc).getTime();
-      const preCheckEndMs = new Date(periodEndUtc).getTime();
-      if (!Number.isFinite(preCheckStartMs) || !Number.isFinite(preCheckEndMs) || preCheckStartMs > preCheckEndMs) {
+      const preCheckStartMs = parseValidCalendarUtcIsoMs(periodStartUtc);
+      const preCheckEndMs = parseValidCalendarUtcIsoMs(periodEndUtc);
+      if (preCheckStartMs === null || preCheckEndMs === null || preCheckStartMs > preCheckEndMs) {
         throw new Error(
           `[EmpiricalValidationEngine] Invalid prediction period bounds: startMs (${preCheckStartMs}) must be <= endMs (${preCheckEndMs})`
         );
@@ -422,8 +443,15 @@ export class EmpiricalValidationEngine {
       const lastObsMs = validPairTimesMs[validPairTimesMs.length - 1];
       timeSpanDays = Math.max(0, Math.round(((lastObsMs - firstObsMs) / (86400 * 1000)) * 100) / 100);
     } else {
-      if (!periodStartUtc) periodStartUtc = executedAtUtc;
-      if (!periodEndUtc) periodEndUtc = executedAtUtc;
+      const executedAtMs = new Date(executedAtUtc).getTime();
+      if (!periodStartUtc && !periodEndUtc) {
+        periodStartUtc = executedAtUtc;
+        periodEndUtc = executedAtUtc;
+      } else if (periodStartUtc && !periodEndUtc) {
+        periodEndUtc = executedAtMs >= parsedOptionStartMs! ? executedAtUtc : periodStartUtc;
+      } else if (!periodStartUtc && periodEndUtc) {
+        periodStartUtc = periodEndUtc;
+      }
     }
 
     // 5. Evaluate Data Suitability Criteria with true hourly slot coverage
@@ -476,11 +504,11 @@ export class EmpiricalValidationEngine {
       statistics = calculateStatisticalMetrics(validPairs);
 
       // 7. Peak Detection on an Independent Predictive Series
-      const startMs = new Date(periodStartUtc).getTime();
-      const endMs = new Date(periodEndUtc).getTime();
+      const startMs = parseValidCalendarUtcIsoMs(periodStartUtc);
+      const endMs = parseValidCalendarUtcIsoMs(periodEndUtc);
 
       // Service-level prediction safeguards: validate bounds and prevent non-terminating loops
-      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+      if (startMs === null || endMs === null || startMs > endMs) {
         throw new Error(
           `[EmpiricalValidationEngine] Invalid prediction period bounds: startMs (${startMs}) must be <= endMs (${endMs})`
         );
@@ -595,15 +623,15 @@ export class EmpiricalValidationEngine {
     // True Temporal Grid Slot Construction:
     // Computes discrete top-of-hour UTC slots between periodStartUtc and periodEndUtc
     // using bounded O(K + S) temporal index matching and explicit MAX_HOURLY_SLOTS guard.
-    const startMs = new Date(params.periodStartUtc).getTime();
-    const endMs = new Date(params.periodEndUtc).getTime();
+    const startMs = parseValidCalendarUtcIsoMs(params.periodStartUtc);
+    const endMs = parseValidCalendarUtcIsoMs(params.periodEndUtc);
 
     let expectedHourlySlots = 0;
     let coveredHourlySlots = 0;
     let missingHourlySlots = 0;
     let dataCompletenessPercentage = 0;
 
-    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+    if (startMs !== null && endMs !== null && endMs > startMs) {
       const startDate = new Date(startMs);
       const startSlotMs = Date.UTC(
         startDate.getUTCFullYear(),
@@ -667,7 +695,7 @@ export class EmpiricalValidationEngine {
         for (let i = 0; i < pairCount; i++) {
           const t = usePrecomputedTimes
             ? obsTimes[i]
-            : new Date(params.validPairs[i].timestampUtc).getTime();
+            : (parseValidCalendarUtcIsoMs(params.validPairs[i].timestampUtc) ?? NaN);
           if (!usePrecomputedTimes) {
             obsTimes[i] = t;
           }

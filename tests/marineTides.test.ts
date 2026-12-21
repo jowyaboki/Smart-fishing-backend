@@ -158,13 +158,41 @@ describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
     it('returns astronomical predictions via MarineService.getTides with 12h cache', async () => {
       MarineService.clearCache();
 
-      const res = await MarineService.getTides(33.58, -7.61, '2026-11-08');
+      const res = await MarineService.getTides(33.58, -7.61, '2026-11-08T12:00:00Z');
       expect(res.location.latitude).toBe(33.58);
       expect(res.tideEvents.length).toBe(4);
       expect(res.provenance?.quality).toBe('astronomical_forecast');
       expect(res.provenance?.stationId).toBe('casablanca-port');
       expect(res.solunar.rating).toBeGreaterThan(0);
       expect(MarineService.getCacheSize()).toBe(1);
+    });
+
+    it('prevents P1 temporal collisions: different hours on same day create distinct cache entries', async () => {
+      MarineService.clearCache();
+
+      const res1 = await MarineService.getTides(33.58, -7.61, '2026-11-08T02:00:00Z');
+      const res2 = await MarineService.getTides(33.58, -7.61, '2026-11-08T18:00:00Z');
+      expect(MarineService.getCacheSize()).toBe(2);
+      expect(res1).toBeDefined();
+      expect(res2).toBeDefined();
+    });
+
+    it('prevents P2 geographical collisions: distinct coordinates previously rounded together create separate cache entries and preserve provenance', async () => {
+      MarineService.clearCache();
+
+      const lat1 = 33.581;
+      const lon1 = -7.611;
+      const lat2 = 33.589;
+      const lon2 = -7.619;
+
+      const res1 = await MarineService.getTides(lat1, lon1, '2026-11-08T12:00:00Z');
+      const res2 = await MarineService.getTides(lat2, lon2, '2026-11-08T12:00:00Z');
+
+      expect(MarineService.getCacheSize()).toBe(2);
+      expect(res1.location.latitude).toBe(lat1);
+      expect(res1.provenance.coordinates?.latitude).toBe(lat1);
+      expect(res2.location.latitude).toBe(lat2);
+      expect(res2.provenance.coordinates?.latitude).toBe(lat2);
     });
   });
 });

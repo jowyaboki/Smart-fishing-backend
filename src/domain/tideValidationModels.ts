@@ -1,5 +1,7 @@
 import { VerticalDatum } from './hydrographicModels';
 import { DataQualityTier } from './marineModels';
+import { isNonEmptyString, isPlainObject } from '../utils/persistedJson';
+import { parseValidCalendarUtcIsoMs } from '../utils/utcDate';
 
 /**
  * Empirical validation status classification
@@ -35,6 +37,61 @@ export interface DatumVerificationBenchmarkProof {
   verificationAuthority: string;
   verificationDateUtc: string;
   verificationDocumentReference: string;
+}
+
+function hasOnlyFiniteNumbersRecursive(value: unknown, depth: number = 0): boolean {
+  if (depth > 16) {
+    return false;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!hasOnlyFiniteNumbersRecursive(item, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (isPlainObject(value)) {
+    for (const entryValue of Object.values(value)) {
+      if (!hasOnlyFiniteNumbersRecursive(entryValue, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+/**
+ * Unified validator for traceable datum verification benchmark proofs.
+ * Enforces plain-object structure, non-empty traceable string fields,
+ * strict calendar ISO 8601 UTC validation on verificationDateUtc,
+ * and Number.isFinite() checks across all numeric properties.
+ */
+export function isValidBenchmarkProof(
+  proof: unknown
+): proof is DatumVerificationBenchmarkProof {
+  if (!isPlainObject(proof)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(proof.benchmarkCertificateId) ||
+    !isNonEmptyString(proof.surveyReference) ||
+    !isNonEmptyString(proof.verificationAuthority) ||
+    !isNonEmptyString(proof.verificationDocumentReference)
+  ) {
+    return false;
+  }
+  if (
+    typeof proof.verificationDateUtc !== 'string' ||
+    parseValidCalendarUtcIsoMs(proof.verificationDateUtc) === null
+  ) {
+    return false;
+  }
+  return hasOnlyFiniteNumbersRecursive(proof);
 }
 
 /**

@@ -188,11 +188,15 @@ export class HydrographicValidationError extends Error {
  * Validates and converts any supported measurement unit to standard meters
  */
 export function normalizeWaterLevelToMeters(value: number, unit: string): number {
-  if (typeof value !== 'number' || isNaN(value)) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new HydrographicValidationError(`Invalid numeric water level: ${value}`, 'waterLevel');
+  }
+  if (typeof unit !== 'string' || unit.trim().length === 0) {
+    throw new HydrographicValidationError(`Unsupported unit: '${unit}'. Supported units: ${SUPPORTED_OBSERVATION_UNITS.join(', ')}`, 'unit');
   }
 
   const normalizedUnit = unit.trim().toLowerCase();
+  let converted: number;
 
   switch (normalizedUnit) {
     case 'm':
@@ -200,26 +204,36 @@ export function normalizeWaterLevelToMeters(value: number, unit: string): number
     case 'meters':
     case 'metre':
     case 'metres':
-      return Math.round(value * 1000) / 1000;
+      converted = Math.round(value * 1000) / 1000;
+      break;
     case 'cm':
     case 'centimeter':
     case 'centimeters':
-      return Math.round((value / 100) * 1000) / 1000;
+      converted = Math.round((value / 100) * 1000) / 1000;
+      break;
     case 'mm':
     case 'millimeter':
     case 'millimeters':
-      return Math.round((value / 1000) * 1000) / 1000;
+      converted = Math.round((value / 1000) * 1000) / 1000;
+      break;
     case 'ft':
     case 'feet':
     case 'foot':
       // 1 foot = 0.3048 meters
-      return Math.round((value * 0.3048) * 1000) / 1000;
+      converted = Math.round((value * 0.3048) * 1000) / 1000;
+      break;
     default:
       throw new HydrographicValidationError(
         `Unsupported unit: '${unit}'. Supported units: ${SUPPORTED_OBSERVATION_UNITS.join(', ')}`,
         'unit'
       );
   }
+
+  if (!Number.isFinite(converted)) {
+    throw new HydrographicValidationError(`Invalid numeric water level: ${value}`, 'waterLevel');
+  }
+
+  return converted;
 }
 
 /**
@@ -254,6 +268,9 @@ export function normalizeTimestampToUtc(rawTimestamp: string | number | Date): s
   if (rawTimestamp instanceof Date) {
     date = rawTimestamp;
   } else if (typeof rawTimestamp === 'number') {
+    if (!Number.isFinite(rawTimestamp)) {
+      throw new HydrographicValidationError(`Invalid timestamp format: '${rawTimestamp}'`, 'timestamp');
+    }
     // If epoch seconds vs milliseconds
     if (rawTimestamp < 1e11) {
       date = new Date(rawTimestamp * 1000);
@@ -280,7 +297,7 @@ export function normalizeTimestampToUtc(rawTimestamp: string | number | Date): s
     throw new HydrographicValidationError('Unsupported timestamp type', 'timestamp');
   }
 
-  if (isNaN(date.getTime())) {
+  if (!Number.isFinite(date.getTime())) {
     throw new HydrographicValidationError(`Invalid timestamp format: '${rawTimestamp}'`, 'timestamp');
   }
 
@@ -304,8 +321,21 @@ export function validateWaterLevelBounds(
   min: number = MOROCCAN_WATER_LEVEL_BOUNDS.MIN_METERS,
   max: number = MOROCCAN_WATER_LEVEL_BOUNDS.MAX_METERS
 ): void {
-  if (typeof waterLevelMeters !== 'number' || isNaN(waterLevelMeters)) {
+  if (typeof waterLevelMeters !== 'number' || !Number.isFinite(waterLevelMeters)) {
     throw new HydrographicValidationError(`Water level must be a valid number: ${waterLevelMeters}`, 'waterLevel');
+  }
+
+  if (
+    typeof min !== 'number' ||
+    !Number.isFinite(min) ||
+    typeof max !== 'number' ||
+    !Number.isFinite(max) ||
+    min > max
+  ) {
+    throw new HydrographicValidationError(
+      `Invalid water level bounds [${min}m, ${max}m]`,
+      'waterLevel'
+    );
   }
 
   if (waterLevelMeters < min || waterLevelMeters > max) {

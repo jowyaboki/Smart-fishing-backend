@@ -3,6 +3,7 @@ import { getDatabase } from './database';
 import {
   HydrographicObservation,
   HydrographicStation,
+  HydrographicValidationError,
   IngestionRowError,
   IngestionSummary,
   HydrographicQualityReport,
@@ -14,8 +15,8 @@ import { DataProvenance, DataQualityTier } from '../domain/marineModels';
 import {
   DataSuitabilityClassification,
   DataSuitabilityResult,
-  DatumVerificationBenchmarkProof,
   DatumVerificationStatus,
+  isValidBenchmarkProof,
   PeakValidationMetrics,
   StatisticalMetrics,
   TideValidationRun,
@@ -31,8 +32,92 @@ import {
   parseNullablePersistedJson,
   parsePersistedJson,
 } from '../utils/persistedJson';
+import { parseValidCalendarUtcIsoMs } from '../utils/utcDate';
 
 export { PersistedDataCorruptionError };
+
+export interface PaginatedObservationsResult {
+  observations: HydrographicObservation[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+interface ObservationSortEntry {
+  obs: HydrographicObservation;
+  timestampMs: number | null;
+}
+
+interface DecodedObservationCursor {
+  timestampMs: number | null;
+  timestampUtc: string;
+  id: string;
+}
+
+const SQLITE_KEYSET_BATCH_SIZE = 1000;
+const MAX_UTC_YEAR_9999_SEC_START_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 0);
+
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function compareSortKeys(
+  aMs: number | null,
+  aTs: string,
+  aId: string,
+  bMs: number | null,
+  bTs: string,
+  bId: string
+): number {
+  if (aMs !== null && bMs !== null) {
+    if (aMs !== bMs) {
+      return aMs - bMs;
+    }
+    const idCmp = compareCodeUnits(aId, bId);
+    if (idCmp !== 0) return idCmp;
+    return compareCodeUnits(aTs, bTs);
+  }
+  if (aMs !== null) return -1;
+  if (bMs !== null) return 1;
+  const tsCmp = compareCodeUnits(aTs, bTs);
+  if (tsCmp !== 0) return tsCmp;
+  return compareCodeUnits(aId, bId);
+}
+
+function encodeObservationCursor(entry: ObservationSortEntry): string {
+  const payload: DecodedObservationCursor = {
+    timestampMs: entry.timestampMs,
+    timestampUtc: entry.obs.timestampUtc,
+    id: entry.obs.id,
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+}
+
+function decodeObservationCursor(cursor: string): DecodedObservationCursor {
+  if (typeof cursor !== 'string' || cursor.trim().length === 0) {
+    throw new HydrographicValidationError('Invalid observation pagination cursor', 'cursor');
+  }
+  try {
+    const raw = Buffer.from(cursor, 'base64url').toString('utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) {
+      throw new Error('cursor must decode to object');
+    }
+    const tsMsValid =
+      parsed.timestampMs === null ||
+      (typeof parsed.timestampMs === 'number' && Number.isSafeInteger(parsed.timestampMs));
+    if (!tsMsValid || typeof parsed.timestampUtc !== 'string' || !isNonEmptyString(parsed.id)) {
+      throw new Error('invalid cursor fields');
+    }
+    return {
+      timestampMs: parsed.timestampMs as number | null,
+      timestampUtc: parsed.timestampUtc,
+      id: parsed.id,
+    };
+  } catch {
+    throw new HydrographicValidationError('Invalid observation pagination cursor', 'cursor');
+  }
+}
 
 const VALID_QUALITY_TIERS: readonly DataQualityTier[] = [
   'observed',
@@ -68,19 +153,6 @@ function parseStationMetadata(
     throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
   }
   return parsed;
-}
-
-function isValidBenchmarkProof(value: unknown): value is DatumVerificationBenchmarkProof {
-  if (!isPlainObject(value)) {
-    return false;
-  }
-  return (
-    isNonEmptyString(value.benchmarkCertificateId) &&
-    isNonEmptyString(value.surveyReference) &&
-    isNonEmptyString(value.verificationAuthority) &&
-    isNonEmptyString(value.verificationDateUtc) &&
-    isNonEmptyString(value.verificationDocumentReference)
-  );
 }
 
 function parseObservationProvenance(raw: string, recordId: string): DataProvenance {
@@ -681,7 +753,154 @@ export class HydrographicRepository {
   }
 
   /**
-   * Queries observations for a specific station within an optional date range
+   * Fetches matching observations via keyset SQLite rowid chunks (no SQLite OFFSET),
+   * applies exact millisecond UTC bounds via parseValidCalendarUtcIsoMs(), preserves
+   * invalid historical timestamps on unbounded queries, and sorts deterministically.
+   */
+  private loadSortedObservationEntries(params: {
+    stationId: string;
+    fromTimestampUtc?: string;
+    toTimestampUtc?: string;
+  }): ObservationSortEntry[] {
+    let fromMs: number | undefined;
+    if (params.fromTimestampUtc !== undefined) {
+      const parsed = parseValidCalendarUtcIsoMs(params.fromTimestampUtc);
+      if (parsed === null) {
+        throw new HydrographicValidationError(
+          `Invalid fromTimestampUtc: '${params.fromTimestampUtc}' must be a valid calendar ISO 8601 UTC string ending in Z`,
+          'fromTimestampUtc'
+        );
+      }
+      fromMs = parsed;
+    }
+
+    let toMs: number | undefined;
+    if (params.toTimestampUtc !== undefined) {
+      const parsed = parseValidCalendarUtcIsoMs(params.toTimestampUtc);
+      if (parsed === null) {
+        throw new HydrographicValidationError(
+          `Invalid toTimestampUtc: '${params.toTimestampUtc}' must be a valid calendar ISO 8601 UTC string ending in Z`,
+          'toTimestampUtc'
+        );
+      }
+      toMs = parsed;
+    }
+
+    if (fromMs !== undefined && toMs !== undefined && fromMs > toMs) {
+      return [];
+    }
+
+    const isBounded = fromMs !== undefined || toMs !== undefined;
+
+    // Coarse second-bucket ASCII prefix bounds prevent SQLite lexicographic '.' (46) vs 'Z' (90)
+    // truncation or false inclusion while retaining coarse range pruning on (station_id, timestamp_utc).
+    const fromSecPrefix =
+      fromMs !== undefined
+        ? new Date(Math.floor(fromMs / 1000) * 1000).toISOString().slice(0, 19)
+        : undefined;
+    const toSecFloorMs = toMs !== undefined ? Math.floor(toMs / 1000) * 1000 : undefined;
+    const toNextSecPrefix =
+      toSecFloorMs !== undefined && toSecFloorMs < MAX_UTC_YEAR_9999_SEC_START_MS
+        ? new Date(toSecFloorMs + 1000).toISOString().slice(0, 19)
+        : undefined;
+
+    let sql = 'SELECT rowid AS _rowid, * FROM hydrographic_observations WHERE station_id = ? AND rowid > ?';
+    const baseParams: unknown[] = [params.stationId];
+
+    if (fromSecPrefix !== undefined) {
+      sql += ' AND timestamp_utc >= ?';
+      baseParams.push(fromSecPrefix);
+    }
+    if (toNextSecPrefix !== undefined) {
+      sql += ' AND timestamp_utc < ?';
+      baseParams.push(toNextSecPrefix);
+    }
+
+    sql += ' ORDER BY rowid ASC LIMIT ?';
+    const stmt = this.db.prepare(sql);
+
+    const matched: ObservationSortEntry[] = [];
+    let lastRowId = 0;
+
+    while (true) {
+      const rows = stmt.all(...baseParams.slice(0, 1), lastRowId, ...baseParams.slice(1), SQLITE_KEYSET_BATCH_SIZE) as Array<{
+        _rowid: number;
+        id: string;
+        station_id: string;
+        timestamp_utc: string;
+        water_level_meters: number;
+        vertical_datum: VerticalDatum;
+        raw_value: number;
+        raw_unit: HydrographicObservation['rawUnit'];
+        quality_tier: HydrographicObservation['qualityTier'];
+        data_status: HydrographicObservation['dataStatus'];
+        provenance: string;
+        import_batch_id: string | null;
+        created_at: string;
+      }>;
+
+      if (rows.length === 0) {
+        break;
+      }
+
+      for (const r of rows) {
+        const parsedMs = parseValidCalendarUtcIsoMs(r.timestamp_utc);
+
+        if (isBounded) {
+          if (parsedMs === null) {
+            continue;
+          }
+          if (fromMs !== undefined && parsedMs < fromMs) {
+            continue;
+          }
+          if (toMs !== undefined && parsedMs > toMs) {
+            continue;
+          }
+        }
+
+        matched.push({
+          timestampMs: parsedMs,
+          obs: {
+            id: r.id,
+            stationId: r.station_id,
+            timestampUtc: r.timestamp_utc,
+            waterLevelMeters: r.water_level_meters,
+            verticalDatum: r.vertical_datum,
+            rawValue: r.raw_value,
+            rawUnit: r.raw_unit,
+            qualityTier: r.quality_tier,
+            dataStatus: r.data_status,
+            provenance: parseObservationProvenance(r.provenance, r.id),
+            importBatchId: r.import_batch_id || undefined,
+            createdAt: r.created_at,
+          },
+        });
+      }
+
+      lastRowId = rows[rows.length - 1]._rowid;
+      if (rows.length < SQLITE_KEYSET_BATCH_SIZE) {
+        break;
+      }
+    }
+
+    matched.sort((a, b) =>
+      compareSortKeys(
+        a.timestampMs,
+        a.obs.timestampUtc,
+        a.obs.id,
+        b.timestampMs,
+        b.obs.timestampUtc,
+        b.obs.id
+      )
+    );
+
+    return matched;
+  }
+
+  /**
+   * Queries observations for a specific station within an optional date range.
+   * Guarantees exact UTC instant comparison, deterministic chronological ordering,
+   * and full preservation of invalid historical timestamps when queried without bounds.
    */
   public getObservations(params: {
     stationId: string;
@@ -690,58 +909,88 @@ export class HydrographicRepository {
     limit?: number;
     offset?: number;
   }): HydrographicObservation[] {
-    let query = 'SELECT * FROM hydrographic_observations WHERE station_id = ?';
-    const queryParams: unknown[] = [params.stationId];
-
-    if (params.fromTimestampUtc) {
-      query += ' AND timestamp_utc >= ?';
-      queryParams.push(params.fromTimestampUtc);
+    if (
+      params.limit !== undefined &&
+      (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 0)
+    ) {
+      throw new HydrographicValidationError(`Invalid limit: ${params.limit}`, 'limit');
     }
-    if (params.toTimestampUtc) {
-      query += ' AND timestamp_utc <= ?';
-      queryParams.push(params.toTimestampUtc);
-    }
-
-    query += ' ORDER BY timestamp_utc ASC';
-
-    if (params.limit !== undefined) {
-      query += ' LIMIT ?';
-      queryParams.push(params.limit);
-      if (params.offset !== undefined) {
-        query += ' OFFSET ?';
-        queryParams.push(params.offset);
-      }
+    if (
+      params.offset !== undefined &&
+      (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0)
+    ) {
+      throw new HydrographicValidationError(`Invalid offset: ${params.offset}`, 'offset');
     }
 
-    const rows = this.db.prepare(query).all(...queryParams) as Array<{
-      id: string;
-      station_id: string;
-      timestamp_utc: string;
-      water_level_meters: number;
-      vertical_datum: VerticalDatum;
-      raw_value: number;
-      raw_unit: HydrographicObservation['rawUnit'];
-      quality_tier: HydrographicObservation['qualityTier'];
-      data_status: HydrographicObservation['dataStatus'];
-      provenance: string;
-      import_batch_id: string | null;
-      created_at: string;
-    }>;
+    const sorted = this.loadSortedObservationEntries({
+      stationId: params.stationId,
+      fromTimestampUtc: params.fromTimestampUtc,
+      toTimestampUtc: params.toTimestampUtc,
+    });
 
-    return rows.map((r) => ({
-      id: r.id,
-      stationId: r.station_id,
-      timestampUtc: r.timestamp_utc,
-      waterLevelMeters: r.water_level_meters,
-      verticalDatum: r.vertical_datum,
-      rawValue: r.raw_value,
-      rawUnit: r.raw_unit,
-      qualityTier: r.quality_tier,
-      dataStatus: r.data_status,
-      provenance: parseObservationProvenance(r.provenance, r.id),
-      importBatchId: r.import_batch_id || undefined,
-      createdAt: r.created_at,
-    }));
+    if (params.limit === 0) {
+      return [];
+    }
+
+    const startIdx = params.offset ?? 0;
+    const endIdx = params.limit !== undefined ? startIdx + params.limit : undefined;
+    return sorted.slice(startIdx, endIdx).map((entry) => entry.obs);
+  }
+
+  /**
+   * Deterministic keyset-cursor pagination over station observations without SQLite OFFSET.
+   * Guarantees lossless traversal even when multiple rows share identical UTC instants.
+   */
+  public getObservationsPaginated(params: {
+    stationId: string;
+    fromTimestampUtc?: string;
+    toTimestampUtc?: string;
+    pageSize?: number;
+    cursor?: string;
+  }): PaginatedObservationsResult {
+    const pageSize = params.pageSize ?? 500;
+    if (typeof pageSize !== 'number' || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 10000) {
+      throw new HydrographicValidationError(
+        `Invalid pageSize: ${pageSize}. Must be an integer in [1, 10000]`,
+        'pageSize'
+      );
+    }
+
+    const decodedCursor =
+      params.cursor !== undefined ? decodeObservationCursor(params.cursor) : undefined;
+
+    const sorted = this.loadSortedObservationEntries({
+      stationId: params.stationId,
+      fromTimestampUtc: params.fromTimestampUtc,
+      toTimestampUtc: params.toTimestampUtc,
+    });
+
+    const filtered = decodedCursor
+      ? sorted.filter(
+          (entry) =>
+            compareSortKeys(
+              entry.timestampMs,
+              entry.obs.timestampUtc,
+              entry.obs.id,
+              decodedCursor.timestampMs,
+              decodedCursor.timestampUtc,
+              decodedCursor.id
+            ) > 0
+        )
+      : sorted;
+
+    const pageEntries = filtered.slice(0, pageSize);
+    const hasMore = filtered.length > pageSize;
+    const nextCursor =
+      hasMore && pageEntries.length > 0
+        ? encodeObservationCursor(pageEntries[pageEntries.length - 1])
+        : null;
+
+    return {
+      observations: pageEntries.map((entry) => entry.obs),
+      nextCursor,
+      hasMore,
+    };
   }
 
   private recordBatchInternal(summary: IngestionSummary): void {
@@ -822,7 +1071,7 @@ export class HydrographicRepository {
 
   /**
    * Generates a comprehensive Hydrographic Quality Report for a station
-   * Checking observation metrics and calibration readiness
+   * Checking observation metrics and calibration readiness using exact UTC instants
    */
   public getStationQualityReport(stationId: string): HydrographicQualityReport {
     const station = this.getStation(stationId);
@@ -830,40 +1079,100 @@ export class HydrographicRepository {
       throw new Error(`Station not found: '${stationId}'`);
     }
 
-    const stats = this.db.prepare(`
-      SELECT
-        COUNT(*) as total,
-        MIN(timestamp_utc) as first_obs,
-        MAX(timestamp_utc) as last_obs,
-        MIN(water_level_meters) as min_val,
-        MAX(water_level_meters) as max_val,
-        AVG(water_level_meters) as avg_val
+    const chunkStmt = this.db.prepare(`
+      SELECT rowid AS _rowid, timestamp_utc, water_level_meters
       FROM hydrographic_observations
-      WHERE station_id = ?
-    `).get(stationId) as {
-      total: number;
-      first_obs: string | null;
-      last_obs: string | null;
-      min_val: number | null;
-      max_val: number | null;
-      avg_val: number | null;
-    };
+      WHERE station_id = ? AND rowid > ?
+      ORDER BY rowid ASC
+      LIMIT ?
+    `);
 
-    let spanDays = 0;
-    if (stats.first_obs && stats.last_obs) {
-      const startMs = new Date(stats.first_obs).getTime();
-      const endMs = new Date(stats.last_obs).getTime();
-      spanDays = Math.round(((endMs - startMs) / (1000 * 60 * 60 * 24)) * 100) / 100;
+    let total = 0;
+    let firstObsMs: number | null = null;
+    let firstObsUtc: string | null = null;
+    let lastObsMs: number | null = null;
+    let lastObsUtc: string | null = null;
+    let minWater: number | null = null;
+    let maxWater: number | null = null;
+    let sumWater = 0;
+    let finiteWaterCount = 0;
+    let lastRowId = 0;
+
+    while (true) {
+      const rows = chunkStmt.all(stationId, lastRowId, SQLITE_KEYSET_BATCH_SIZE) as Array<{
+        _rowid: number;
+        timestamp_utc: string;
+        water_level_meters: number;
+      }>;
+
+      if (rows.length === 0) {
+        break;
+      }
+
+      for (const row of rows) {
+        total++;
+        const tsMs = parseValidCalendarUtcIsoMs(row.timestamp_utc);
+        if (tsMs !== null) {
+          if (
+            firstObsMs === null ||
+            tsMs < firstObsMs ||
+            (tsMs === firstObsMs && compareCodeUnits(row.timestamp_utc, firstObsUtc!) < 0)
+          ) {
+            firstObsMs = tsMs;
+            firstObsUtc = row.timestamp_utc;
+          }
+          if (
+            lastObsMs === null ||
+            tsMs > lastObsMs ||
+            (tsMs === lastObsMs && compareCodeUnits(row.timestamp_utc, lastObsUtc!) > 0)
+          ) {
+            lastObsMs = tsMs;
+            lastObsUtc = row.timestamp_utc;
+          }
+        }
+
+        if (typeof row.water_level_meters === 'number' && Number.isFinite(row.water_level_meters)) {
+          if (minWater === null || row.water_level_meters < minWater) {
+            minWater = row.water_level_meters;
+          }
+          if (maxWater === null || row.water_level_meters > maxWater) {
+            maxWater = row.water_level_meters;
+          }
+          sumWater += row.water_level_meters;
+          finiteWaterCount++;
+        }
+      }
+
+      lastRowId = rows[rows.length - 1]._rowid;
+      if (rows.length < SQLITE_KEYSET_BATCH_SIZE) {
+        break;
+      }
     }
 
-    const hasSufficientObservations = stats.total >= CALIBRATION_REQUIREMENTS.MIN_OBSERVATIONS;
+    let spanDays = 0;
+    if (firstObsMs !== null && lastObsMs !== null) {
+      const rawSpan = (lastObsMs - firstObsMs) / (1000 * 60 * 60 * 24);
+      spanDays = Number.isFinite(rawSpan)
+        ? Math.max(0, Math.round(rawSpan * 100) / 100)
+        : 0;
+    }
+
+    const avgRaw = finiteWaterCount > 0 ? sumWater / finiteWaterCount : null;
+    const minWaterLevelMeters =
+      minWater !== null && Number.isFinite(minWater) ? Math.round(minWater * 1000) / 1000 : null;
+    const maxWaterLevelMeters =
+      maxWater !== null && Number.isFinite(maxWater) ? Math.round(maxWater * 1000) / 1000 : null;
+    const averageWaterLevelMeters =
+      avgRaw !== null && Number.isFinite(avgRaw) ? Math.round(avgRaw * 1000) / 1000 : null;
+
+    const hasSufficientObservations = total >= CALIBRATION_REQUIREMENTS.MIN_OBSERVATIONS;
     const hasSufficientTimeSpan = spanDays >= CALIBRATION_REQUIREMENTS.MIN_SPAN_DAYS;
     const isDatumValidated = Boolean(station.verticalDatum);
 
     const reasons: string[] = [];
     if (!hasSufficientObservations) {
       reasons.push(
-        `Insufficient observations: ${stats.total} found, minimum required is ${CALIBRATION_REQUIREMENTS.MIN_OBSERVATIONS}`
+        `Insufficient observations: ${total} found, minimum required is ${CALIBRATION_REQUIREMENTS.MIN_OBSERVATIONS}`
       );
     }
     if (!hasSufficientTimeSpan) {
@@ -883,13 +1192,22 @@ export class HydrographicRepository {
       stationId: station.id,
       stationName: station.name,
       verticalDatum: station.verticalDatum,
-      totalObservations: stats.total,
-      firstObservationUtc: stats.first_obs,
-      lastObservationUtc: stats.last_obs,
+      totalObservations: total,
+      firstObservationUtc: firstObsUtc,
+      lastObservationUtc: lastObsUtc,
       observationSpanDays: spanDays,
-      minWaterLevelMeters: stats.min_val !== null ? Math.round(stats.min_val * 1000) / 1000 : null,
-      maxWaterLevelMeters: stats.max_val !== null ? Math.round(stats.max_val * 1000) / 1000 : null,
-      averageWaterLevelMeters: stats.avg_val !== null ? Math.round(stats.avg_val * 1000) / 1000 : null,
+      minWaterLevelMeters:
+        minWaterLevelMeters !== null && Number.isFinite(minWaterLevelMeters)
+          ? minWaterLevelMeters
+          : null,
+      maxWaterLevelMeters:
+        maxWaterLevelMeters !== null && Number.isFinite(maxWaterLevelMeters)
+          ? maxWaterLevelMeters
+          : null,
+      averageWaterLevelMeters:
+        averageWaterLevelMeters !== null && Number.isFinite(averageWaterLevelMeters)
+          ? averageWaterLevelMeters
+          : null,
       calibrationReadiness: {
         hasSufficientObservations,
         hasSufficientTimeSpan,

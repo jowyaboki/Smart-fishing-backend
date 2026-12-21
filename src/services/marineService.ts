@@ -8,6 +8,7 @@ import {
   ITidePredictionProvider,
   mapForecastToResponse,
   mapTidesToResponse,
+  MarineDataValidationError,
 } from '../domain/marineModels';
 import { OpenMeteoMarineProvider } from './marine/providers/openMeteoProvider';
 import { SimulatedMarineProvider } from './marine/providers/simulatedMarineProvider';
@@ -164,17 +165,27 @@ export class MarineService {
    */
   public static async getTides(latitude: number, longitude: number, dateStr?: string): Promise<TidePredictionResponse> {
     const targetDate = dateStr ? new Date(dateStr) : new Date();
-    const isoDate = targetDate.toISOString().split('T')[0];
-    const cacheKey = getTidesCacheKey(latitude, longitude, isoDate, this.tideProvider.providerId);
+    if (isNaN(targetDate.getTime())) {
+      throw new MarineDataValidationError(`Invalid date string for tide prediction: '${dateStr}'`);
+    }
+    const cacheKey = getTidesCacheKey(latitude, longitude, targetDate, this.tideProvider.providerId);
 
     const cached = this.cache.get(cacheKey);
     if (cached) {
+      cached.location = { latitude, longitude };
+      if (cached.provenance) {
+        cached.provenance.coordinates = { latitude, longitude };
+      }
       return cached;
     }
 
     return this.deduplicator.execute(cacheKey, async () => {
       const rechecked = this.cache.get(cacheKey);
       if (rechecked) {
+        rechecked.location = { latitude, longitude };
+        if (rechecked.provenance) {
+          rechecked.provenance.coordinates = { latitude, longitude };
+        }
         return rechecked;
       }
 

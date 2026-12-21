@@ -27,16 +27,27 @@ describe('BoundedMarineCache & Cache Keys', () => {
       expect(k1).not.toBe(k4);
     });
 
-    it('generates collision-resistant keys for tides', () => {
-      const t1 = getTidesCacheKey(33.58, -7.61, '2026-11-08T12:00:00Z', 'simulated-tide-engine');
-      const t2 = getTidesCacheKey(33.58, -7.61, '2026-11-09T00:00:00Z', 'simulated-tide-engine');
-      expect(t1).toBe('tides:simulated-tide-engine:33.58:-7.61:2026-11-08');
-      expect(t2).toBe('tides:simulated-tide-engine:33.58:-7.61:2026-11-09');
+    it('generates collision-resistant keys for tides with exact coordinates and UTC instant identity (P1 & P2)', () => {
+      const t1 = getTidesCacheKey(33.581, -7.611, '2026-11-08T12:00:00Z', 'simulated-tide-engine');
+      const t2 = getTidesCacheKey(33.581, -7.611, '2026-11-08T18:00:00Z', 'simulated-tide-engine');
+      expect(t1).toBe('tides:simulated-tide-engine:33.581:-7.611:2026-11-08T12:00:00.000Z');
+      expect(t2).toBe('tides:simulated-tide-engine:33.581:-7.611:2026-11-08T18:00:00.000Z');
       expect(t1).not.toBe(t2);
 
-      // Default provider should be 'moroccan-harmonic-engine'
-      const tDefault = getTidesCacheKey(33.58, -7.61, '2026-11-08');
-      expect(tDefault).toBe('tides:moroccan-harmonic-engine:33.58:-7.61:2026-11-08');
+      // Equivalent representations of same instant produce identical keys
+      const tEquiv1 = getTidesCacheKey(33.58, -7.61, '2026-11-08T12:00:00Z');
+      const tEquiv2 = getTidesCacheKey(33.58, -7.61, new Date('2026-11-08T12:00:00Z'));
+      expect(tEquiv1).toBe(tEquiv2);
+
+      // Distinct coordinates that previously rounded to 33.58 / -7.61 now produce distinct keys
+      const tCoord1 = getTidesCacheKey(33.581, -7.611, '2026-11-08T12:00:00Z');
+      const tCoord2 = getTidesCacheKey(33.589, -7.619, '2026-11-08T12:00:00Z');
+      expect(tCoord1).not.toBe(tCoord2);
+
+      // Instants separated by 1ms produce distinct keys
+      const tMs1 = getTidesCacheKey(33.58, -7.61, '2026-11-08T12:00:00.000Z');
+      const tMs2 = getTidesCacheKey(33.58, -7.61, '2026-11-08T12:00:00.001Z');
+      expect(tMs1).not.toBe(tMs2);
     });
   });
 

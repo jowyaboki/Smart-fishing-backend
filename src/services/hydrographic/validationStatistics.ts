@@ -4,6 +4,9 @@ import {
   StatisticalMetrics,
   ValidationObservationPair,
 } from '../../domain/tideValidationModels';
+import { isValidCalendarUtcIso, parseValidCalendarUtcIsoMs } from '../../utils/utcDate';
+
+export { isValidCalendarUtcIso, parseValidCalendarUtcIsoMs };
 
 /**
  * Calculates statistical metrics (Bias, MAE, RMSE, StdDev, MaxAbsError, MinAbsError)
@@ -170,69 +173,6 @@ export interface ExtremaPoint {
 /**
  * Detects local extrema (high and low peaks) from discrete water level time-series.
  * Replaces permissive filtering with an explicit deterministic validation policy:
- * - Validates timestamp format (must be valid string ending in 'Z').
- * - Validates timeMs and heightMeters with Number.isFinite().
- * - Verifies timestampUtc and timeMs represent the exact same millisecond.
- * - Detects duplicate timestamps.
- * Throws explicit descriptive errors on any invalid point rather than silently corrupting results.
- */
-const ISO_8601_UTC_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.(\d{1,3}))?Z$/;
-
-/**
- * Validates whether an ISO 8601 UTC string is not only syntactically valid,
- * but represents a real calendar date and valid time components (including leap year rules).
- */
-/**
- * Validates whether an ISO 8601 UTC string is not only syntactically valid,
- * but represents a real calendar date and valid time components (including leap year rules).
- *
- * Supported Year Range:
- * Formally supports years 0000 through 9999.
- * Uses new Date(0) with explicit setUTCFullYear(year, month - 1, day) and setUTCHours()
- * to eliminate the legacy JavaScript Date.UTC(0..99) mapping to 1900..1999.
- */
-export function isValidCalendarUtcIso(isoString: string): boolean {
-  if (typeof isoString !== 'string') return false;
-  const match = ISO_8601_UTC_REGEX.exec(isoString);
-  if (!match) return false;
-
-  const year = parseInt(match[1], 10);
-  const month = parseInt(match[2], 10);
-  const day = parseInt(match[3], 10);
-  const hour = parseInt(match[4], 10);
-  const minute = parseInt(match[5], 10);
-  const second = parseInt(match[6], 10);
-  const ms = match[8] ? parseInt(match[8].padEnd(3, '0'), 10) : 0;
-
-  if (year < 0 || year > 9999) return false;
-  if (month < 1 || month > 12) return false;
-  if (hour < 0 || hour > 23) return false;
-  if (minute < 0 || minute > 59) return false;
-  if (second < 0 || second > 59) return false;
-  if (ms < 0 || ms > 999) return false;
-
-  // Use setUTCFullYear on an epoch date to avoid Date.UTC(year 0..99) legacy mapping to 1900..1999
-  const date = new Date(0);
-  date.setUTCFullYear(year, month - 1, day);
-  date.setUTCHours(hour, minute, second, ms);
-
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day ||
-    date.getUTCHours() !== hour ||
-    date.getUTCMinutes() !== minute ||
-    date.getUTCSeconds() !== second ||
-    date.getUTCMilliseconds() !== ms
-  ) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Detects local extrema (high and low peaks) from discrete water level time-series.
- * Replaces permissive filtering with an explicit deterministic validation policy:
  * - Validates every supplied point BEFORE returning any result (including empty or short datasets of 1 or 2 points).
  * - Validates strict ISO 8601 UTC timestamp syntax via regex and Date parsing.
  * - Enforces Number.isFinite() on timeMs and heightMeters.
@@ -257,14 +197,9 @@ export function detectLocalExtrema(points: DiscreteWaterLevelPoint[]): ExtremaPo
       throw new Error(`Invalid water level point at index ${i}`);
     }
 
-    if (!isValidCalendarUtcIso(p.timestampUtc)) {
+    const parsedMs = parseValidCalendarUtcIsoMs(p.timestampUtc);
+    if (parsedMs === null) {
       throw new Error(`Invalid ISO 8601 UTC timestamp at index ${i}: '${p?.timestampUtc}'`);
-    }
-
-    const parsedDate = new Date(p.timestampUtc);
-    const parsedMs = parsedDate.getTime();
-    if (isNaN(parsedMs)) {
-      throw new Error(`Malformed timestamp at index ${i}: '${p.timestampUtc}'`);
     }
 
     if (typeof p.timeMs !== 'number' || !Number.isFinite(p.timeMs)) {
@@ -292,30 +227,50 @@ export function detectLocalExtrema(points: DiscreteWaterLevelPoint[]): ExtremaPo
     return [];
   }
 
-  // Ensure chronological order deterministically without mutating input
-  const sorted = [...points].sort((a, b) => a.timeMs - b.timeMs);
+  // Ensure chronological order deterministically without mutating input with tie-breaker
+  const sorted = [...points].sort((a, b) => {
+    if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+    return a.timestampUtc < b.timestampUtc ? -1 : a.timestampUtc > b.timestampUtc ? 1 : 0;
+  });
   const extrema: ExtremaPoint[] = [];
 
-  for (let i = 1; i < sorted.length - 1; i++) {
-    const prev = sorted[i - 1].heightMeters;
-    const curr = sorted[i].heightMeters;
-    const next = sorted[i + 1].heightMeters;
+  let i = 0;
+  while (i < sorted.length) {
+    let start = i;
+    let end = i;
+    while (end + 1 < sorted.length && sorted[end + 1].heightMeters === sorted[start].heightMeters) {
+      end++;
+    }
 
-    if (curr > prev && curr >= next) {
+    const val = sorted[start].heightMeters;
+    const leftVal = start > 0 ? sorted[start - 1].heightMeters : undefined;
+    const rightVal = end < sorted.length - 1 ? sorted[end + 1].heightMeters : undefined;
+
+    let isMax = false;
+    let isMin = false;
+
+    if (leftVal !== undefined && rightVal !== undefined) {
+      if (val > leftVal && val > rightVal) isMax = true;
+      else if (val < leftVal && val < rightVal) isMin = true;
+    } else if (leftVal !== undefined && rightVal === undefined) {
+      if (end > start && val > leftVal) isMax = true;
+      else if (end > start && val < leftVal) isMin = true;
+    } else if (leftVal === undefined && rightVal !== undefined) {
+      if (end > start && val > rightVal) isMax = true;
+      else if (end > start && val < rightVal) isMin = true;
+    }
+
+    if (isMax || isMin) {
+      const midIdx = Math.floor((start + end) / 2);
       extrema.push({
-        type: 'High',
-        timestampUtc: sorted[i].timestampUtc,
-        timeMs: sorted[i].timeMs,
-        heightMeters: curr,
-      });
-    } else if (curr < prev && curr <= next) {
-      extrema.push({
-        type: 'Low',
-        timestampUtc: sorted[i].timestampUtc,
-        timeMs: sorted[i].timeMs,
-        heightMeters: curr,
+        type: isMax ? 'High' : 'Low',
+        timestampUtc: sorted[midIdx].timestampUtc,
+        timeMs: sorted[midIdx].timeMs,
+        heightMeters: val,
       });
     }
+
+    i = end + 1;
   }
 
   return extrema;
@@ -361,7 +316,7 @@ export function calculatePeakValidationMetrics(
   const observedExtrema = detectLocalExtrema(observedPoints);
   const predictedExtrema = detectLocalExtrema(predictedPoints);
 
-  // Compute observed sampling interval if not provided
+  // Compute observed sampling interval if not provided (examining all points without 50-point limit)
   let samplingIntervalMinutes = options.medianObsIntervalMinutes ?? 60;
   if (observedPoints && observedPoints.length >= 2 && !options.medianObsIntervalMinutes) {
     const validObs = observedPoints.filter(
@@ -370,8 +325,8 @@ export function calculatePeakValidationMetrics(
     if (validObs.length >= 2) {
       const diffs: number[] = [];
       const sortedObs = [...validObs].sort((a, b) => a.timeMs - b.timeMs);
-      for (let i = 1; i < Math.min(sortedObs.length, 50); i++) {
-        const diffMin = (sortedObs[i].timeMs - sortedObs[i - 1].timeMs) / (60 * 1000);
+      for (let idx = 1; idx < sortedObs.length; idx++) {
+        const diffMin = (sortedObs[idx].timeMs - sortedObs[idx - 1].timeMs) / (60 * 1000);
         if (Number.isFinite(diffMin) && diffMin > 0) {
           diffs.push(diffMin);
         }
