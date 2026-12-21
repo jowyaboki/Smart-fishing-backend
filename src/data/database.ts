@@ -1,56 +1,156 @@
+import path from 'path';
 import Database, { Database as DatabaseType } from 'better-sqlite3';
 import { config } from '../config';
 import { SEED_KNOTS, SEED_SPECIES } from './seedData';
+
+const PROJECT_ROOT_DIR = path.resolve(__dirname, '..', '..');
+const DEFAULT_REAL_DATABASE_FILENAME = 'smart_fishing.db';
+
+export class TestDatabaseIsolationError extends Error {
+  public readonly attemptedPath: string;
+
+  constructor(attemptedPath: string) {
+    super(
+      `Refusing to open real database path "${attemptedPath}" in test environment. Tests must use ":memory:" or an isolated temporary path.`
+    );
+    this.name = 'TestDatabaseIsolationError';
+    this.attemptedPath = attemptedPath;
+    Object.setPrototypeOf(this, TestDatabaseIsolationError.prototype);
+  }
+}
+
+function isTestExecutionEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true' ||
+    config.nodeEnv === 'test'
+  );
+}
+
+function extractSqlitePathFromUri(rawPath: string): string {
+  if (!rawPath.startsWith('file:')) {
+    return rawPath;
+  }
+  const withoutScheme = rawPath.slice('file:'.length);
+  const queryIndex = withoutScheme.indexOf('?');
+  const pathPart = queryIndex === -1 ? withoutScheme : withoutScheme.slice(0, queryIndex);
+  if (pathPart === ':memory:' || pathPart === '') {
+    return ':memory:';
+  }
+  try {
+    return decodeURIComponent(pathPart);
+  } catch {
+    return pathPart;
+  }
+}
+
+export function isForbiddenRealDatabasePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed === '' || trimmed === ':memory:') {
+    return false;
+  }
+  const normalizedTarget = extractSqlitePathFromUri(trimmed);
+  if (normalizedTarget === '' || normalizedTarget === ':memory:') {
+    return false;
+  }
+
+  const resolvedTarget = path.resolve(normalizedTarget);
+  const forbiddenTargets = new Set<string>([
+    path.resolve(process.cwd(), DEFAULT_REAL_DATABASE_FILENAME),
+    path.resolve(PROJECT_ROOT_DIR, DEFAULT_REAL_DATABASE_FILENAME),
+  ]);
+
+  return forbiddenTargets.has(resolvedTarget);
+}
+
+export function assertDatabasePathAllowedInCurrentEnv(dbPath: string): void {
+  if (!isTestExecutionEnvironment()) {
+    return;
+  }
+  if (isForbiddenRealDatabasePath(dbPath)) {
+    throw new TestDatabaseIsolationError(dbPath);
+  }
+}
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
 let dbInstance: DatabaseType | null = null;
 
-export function getDatabase(dbPath: string = config.databasePath): DatabaseType {
-  if (dbInstance) {
-    return dbInstance;
-  }
+export const INITIAL_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
-  dbInstance = new Database(dbPath);
-  dbInstance.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
-  dbInstance.pragma('journal_mode = WAL');
-  dbInstance.pragma('foreign_keys = ON');
-
-  initializeSchema(dbInstance);
-  seedInitialData(dbInstance);
-
-  return dbInstance;
+export interface SchemaMigration {
+  version: number;
+  name: string;
+  up: (db: DatabaseType) => void;
 }
 
-export function closeDatabase(): void {
-  if (!dbInstance) {
-    return;
-  }
+export interface MigrationRunSummary {
+  previousVersion: number;
+  currentVersion: number;
+  appliedVersions: number[];
+  adoptedLegacySchema: boolean;
+}
 
-  const current = dbInstance;
-  if (!current.open) {
-    dbInstance = null;
-    return;
-  }
+export class DatabaseMigrationError extends Error {
+  public readonly currentVersion: number;
+  public readonly targetVersion: number;
 
-  try {
-    current.close();
-    dbInstance = null;
-  } catch (err) {
-    if (!current.open) {
-      dbInstance = null;
-    }
-    throw err;
+  constructor(message: string, currentVersion: number, targetVersion: number) {
+    super(message);
+    this.name = 'DatabaseMigrationError';
+    this.currentVersion = currentVersion;
+    this.targetVersion = targetVersion;
+    Object.setPrototypeOf(this, DatabaseMigrationError.prototype);
   }
 }
 
-export function setDatabaseForTesting(db: DatabaseType): void {
-  dbInstance = db;
-  initializeSchema(dbInstance);
-  seedInitialData(dbInstance);
+export class UnsupportedSchemaVersionError extends DatabaseMigrationError {
+  constructor(message: string, currentVersion: number, targetVersion: number) {
+    super(message, currentVersion, targetVersion);
+    this.name = 'UnsupportedSchemaVersionError';
+    Object.setPrototypeOf(this, UnsupportedSchemaVersionError.prototype);
+  }
 }
 
-function initializeSchema(db: DatabaseType): void {
+const BASELINE_TABLE_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  users: ['id', 'email', 'password_hash', 'name', 'created_at'],
+  fishing_sessions: ['id', 'user_id', 'title', 'spot_name', 'latitude', 'longitude', 'start_time', 'created_at'],
+  catch_records: ['id', 'session_id', 'user_id', 'species_name', 'caught_at', 'created_at'],
+  fish_species: ['id', 'common_name', 'scientific_name', 'category', 'preferred_bait'],
+  fishing_knots: ['id', 'name', 'purpose', 'difficulty', 'strength_percentage', 'instructions'],
+  hydrographic_stations: ['id', 'name', 'region', 'latitude', 'longitude', 'vertical_datum', 'status'],
+  hydrographic_observations: [
+    'id',
+    'station_id',
+    'timestamp_utc',
+    'water_level_meters',
+    'vertical_datum',
+    'raw_value',
+    'raw_unit',
+    'quality_tier',
+    'data_status',
+    'provenance',
+  ],
+  ingestion_batches: ['id', 'total_rows', 'imported_count', 'duplicate_count', 'error_count', 'status', 'started_at', 'completed_at'],
+  tide_validation_runs: [
+    'id',
+    'station_id',
+    'station_name',
+    'period_start_utc',
+    'period_end_utc',
+    'executed_at_utc',
+    'status',
+    'suitability',
+    'excluded_count',
+    'is_calibration_enabled',
+    'metadata',
+  ],
+};
+
+const BASELINE_TABLE_NAMES = Object.keys(BASELINE_TABLE_REQUIRED_COLUMNS);
+
+function createBaselineSchemaV1(db: DatabaseType): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -137,6 +237,22 @@ function initializeSchema(db: DatabaseType): void {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS ingestion_batches (
+      id TEXT PRIMARY KEY,
+      filename TEXT,
+      station_id TEXT,
+      total_rows INTEGER NOT NULL DEFAULT 0,
+      imported_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      error_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      errors TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE SET NULL
+    );
+
     CREATE TABLE IF NOT EXISTS hydrographic_observations (
       id TEXT PRIMARY KEY,
       station_id TEXT NOT NULL,
@@ -153,22 +269,6 @@ function initializeSchema(db: DatabaseType): void {
       FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE CASCADE,
       FOREIGN KEY (import_batch_id) REFERENCES ingestion_batches (id) ON DELETE SET NULL,
       CONSTRAINT uq_station_timestamp UNIQUE (station_id, timestamp_utc)
-    );
-
-    CREATE TABLE IF NOT EXISTS ingestion_batches (
-      id TEXT PRIMARY KEY,
-      filename TEXT,
-      station_id TEXT,
-      total_rows INTEGER NOT NULL DEFAULT 0,
-      imported_count INTEGER NOT NULL DEFAULT 0,
-      duplicate_count INTEGER NOT NULL DEFAULT 0,
-      error_count INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL,
-      started_at TEXT NOT NULL,
-      completed_at TEXT NOT NULL,
-      errors TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE SET NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_observations_station_time ON hydrographic_observations(station_id, timestamp_utc DESC);
@@ -197,6 +297,529 @@ function initializeSchema(db: DatabaseType): void {
 
     CREATE INDEX IF NOT EXISTS idx_validation_runs_station ON tide_validation_runs(station_id, executed_at_utc DESC);
   `);
+}
+
+function createSchemaInvariantTriggersV2(db: DatabaseType): void {
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_users_validate_insert
+    BEFORE INSERT ON users
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'users.id must not be empty')
+        WHEN length(trim(NEW.email)) = 0 THEN RAISE(ABORT, 'users.email must not be empty')
+        WHEN length(trim(NEW.password_hash)) = 0 THEN RAISE(ABORT, 'users.password_hash must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'users.name must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'users.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_validate_update
+    BEFORE UPDATE ON users
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'users.id must not be empty')
+        WHEN length(trim(NEW.email)) = 0 THEN RAISE(ABORT, 'users.email must not be empty')
+        WHEN length(trim(NEW.password_hash)) = 0 THEN RAISE(ABORT, 'users.password_hash must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'users.name must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'users.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_fishing_sessions_validate_insert
+    BEFORE INSERT ON fishing_sessions
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'fishing_sessions.id must not be empty')
+        WHEN length(trim(NEW.user_id)) = 0 THEN RAISE(ABORT, 'fishing_sessions.user_id must not be empty')
+        WHEN length(trim(NEW.title)) = 0 THEN RAISE(ABORT, 'fishing_sessions.title must not be empty')
+        WHEN length(trim(NEW.spot_name)) = 0 THEN RAISE(ABORT, 'fishing_sessions.spot_name must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'fishing_sessions.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'fishing_sessions.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.water_temperature IS NOT NULL AND (typeof(NEW.water_temperature) NOT IN ('integer', 'real') OR abs(NEW.water_temperature) >= 1e308)
+          THEN RAISE(ABORT, 'fishing_sessions.water_temperature must be finite')
+        WHEN length(trim(NEW.start_time)) = 0 THEN RAISE(ABORT, 'fishing_sessions.start_time must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'fishing_sessions.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_fishing_sessions_validate_update
+    BEFORE UPDATE ON fishing_sessions
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'fishing_sessions.id must not be empty')
+        WHEN length(trim(NEW.user_id)) = 0 THEN RAISE(ABORT, 'fishing_sessions.user_id must not be empty')
+        WHEN length(trim(NEW.title)) = 0 THEN RAISE(ABORT, 'fishing_sessions.title must not be empty')
+        WHEN length(trim(NEW.spot_name)) = 0 THEN RAISE(ABORT, 'fishing_sessions.spot_name must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'fishing_sessions.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'fishing_sessions.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.water_temperature IS NOT NULL AND (typeof(NEW.water_temperature) NOT IN ('integer', 'real') OR abs(NEW.water_temperature) >= 1e308)
+          THEN RAISE(ABORT, 'fishing_sessions.water_temperature must be finite')
+        WHEN length(trim(NEW.start_time)) = 0 THEN RAISE(ABORT, 'fishing_sessions.start_time must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'fishing_sessions.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_catch_records_validate_insert
+    BEFORE INSERT ON catch_records
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'catch_records.id must not be empty')
+        WHEN length(trim(NEW.session_id)) = 0 THEN RAISE(ABORT, 'catch_records.session_id must not be empty')
+        WHEN length(trim(NEW.user_id)) = 0 THEN RAISE(ABORT, 'catch_records.user_id must not be empty')
+        WHEN length(trim(NEW.species_name)) = 0 THEN RAISE(ABORT, 'catch_records.species_name must not be empty')
+        WHEN NEW.weight_kg IS NOT NULL AND (typeof(NEW.weight_kg) NOT IN ('integer', 'real') OR NEW.weight_kg <= 0 OR abs(NEW.weight_kg) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.weight_kg must be finite and > 0')
+        WHEN NEW.length_cm IS NOT NULL AND (typeof(NEW.length_cm) NOT IN ('integer', 'real') OR NEW.length_cm <= 0 OR abs(NEW.length_cm) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.length_cm must be finite and > 0')
+        WHEN NEW.depth_meters IS NOT NULL AND (typeof(NEW.depth_meters) NOT IN ('integer', 'real') OR NEW.depth_meters < 0 OR abs(NEW.depth_meters) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.depth_meters must be finite and >= 0')
+        WHEN length(trim(NEW.caught_at)) = 0 THEN RAISE(ABORT, 'catch_records.caught_at must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'catch_records.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_catch_records_validate_update
+    BEFORE UPDATE ON catch_records
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'catch_records.id must not be empty')
+        WHEN length(trim(NEW.session_id)) = 0 THEN RAISE(ABORT, 'catch_records.session_id must not be empty')
+        WHEN length(trim(NEW.user_id)) = 0 THEN RAISE(ABORT, 'catch_records.user_id must not be empty')
+        WHEN length(trim(NEW.species_name)) = 0 THEN RAISE(ABORT, 'catch_records.species_name must not be empty')
+        WHEN NEW.weight_kg IS NOT NULL AND (typeof(NEW.weight_kg) NOT IN ('integer', 'real') OR NEW.weight_kg <= 0 OR abs(NEW.weight_kg) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.weight_kg must be finite and > 0')
+        WHEN NEW.length_cm IS NOT NULL AND (typeof(NEW.length_cm) NOT IN ('integer', 'real') OR NEW.length_cm <= 0 OR abs(NEW.length_cm) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.length_cm must be finite and > 0')
+        WHEN NEW.depth_meters IS NOT NULL AND (typeof(NEW.depth_meters) NOT IN ('integer', 'real') OR NEW.depth_meters < 0 OR abs(NEW.depth_meters) >= 1e308)
+          THEN RAISE(ABORT, 'catch_records.depth_meters must be finite and >= 0')
+        WHEN length(trim(NEW.caught_at)) = 0 THEN RAISE(ABORT, 'catch_records.caught_at must not be empty')
+        WHEN length(trim(NEW.created_at)) = 0 THEN RAISE(ABORT, 'catch_records.created_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_fishing_knots_validate_insert
+    BEFORE INSERT ON fishing_knots
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'fishing_knots.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'fishing_knots.name must not be empty')
+        WHEN typeof(NEW.strength_percentage) != 'integer' OR NEW.strength_percentage < 0 OR NEW.strength_percentage > 100
+          THEN RAISE(ABORT, 'fishing_knots.strength_percentage must be an integer in [0, 100]')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_fishing_knots_validate_update
+    BEFORE UPDATE ON fishing_knots
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'fishing_knots.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'fishing_knots.name must not be empty')
+        WHEN typeof(NEW.strength_percentage) != 'integer' OR NEW.strength_percentage < 0 OR NEW.strength_percentage > 100
+          THEN RAISE(ABORT, 'fishing_knots.strength_percentage must be an integer in [0, 100]')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_insert
+    BEFORE INSERT ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_update
+    BEFORE UPDATE ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_observations_validate_insert
+    BEFORE INSERT ON hydrographic_observations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.station_id must not be empty')
+        WHEN length(trim(NEW.timestamp_utc)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.timestamp_utc must not be empty')
+        WHEN typeof(NEW.water_level_meters) NOT IN ('integer', 'real')
+          THEN RAISE(ABORT, 'hydrographic_observations.water_level_meters must be numeric')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_observations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN typeof(NEW.raw_value) NOT IN ('integer', 'real')
+          THEN RAISE(ABORT, 'hydrographic_observations.raw_value must be numeric')
+        WHEN NEW.quality_tier NOT IN ('observed', 'astronomical_forecast', 'numerical_forecast', 'estimated', 'simulated')
+          THEN RAISE(ABORT, 'hydrographic_observations.quality_tier is invalid')
+        WHEN length(trim(NEW.data_status)) = 0
+          THEN RAISE(ABORT, 'hydrographic_observations.data_status must not be empty')
+        WHEN length(trim(NEW.provenance)) = 0
+          THEN RAISE(ABORT, 'hydrographic_observations.provenance must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_observations_validate_update
+    BEFORE UPDATE ON hydrographic_observations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.station_id must not be empty')
+        WHEN length(trim(NEW.timestamp_utc)) = 0 THEN RAISE(ABORT, 'hydrographic_observations.timestamp_utc must not be empty')
+        WHEN typeof(NEW.water_level_meters) NOT IN ('integer', 'real')
+          THEN RAISE(ABORT, 'hydrographic_observations.water_level_meters must be numeric')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_observations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN typeof(NEW.raw_value) NOT IN ('integer', 'real')
+          THEN RAISE(ABORT, 'hydrographic_observations.raw_value must be numeric')
+        WHEN NEW.quality_tier NOT IN ('observed', 'astronomical_forecast', 'numerical_forecast', 'estimated', 'simulated')
+          THEN RAISE(ABORT, 'hydrographic_observations.quality_tier is invalid')
+        WHEN length(trim(NEW.data_status)) = 0
+          THEN RAISE(ABORT, 'hydrographic_observations.data_status must not be empty')
+        WHEN length(trim(NEW.provenance)) = 0
+          THEN RAISE(ABORT, 'hydrographic_observations.provenance must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_ingestion_batches_validate_insert
+    BEFORE INSERT ON ingestion_batches
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'ingestion_batches.id must not be empty')
+        WHEN typeof(NEW.total_rows) != 'integer' OR NEW.total_rows < 0
+          THEN RAISE(ABORT, 'ingestion_batches.total_rows must be an integer >= 0')
+        WHEN typeof(NEW.imported_count) != 'integer' OR NEW.imported_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.imported_count must be an integer >= 0')
+        WHEN typeof(NEW.duplicate_count) != 'integer' OR NEW.duplicate_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.duplicate_count must be an integer >= 0')
+        WHEN typeof(NEW.error_count) != 'integer' OR NEW.error_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.error_count must be an integer >= 0')
+        WHEN NEW.status NOT IN ('SUCCESS', 'PARTIAL', 'FAILED')
+          THEN RAISE(ABORT, 'ingestion_batches.status must be SUCCESS, PARTIAL, or FAILED')
+        WHEN length(trim(NEW.started_at)) = 0
+          THEN RAISE(ABORT, 'ingestion_batches.started_at must not be empty')
+        WHEN length(trim(NEW.completed_at)) = 0
+          THEN RAISE(ABORT, 'ingestion_batches.completed_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_ingestion_batches_validate_update
+    BEFORE UPDATE ON ingestion_batches
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'ingestion_batches.id must not be empty')
+        WHEN typeof(NEW.total_rows) != 'integer' OR NEW.total_rows < 0
+          THEN RAISE(ABORT, 'ingestion_batches.total_rows must be an integer >= 0')
+        WHEN typeof(NEW.imported_count) != 'integer' OR NEW.imported_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.imported_count must be an integer >= 0')
+        WHEN typeof(NEW.duplicate_count) != 'integer' OR NEW.duplicate_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.duplicate_count must be an integer >= 0')
+        WHEN typeof(NEW.error_count) != 'integer' OR NEW.error_count < 0
+          THEN RAISE(ABORT, 'ingestion_batches.error_count must be an integer >= 0')
+        WHEN NEW.status NOT IN ('SUCCESS', 'PARTIAL', 'FAILED')
+          THEN RAISE(ABORT, 'ingestion_batches.status must be SUCCESS, PARTIAL, or FAILED')
+        WHEN length(trim(NEW.started_at)) = 0
+          THEN RAISE(ABORT, 'ingestion_batches.started_at must not be empty')
+        WHEN length(trim(NEW.completed_at)) = 0
+          THEN RAISE(ABORT, 'ingestion_batches.completed_at must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_tide_validation_runs_validate_insert
+    BEFORE INSERT ON tide_validation_runs
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.station_id must not be empty')
+        WHEN length(trim(NEW.station_name)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.station_name must not be empty')
+        WHEN length(trim(NEW.period_start_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.period_start_utc must not be empty')
+        WHEN length(trim(NEW.period_end_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.period_end_utc must not be empty')
+        WHEN length(trim(NEW.executed_at_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.executed_at_utc must not be empty')
+        WHEN NEW.status NOT IN ('NOT_VERIFIED', 'SOFTWARE_TESTED', 'INTEGRATION_VERIFIED', 'EMPIRICALLY_VALIDATED')
+          THEN RAISE(ABORT, 'tide_validation_runs.status is invalid')
+        WHEN typeof(NEW.excluded_count) != 'integer' OR NEW.excluded_count < 0
+          THEN RAISE(ABORT, 'tide_validation_runs.excluded_count must be an integer >= 0')
+        WHEN NEW.is_calibration_enabled NOT IN (0, 1)
+          THEN RAISE(ABORT, 'tide_validation_runs.is_calibration_enabled must be 0 or 1')
+        WHEN length(trim(NEW.suitability)) = 0
+          THEN RAISE(ABORT, 'tide_validation_runs.suitability must not be empty')
+        WHEN length(trim(NEW.metadata)) = 0
+          THEN RAISE(ABORT, 'tide_validation_runs.metadata must not be empty')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_tide_validation_runs_validate_update
+    BEFORE UPDATE ON tide_validation_runs
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.station_id must not be empty')
+        WHEN length(trim(NEW.station_name)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.station_name must not be empty')
+        WHEN length(trim(NEW.period_start_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.period_start_utc must not be empty')
+        WHEN length(trim(NEW.period_end_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.period_end_utc must not be empty')
+        WHEN length(trim(NEW.executed_at_utc)) = 0 THEN RAISE(ABORT, 'tide_validation_runs.executed_at_utc must not be empty')
+        WHEN NEW.status NOT IN ('NOT_VERIFIED', 'SOFTWARE_TESTED', 'INTEGRATION_VERIFIED', 'EMPIRICALLY_VALIDATED')
+          THEN RAISE(ABORT, 'tide_validation_runs.status is invalid')
+        WHEN typeof(NEW.excluded_count) != 'integer' OR NEW.excluded_count < 0
+          THEN RAISE(ABORT, 'tide_validation_runs.excluded_count must be an integer >= 0')
+        WHEN NEW.is_calibration_enabled NOT IN (0, 1)
+          THEN RAISE(ABORT, 'tide_validation_runs.is_calibration_enabled must be 0 or 1')
+        WHEN length(trim(NEW.suitability)) = 0
+          THEN RAISE(ABORT, 'tide_validation_runs.suitability must not be empty')
+        WHEN length(trim(NEW.metadata)) = 0
+          THEN RAISE(ABORT, 'tide_validation_runs.metadata must not be empty')
+      END;
+    END;
+  `);
+}
+
+export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
+  {
+    version: 1,
+    name: 'baseline_schema',
+    up: createBaselineSchemaV1,
+  },
+  {
+    version: 2,
+    name: 'schema_invariant_triggers',
+    up: createSchemaInvariantTriggersV2,
+  },
+];
+
+function listUserTables(db: DatabaseType): string[] {
+  const rows = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .all() as Array<{ name: string }>;
+  return rows.map((r) => r.name);
+}
+
+function getTableColumnNames(db: DatabaseType, tableName: string): Set<string> {
+  const escaped = tableName.replace(/"/g, '""');
+  const rows = db.prepare(`PRAGMA table_info("${escaped}")`).all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+function validateExistingBaselineTables(db: DatabaseType, existingTables: readonly string[], currentVersion: number, targetVersion: number): number {
+  let matchedBaselineCount = 0;
+  for (const tableName of existingTables) {
+    const requiredCols = BASELINE_TABLE_REQUIRED_COLUMNS[tableName];
+    if (!requiredCols) {
+      continue;
+    }
+    matchedBaselineCount++;
+    const presentCols = getTableColumnNames(db, tableName);
+    const missingCols = requiredCols.filter((col) => !presentCols.has(col));
+    if (missingCols.length > 0) {
+      throw new DatabaseMigrationError(
+        `Incompatible existing table '${tableName}': missing required columns (${missingCols.join(', ')})`,
+        currentVersion,
+        targetVersion
+      );
+    }
+  }
+  return matchedBaselineCount;
+}
+
+export function getSchemaVersion(db: DatabaseType): number {
+  const raw = db.pragma('user_version', { simple: true });
+  return typeof raw === 'number' ? raw : Number(raw);
+}
+
+export function runDatabaseMigrations(
+  db: DatabaseType,
+  migrations: readonly SchemaMigration[] = SCHEMA_MIGRATIONS
+): MigrationRunSummary {
+  if (migrations.length === 0) {
+    throw new DatabaseMigrationError('Migration list must not be empty', getSchemaVersion(db), 0);
+  }
+
+  for (let i = 0; i < migrations.length; i++) {
+    const expectedVersion = i + 1;
+    if (!Number.isInteger(migrations[i].version) || migrations[i].version !== expectedVersion) {
+      throw new DatabaseMigrationError(
+        `Invalid migration sequence: expected version ${expectedVersion} at index ${i}, found ${migrations[i].version}`,
+        getSchemaVersion(db),
+        migrations[migrations.length - 1].version
+      );
+    }
+  }
+
+  const targetVersion = migrations[migrations.length - 1].version;
+  const previousVersion = getSchemaVersion(db);
+
+  if (!Number.isSafeInteger(previousVersion) || previousVersion < 0) {
+    throw new UnsupportedSchemaVersionError(
+      `Unsupported or invalid SQLite user_version: ${previousVersion}`,
+      previousVersion,
+      targetVersion
+    );
+  }
+
+  if (previousVersion > targetVersion) {
+    throw new UnsupportedSchemaVersionError(
+      `Database schema version ${previousVersion} is newer than supported version ${targetVersion}`,
+      previousVersion,
+      targetVersion
+    );
+  }
+
+  const existingTables = listUserTables(db);
+  const existingTableSet = new Set(existingTables);
+  let adoptedLegacySchema = false;
+
+  if (previousVersion >= INITIAL_SCHEMA_VERSION) {
+    const missingTables = BASELINE_TABLE_NAMES.filter((name) => !existingTableSet.has(name));
+    if (missingTables.length > 0) {
+      throw new DatabaseMigrationError(
+        `Inconsistent schema state at user_version=${previousVersion}: missing required tables (${missingTables.join(', ')})`,
+        previousVersion,
+        targetVersion
+      );
+    }
+    validateExistingBaselineTables(db, existingTables, previousVersion, targetVersion);
+  } else if (existingTables.length > 0) {
+    const matchedBaselineCount = validateExistingBaselineTables(
+      db,
+      existingTables,
+      previousVersion,
+      targetVersion
+    );
+    if (matchedBaselineCount === 0) {
+      throw new DatabaseMigrationError(
+        `Inconsistent unversioned database (user_version=0): unrecognized existing tables (${existingTables.join(', ')})`,
+        previousVersion,
+        targetVersion
+      );
+    }
+    adoptedLegacySchema = true;
+  }
+
+  const appliedVersions: number[] = [];
+  for (const migration of migrations) {
+    if (migration.version <= previousVersion) {
+      continue;
+    }
+
+    const executeAtomicMigration = db.transaction(() => {
+      migration.up(db);
+      db.pragma(`user_version = ${migration.version}`);
+    });
+
+    executeAtomicMigration();
+    appliedVersions.push(migration.version);
+  }
+
+  return {
+    previousVersion,
+    currentVersion: getSchemaVersion(db),
+    appliedVersions,
+    adoptedLegacySchema,
+  };
+}
+
+export function getDatabase(dbPath: string = config.databasePath): DatabaseType {
+  assertDatabasePathAllowedInCurrentEnv(dbPath);
+
+  if (dbInstance) {
+    return dbInstance;
+  }
+
+  const db = new Database(dbPath);
+  try {
+    db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
+
+    runDatabaseMigrations(db);
+    seedInitialData(db);
+
+    dbInstance = db;
+    return dbInstance;
+  } catch (err) {
+    if (db.open) {
+      try {
+        db.close();
+      } catch {
+        // Preserve original initialization/migration error
+      }
+    }
+    throw err;
+  }
+}
+
+export function closeDatabase(): void {
+  if (!dbInstance) {
+    return;
+  }
+
+  const current = dbInstance;
+  if (!current.open) {
+    dbInstance = null;
+    return;
+  }
+
+  try {
+    current.close();
+    dbInstance = null;
+  } catch (err) {
+    if (!current.open) {
+      dbInstance = null;
+    }
+    throw err;
+  }
+}
+
+export function setDatabaseForTesting(db: DatabaseType): void {
+  if (typeof db.name === 'string' && db.name.length > 0) {
+    assertDatabasePathAllowedInCurrentEnv(db.name);
+  }
+  db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  db.pragma('foreign_keys = ON');
+  runDatabaseMigrations(db);
+  seedInitialData(db);
+  dbInstance = db;
 }
 
 function seedInitialData(db: DatabaseType): void {

@@ -1,0 +1,1029 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import Database, { Database as DatabaseType } from 'better-sqlite3';
+import {
+  getDatabase,
+  closeDatabase,
+  setDatabaseForTesting,
+  getSchemaVersion,
+  runDatabaseMigrations,
+  SCHEMA_MIGRATIONS,
+  SchemaMigration,
+  CURRENT_SCHEMA_VERSION,
+  DatabaseMigrationError,
+  UnsupportedSchemaVersionError,
+  SQLITE_BUSY_TIMEOUT_MS,
+} from '../src/data/database';
+import { AuthService } from '../src/services/authService';
+import { JournalService } from '../src/services/journalService';
+import { EncyclopediaService } from '../src/services/encyclopediaService';
+import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
+import { TideValidationRun } from '../src/domain/tideValidationModels';
+
+function createTempDbPath(): { dir: string; dbPath: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-sqlite-t13-t2-'));
+  return { dir, dbPath: path.join(dir, 'isolated.db') };
+}
+
+function getSqliteErrorCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+function createLegacyUnversionedFullDb(dbPath: string): void {
+  const rawDb = new Database(dbPath);
+  try {
+    rawDb.exec(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        name TEXT NOT NULL,
+        preferred_region TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE fishing_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        spot_name TEXT NOT NULL,
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT,
+        water_temperature REAL,
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE catch_records (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        species_name TEXT NOT NULL,
+        weight_kg REAL,
+        length_cm REAL,
+        bait_used TEXT,
+        depth_meters REAL,
+        caught_at TEXT NOT NULL,
+        notes TEXT,
+        photo_url TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES fishing_sessions (id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE fish_species (
+        id TEXT PRIMARY KEY,
+        common_name TEXT NOT NULL,
+        scientific_name TEXT NOT NULL,
+        moroccan_name TEXT,
+        category TEXT NOT NULL,
+        preferred_bait TEXT NOT NULL,
+        optimal_tide TEXT NOT NULL,
+        optimal_water_temp_min REAL NOT NULL,
+        optimal_water_temp_max REAL NOT NULL,
+        optimal_wind_max_kmh REAL NOT NULL,
+        description TEXT NOT NULL,
+        min_legal_size_cm REAL
+      );
+
+      CREATE TABLE fishing_knots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        difficulty TEXT NOT NULL,
+        strength_percentage INTEGER NOT NULL,
+        instructions TEXT NOT NULL
+      );
+
+      CREATE TABLE hydrographic_stations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        region TEXT NOT NULL,
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        vertical_datum TEXT NOT NULL,
+        reference_offset_meters REAL DEFAULT 0.0,
+        sensor_type TEXT,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        metadata TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE ingestion_batches (
+        id TEXT PRIMARY KEY,
+        filename TEXT,
+        station_id TEXT,
+        total_rows INTEGER NOT NULL DEFAULT 0,
+        imported_count INTEGER NOT NULL DEFAULT 0,
+        duplicate_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        errors TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE hydrographic_observations (
+        id TEXT PRIMARY KEY,
+        station_id TEXT NOT NULL,
+        timestamp_utc TEXT NOT NULL,
+        water_level_meters REAL NOT NULL,
+        vertical_datum TEXT NOT NULL,
+        raw_value REAL NOT NULL,
+        raw_unit TEXT NOT NULL,
+        quality_tier TEXT NOT NULL DEFAULT 'observed',
+        data_status TEXT NOT NULL DEFAULT 'observation',
+        provenance TEXT NOT NULL,
+        import_batch_id TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE CASCADE,
+        FOREIGN KEY (import_batch_id) REFERENCES ingestion_batches (id) ON DELETE SET NULL,
+        CONSTRAINT uq_station_timestamp UNIQUE (station_id, timestamp_utc)
+      );
+
+      CREATE TABLE tide_validation_runs (
+        id TEXT PRIMARY KEY,
+        station_id TEXT NOT NULL,
+        station_name TEXT NOT NULL,
+        period_start_utc TEXT NOT NULL,
+        period_end_utc TEXT NOT NULL,
+        executed_at_utc TEXT NOT NULL,
+        status TEXT NOT NULL,
+        suitability TEXT NOT NULL,
+        statistics TEXT,
+        peak_metrics TEXT,
+        excluded_count INTEGER NOT NULL DEFAULT 0,
+        exclusion_reasons TEXT,
+        is_calibration_enabled INTEGER NOT NULL DEFAULT 0,
+        metadata TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE CASCADE
+      );
+    `);
+
+    rawDb
+      .prepare(
+        'INSERT INTO users (id, email, password_hash, name, preferred_region, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run('legacy-user-1', 'legacy@example.com', 'hash123', 'Legacy Angler', 'Agadir', '2025-01-10T08:00:00.000Z');
+
+    rawDb
+      .prepare(
+        'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        'legacy-session-1',
+        'legacy-user-1',
+        'Legacy Dawn Session',
+        'Anza Reef',
+        30.445,
+        -9.655,
+        '2025-01-10T06:00:00.000Z',
+        '2025-01-10T08:00:00.000Z'
+      );
+
+    rawDb
+      .prepare(
+        'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run('legacy-station-1', 'Legacy Port', 'Souss-Massa', 30.42, -9.6, 'CD', 'ACTIVE');
+
+    expect(rawDb.pragma('user_version', { simple: true })).toBe(0);
+  } finally {
+    rawDb.close();
+  }
+}
+
+function seedMinimalParentRows(db: DatabaseType): void {
+  db.prepare(
+    'INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run('u-parent', 'parent@example.com', 'hashed-pw', 'Parent User', '2026-01-01T00:00:00.000Z');
+
+  db.prepare(
+    'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    's-parent',
+    'u-parent',
+    'Parent Session',
+    'Tanger Jetty',
+    35.78,
+    -5.81,
+    '2026-01-01T05:00:00.000Z',
+    '2026-01-01T05:00:00.000Z'
+  );
+
+  db.prepare(
+    'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run('st-parent', 'Station Parent', 'Tanger-Tetouan', 35.78, -5.81, 'ZH', 'ACTIVE');
+
+  db.prepare(
+    'INSERT INTO ingestion_batches (id, station_id, total_rows, imported_count, duplicate_count, error_count, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    'batch-parent',
+    'st-parent',
+    1,
+    1,
+    0,
+    0,
+    'SUCCESS',
+    '2026-01-01T00:00:00.000Z',
+    '2026-01-01T00:01:00.000Z'
+  );
+}
+
+describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
+  const tempDirs: string[] = [];
+  const openRawDbs: DatabaseType[] = [];
+
+  afterEach(() => {
+    closeDatabase();
+    while (openRawDbs.length > 0) {
+      const db = openRawDbs.pop()!;
+      if (db.open) {
+        db.close();
+      }
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // 1. VERSIONNEMENT & MIGRATION HISTORIQUE (Scenarios 1-5)
+  // =========================================================================
+
+  it('Scenario 1: initializes a fresh database to CURRENT_SCHEMA_VERSION with all baseline tables and triggers', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    expect(db.pragma('user_version', { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
+
+    const tables = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name);
+
+    expect(tables).toEqual(
+      expect.arrayContaining([
+        'users',
+        'fishing_sessions',
+        'catch_records',
+        'fish_species',
+        'fishing_knots',
+        'hydrographic_stations',
+        'ingestion_batches',
+        'hydrographic_observations',
+        'tide_validation_runs',
+      ])
+    );
+
+    const triggers = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as Array<{ name: string }>
+    ).map((r) => r.name);
+    expect(triggers.length).toBeGreaterThanOrEqual(16);
+
+    expect((db.prepare('SELECT COUNT(*) as c FROM fish_species').get() as { c: number }).c).toBeGreaterThan(0);
+    expect((db.prepare('SELECT COUNT(*) as c FROM fishing_knots').get() as { c: number }).c).toBeGreaterThan(0);
+  });
+
+  it('Scenario 2: adopts an unversioned historical database (user_version = 0) non-destructively while preserving all rows', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+    createLegacyUnversionedFullDb(dbPath);
+
+    const db = getDatabase(dbPath);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+
+    const legacyUser = db.prepare('SELECT email, name FROM users WHERE id = ?').get('legacy-user-1') as {
+      email: string;
+      name: string;
+    };
+    const legacySession = db.prepare('SELECT title FROM fishing_sessions WHERE id = ?').get('legacy-session-1') as {
+      title: string;
+    };
+    const legacyStation = db.prepare('SELECT name FROM hydrographic_stations WHERE id = ?').get('legacy-station-1') as {
+      name: string;
+    };
+
+    expect(legacyUser).toEqual({ email: 'legacy@example.com', name: 'Legacy Angler' });
+    expect(legacySession.title).toBe('Legacy Dawn Session');
+    expect(legacyStation.name).toBe('Legacy Port');
+
+    // Also verifies adoption of partial early legacy schema (e.g. only users + fishing_sessions)
+    const partialDb = new Database(':memory:');
+    openRawDbs.push(partialDb);
+    partialDb.exec(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        name TEXT NOT NULL,
+        preferred_region TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO users (id, email, password_hash, name, created_at)
+      VALUES ('early-1', 'early@example.com', 'hash', 'Early User', '2024-01-01T00:00:00.000Z');
+    `);
+
+    const summary = runDatabaseMigrations(partialDb);
+    expect(summary.previousVersion).toBe(0);
+    expect(summary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(summary.adoptedLegacySchema).toBe(true);
+    expect(summary.appliedVersions).toEqual([1, 2]);
+    expect(partialDb.prepare('SELECT email FROM users WHERE id = ?').get('early-1')).toEqual({
+      email: 'early@example.com',
+    });
+  });
+
+  it('Scenario 3: performs zero migrations when database is already at CURRENT_SCHEMA_VERSION', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+
+    const firstRun = runDatabaseMigrations(db);
+    expect(firstRun.appliedVersions).toEqual([1, 2]);
+    expect(firstRun.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
+
+    const secondRun = runDatabaseMigrations(db);
+    expect(secondRun.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(secondRun.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(secondRun.appliedVersions).toEqual([]);
+    expect(secondRun.adoptedLegacySchema).toBe(false);
+  });
+
+  it('Scenario 4: rejects future schema versions cleanly without modifying data or poisoning singleton', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const setupDb = getDatabase(dbPath);
+    setupDb
+      .prepare('INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run('future-u1', 'future@example.com', 'hash', 'Future Guard', '2026-01-01T00:00:00.000Z');
+    setupDb.pragma('user_version = 99');
+    closeDatabase();
+
+    expect(() => getDatabase(dbPath)).toThrow(UnsupportedSchemaVersionError);
+
+    // Must not reset/drop existing data or leave a broken singleton open
+    const checkRaw = new Database(dbPath);
+    openRawDbs.push(checkRaw);
+    expect(getSchemaVersion(checkRaw)).toBe(99);
+    expect(checkRaw.prepare('SELECT id FROM users WHERE id = ?').get('future-u1')).toEqual({ id: 'future-u1' });
+
+    // Opening another valid DB works because failed getDatabase did not poison singleton
+    const validDb = getDatabase(':memory:');
+    expect(getSchemaVersion(validDb)).toBe(CURRENT_SCHEMA_VERSION);
+  });
+
+  it('Scenario 5: rejects inconsistent schema versions without resetting or deleting existing data', () => {
+    // Case A: Negative user_version
+    const negativeDb = new Database(':memory:');
+    openRawDbs.push(negativeDb);
+    negativeDb.pragma('user_version = -1');
+    expect(() => runDatabaseMigrations(negativeDb)).toThrow(UnsupportedSchemaVersionError);
+    expect(getSchemaVersion(negativeDb)).toBe(-1);
+
+    // Case B: user_version >= 1 on an empty database missing baseline tables
+    const missingTablesDb = new Database(':memory:');
+    openRawDbs.push(missingTablesDb);
+    missingTablesDb.pragma('user_version = 2');
+    expect(() => runDatabaseMigrations(missingTablesDb)).toThrow(DatabaseMigrationError);
+    expect(getSchemaVersion(missingTablesDb)).toBe(2);
+
+    // Case C: user_version = 0 with incompatible baseline table structure (preserves rows)
+    const incompatibleDb = new Database(':memory:');
+    openRawDbs.push(incompatibleDb);
+    incompatibleDb.exec("CREATE TABLE users (id TEXT PRIMARY KEY, nickname TEXT); INSERT INTO users VALUES ('1', 'keep');");
+    expect(() => runDatabaseMigrations(incompatibleDb)).toThrow(DatabaseMigrationError);
+    expect(incompatibleDb.prepare('SELECT nickname FROM users WHERE id = ?').get('1')).toEqual({ nickname: 'keep' });
+
+    // Case D: user_version = 0 with completely unrecognized tables (preserves rows)
+    const alienDb = new Database(':memory:');
+    openRawDbs.push(alienDb);
+    alienDb.exec("CREATE TABLE foreign_data (id TEXT PRIMARY KEY); INSERT INTO foreign_data VALUES ('keep-me');");
+    expect(() => runDatabaseMigrations(alienDb)).toThrow(DatabaseMigrationError);
+    expect(alienDb.prepare('SELECT id FROM foreign_data').all()).toEqual([{ id: 'keep-me' }]);
+  });
+
+  // =========================================================================
+  // 2. ATOMICITE & ROLLBACK (Scenarios 6-11)
+  // =========================================================================
+
+  it('Scenarios 6, 7, 8 & 9: applies migrations atomically, rolls back DDL/DML + user_version on failure, and retries cleanly', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    runDatabaseMigrations(db);
+    expect(getSchemaVersion(db)).toBe(2);
+
+    let shouldFail = true;
+    const migrationsWithV3: SchemaMigration[] = [
+      ...SCHEMA_MIGRATIONS,
+      {
+        version: 3,
+        name: 'add_station_notes_table',
+        up: (conn) => {
+          conn.exec('CREATE TABLE station_notes (id TEXT PRIMARY KEY, note TEXT NOT NULL);');
+          conn.prepare('INSERT INTO station_notes (id, note) VALUES (?, ?)').run('n1', 'Partial write');
+          if (shouldFail) {
+            throw new Error('Simulated mid-migration failure');
+          }
+        },
+      },
+    ];
+
+    // Scenario 7 & 8: failure mid-migration rolls back both table creation and user_version
+    expect(() => runDatabaseMigrations(db, migrationsWithV3)).toThrow('Simulated mid-migration failure');
+    expect(getSchemaVersion(db)).toBe(2);
+    const tableAfterFailure = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'station_notes'")
+      .get();
+    expect(tableAfterFailure).toBeUndefined();
+
+    // Scenario 6 & 9: fixing failure and retrying commits both changes and updates user_version cleanly
+    shouldFail = false;
+    const retrySummary = runDatabaseMigrations(db, migrationsWithV3);
+    expect(retrySummary.previousVersion).toBe(2);
+    expect(retrySummary.currentVersion).toBe(3);
+    expect(retrySummary.appliedVersions).toEqual([3]);
+    expect(getSchemaVersion(db)).toBe(3);
+    expect(db.prepare('SELECT note FROM station_notes WHERE id = ?').get('n1')).toEqual({
+      note: 'Partial write',
+    });
+  });
+
+  it('Scenario 10: applies multiple sequential migrations in deterministic order and rejects invalid sequence definitions', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+
+    const executionOrder: number[] = [];
+    const multiMigrations: SchemaMigration[] = [
+      ...SCHEMA_MIGRATIONS,
+      {
+        version: 3,
+        name: 'm3',
+        up: (conn) => {
+          executionOrder.push(3);
+          conn.exec('CREATE TABLE m3_log (step INTEGER NOT NULL); INSERT INTO m3_log VALUES (3);');
+        },
+      },
+      {
+        version: 4,
+        name: 'm4',
+        up: (conn) => {
+          executionOrder.push(4);
+          conn.exec('INSERT INTO m3_log VALUES (4);');
+        },
+      },
+    ];
+
+    const summary = runDatabaseMigrations(db, multiMigrations);
+    expect(summary.appliedVersions).toEqual([1, 2, 3, 4]);
+    expect(executionOrder).toEqual([3, 4]);
+    expect(getSchemaVersion(db)).toBe(4);
+    expect(db.prepare('SELECT step FROM m3_log').all()).toEqual([{ step: 3 }, { step: 4 }]);
+
+    // Rejects gapped / out-of-order migration list
+    const badSequence: SchemaMigration[] = [
+      SCHEMA_MIGRATIONS[0],
+      { version: 3, name: 'skipped_v2', up: () => undefined },
+    ];
+    expect(() => runDatabaseMigrations(new Database(':memory:'), badSequence)).toThrow(DatabaseMigrationError);
+  });
+
+  it('Scenario 11: repeated initialization and reopen are strictly idempotent without side effects', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const first = getDatabase(dbPath);
+    first
+      .prepare('INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run('idem-u1', 'idem@example.com', 'hash', 'Idempotent', '2026-01-01T00:00:00.000Z');
+    const summaryDuringSecondCheck = runDatabaseMigrations(first);
+    expect(summaryDuringSecondCheck.appliedVersions).toEqual([]);
+    closeDatabase();
+
+    const reopened = getDatabase(dbPath);
+    expect(getSchemaVersion(reopened)).toBe(CURRENT_SCHEMA_VERSION);
+    expect(reopened.prepare('SELECT email FROM users WHERE id = ?').get('idem-u1')).toEqual({
+      email: 'idem@example.com',
+    });
+  });
+
+  // =========================================================================
+  // 3. INVARIANTS DU SCHEMA (Scenarios 12-16)
+  // =========================================================================
+
+  it('Scenarios 12 & 14: rejects invalid direct SQLite INSERT/UPDATE invariant violations with controlled SqliteError', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+    seedMinimalParentRows(db);
+
+    const expectTriggerOrConstraintFailure = (fn: () => unknown, expectedCode = 'SQLITE_CONSTRAINT_TRIGGER') => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(getSqliteErrorCode(caught)).toBe(expectedCode);
+    };
+
+    // users invariants
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare('INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run('u2', '   ', 'hash', 'Name', '2026-01-01T00:00:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(
+      () =>
+        db
+          .prepare('INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run('u2', 'parent@example.com', 'hash', 'Dup Email', '2026-01-01T00:00:00.000Z'),
+      'SQLITE_CONSTRAINT_UNIQUE'
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db.prepare('UPDATE users SET name = ? WHERE id = ?').run('   ', 'u-parent')
+    );
+
+    // fishing_sessions invariants (coords range & non-numeric/infinite)
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('s-bad-lat', 'u-parent', 'Title', 'Spot', 95, -5, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('s-bad-lon', 'u-parent', 'Title', 'Spot', 35, -181, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, water_temperature, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          's-inf-temp',
+          'u-parent',
+          'Title',
+          'Spot',
+          35,
+          -5,
+          Number.POSITIVE_INFINITY,
+          '2026-01-01T00:00:00.000Z',
+          '2026-01-01T00:00:00.000Z'
+        )
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db.prepare('UPDATE fishing_sessions SET latitude = ? WHERE id = ?').run('invalid', 's-parent')
+    );
+
+    // catch_records invariants (weight_kg > 0, length_cm > 0, depth_meters >= 0)
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO catch_records (id, session_id, user_id, species_name, weight_kg, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('c-zero-w', 's-parent', 'u-parent', 'Loup', 0, '2026-01-01T06:00:00.000Z', '2026-01-01T06:00:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO catch_records (id, session_id, user_id, species_name, length_cm, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('c-neg-len', 's-parent', 'u-parent', 'Loup', -10, '2026-01-01T06:00:00.000Z', '2026-01-01T06:00:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO catch_records (id, session_id, user_id, species_name, depth_meters, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('c-neg-depth', 's-parent', 'u-parent', 'Loup', -1, '2026-01-01T06:00:00.000Z', '2026-01-01T06:00:00.000Z')
+    );
+
+    // fishing_knots strength_percentage [0, 100]
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO fishing_knots (id, name, purpose, difficulty, strength_percentage, instructions) VALUES (?, ?, ?, ?, ?, ?)'
+        )
+        .run('k-bad', 'Bad Knot', 'Line', 'Easy', 105, '["step"]')
+    );
+
+    // hydrographic_stations invariants
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('st-bad-datum', 'Bad Datum', 'Rabat', 34, -6.8, 'UNKNOWN', 'ACTIVE')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('st-bad-status', 'Bad Status', 'Rabat', 34, -6.8, 'LAT', 'BROKEN')
+    );
+
+    // hydrographic_observations invariants
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO hydrographic_observations (id, station_id, timestamp_utc, water_level_meters, vertical_datum, raw_value, raw_unit, quality_tier, data_status, provenance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'obs-bad-quality',
+          'st-parent',
+          '2026-01-01T01:00:00.000Z',
+          1.2,
+          'ZH',
+          1.2,
+          'm',
+          'fabricated',
+          'observation',
+          '{"source":"test"}'
+        )
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO hydrographic_observations (id, station_id, timestamp_utc, water_level_meters, vertical_datum, raw_value, raw_unit, quality_tier, data_status, provenance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'obs-bad-text-wl',
+          'st-parent',
+          '2026-01-01T02:00:00.000Z',
+          'not-a-number',
+          'ZH',
+          1.2,
+          'm',
+          'observed',
+          'observation',
+          '{"source":"test"}'
+        )
+    );
+
+    // ingestion_batches invariants
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO ingestion_batches (id, total_rows, imported_count, duplicate_count, error_count, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('b-bad', 1, 1, 0, -1, 'SUCCESS', '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z')
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO ingestion_batches (id, total_rows, imported_count, duplicate_count, error_count, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('b-bad-status', 1, 1, 0, 0, 'CANCELLED', '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z')
+    );
+
+    // tide_validation_runs invariants
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO tide_validation_runs (id, station_id, station_name, period_start_utc, period_end_utc, executed_at_utc, status, suitability, excluded_count, is_calibration_enabled, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'run-bad',
+          'st-parent',
+          'Station Parent',
+          '2026-01-01T00:00:00.000Z',
+          '2026-01-02T00:00:00.000Z',
+          '2026-01-02T01:00:00.000Z',
+          'INVALID_STATUS',
+          '{}',
+          0,
+          0,
+          '{}'
+        )
+    );
+    expectTriggerOrConstraintFailure(() =>
+      db
+        .prepare(
+          'INSERT INTO tide_validation_runs (id, station_id, station_name, period_start_utc, period_end_utc, executed_at_utc, status, suitability, excluded_count, is_calibration_enabled, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'run-bad-flag',
+          'st-parent',
+          'Station Parent',
+          '2026-01-01T00:00:00.000Z',
+          '2026-01-02T00:00:00.000Z',
+          '2026-01-02T01:00:00.000Z',
+          'NOT_VERIFIED',
+          '{}',
+          0,
+          2,
+          '{}'
+        )
+    );
+  });
+
+  it('Scenario 13: preserves valid historical insertions and updates across all tables', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+    seedMinimalParentRows(db);
+
+    expect(() =>
+      db
+        .prepare(
+          'INSERT INTO catch_records (id, session_id, user_id, species_name, weight_kg, length_cm, depth_meters, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('c-valid', 's-parent', 'u-parent', 'Sar', 0.85, 32, 0, '2026-01-01T06:30:00.000Z', '2026-01-01T06:30:00.000Z')
+    ).not.toThrow();
+
+    expect(() =>
+      db
+        .prepare(
+          'INSERT INTO hydrographic_observations (id, station_id, timestamp_utc, water_level_meters, vertical_datum, raw_value, raw_unit, quality_tier, data_status, provenance, import_batch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'obs-valid',
+          'st-parent',
+          '2026-01-01T03:00:00.000Z',
+          2.15,
+          'ZH',
+          215,
+          'cm',
+          'observed',
+          'observation',
+          '{"source":"gauge"}',
+          'batch-parent'
+        )
+    ).not.toThrow();
+
+    expect(() =>
+      db.prepare('UPDATE hydrographic_stations SET status = ? WHERE id = ?').run('INACTIVE', 'st-parent')
+    ).not.toThrow();
+  });
+
+  it('Scenario 15: enforces SQLite foreign_keys=ON, ON DELETE CASCADE, and ON DELETE SET NULL', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+    seedMinimalParentRows(db);
+
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+
+    // Rejects orphaned child inserts
+    let fkErr: unknown;
+    try {
+      db.prepare(
+        'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run('s-orphan', 'nonexistent-user', 'Title', 'Spot', 35, -5, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    } catch (err) {
+      fkErr = err;
+    }
+    expect(getSqliteErrorCode(fkErr)).toBe('SQLITE_CONSTRAINT_FOREIGNKEY');
+
+    db.prepare(
+      'INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('c-cascade', 's-parent', 'u-parent', 'Dorade', '2026-01-01T06:00:00.000Z', '2026-01-01T06:00:00.000Z');
+
+    db.prepare(
+      'INSERT INTO hydrographic_observations (id, station_id, timestamp_utc, water_level_meters, vertical_datum, raw_value, raw_unit, quality_tier, data_status, provenance, import_batch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      'obs-setnull',
+      'st-parent',
+      '2026-01-01T04:00:00.000Z',
+      1.8,
+      'ZH',
+      1.8,
+      'm',
+      'observed',
+      'observation',
+      '{"source":"gauge"}',
+      'batch-parent'
+    );
+
+    // ON DELETE SET NULL on ingestion_batches -> hydrographic_observations.import_batch_id
+    db.prepare('DELETE FROM ingestion_batches WHERE id = ?').run('batch-parent');
+    const obsAfterBatchDelete = db
+      .prepare('SELECT import_batch_id FROM hydrographic_observations WHERE id = ?')
+      .get('obs-setnull') as { import_batch_id: string | null };
+    expect(obsAfterBatchDelete.import_batch_id).toBeNull();
+
+    // ON DELETE CASCADE on users -> fishing_sessions & catch_records
+    db.prepare('DELETE FROM users WHERE id = ?').run('u-parent');
+    expect(db.prepare('SELECT id FROM fishing_sessions WHERE id = ?').get('s-parent')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM catch_records WHERE id = ?').get('c-cascade')).toBeUndefined();
+  });
+
+  it('Scenario 16: preserves AuthService, JournalService, EncyclopediaService, and HydrographicRepository operations', async () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+    getDatabase(dbPath);
+
+    const auth = await AuthService.register({
+      email: 'repo-test@example.com',
+      password: 'Password123!',
+      name: 'Repo Tester',
+      preferredRegion: 'Casablanca',
+    });
+
+    const session = JournalService.createSession(auth.user.id, {
+      title: 'Casablanca Jetty',
+      spotName: 'El Hank',
+      latitude: 33.61,
+      longitude: -7.66,
+      startTime: '2026-03-01T06:00:00.000Z',
+      waterTemperature: 17.5,
+    });
+    const catchRecord = JournalService.addCatch(auth.user.id, {
+      sessionId: session.id,
+      speciesName: 'Loup bar',
+      weightKg: 1.9,
+      lengthCm: 52,
+      depthMeters: 4,
+    });
+    expect(JournalService.getSessionById(auth.user.id, session.id)?.catches).toHaveLength(1);
+    expect(catchRecord.speciesName).toBe('Loup bar');
+
+    expect(EncyclopediaService.getAllSpecies().length).toBeGreaterThan(0);
+    expect(EncyclopediaService.getAllKnots().length).toBeGreaterThan(0);
+
+    const repo = new HydrographicRepository();
+    expect(repo.getAllStations().length).toBe(5);
+  });
+
+  // =========================================================================
+  // 4. NON-REGRESSION APPLICATIVE (Scenarios 17-20)
+  // =========================================================================
+
+  it('Scenarios 17, 18 & 19: preserves atomic repository transactions, busy_timeout/WAL, and close/reopen lifecycle', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(SQLITE_BUSY_TIMEOUT_MS);
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+
+    const repo = new HydrographicRepository();
+    const stations = repo.getAllStations();
+    const targetStation = stations[0];
+
+    // Atomic commitIngestionBatch rollback when finalizeBatch fails
+    expect(() =>
+      repo.commitIngestionBatch({
+        initialBatch: {
+          batchId: 'tx-rollback-batch',
+          stationId: targetStation.id,
+          totalRows: 1,
+          importedCount: 0,
+          duplicateCount: 0,
+          errorCount: 0,
+          status: 'SUCCESS',
+          startedAt: '2026-03-01T00:00:00.000Z',
+          completedAt: '2026-03-01T00:00:01.000Z',
+          errors: [],
+        },
+        observations: [
+          {
+            id: 'tx-rollback-obs',
+            stationId: targetStation.id,
+            timestampUtc: '2026-03-01T01:00:00.000Z',
+            waterLevelMeters: 2.1,
+            verticalDatum: targetStation.verticalDatum,
+            rawValue: 2.1,
+            rawUnit: 'm',
+            qualityTier: 'observed',
+            dataStatus: 'observation',
+            provenance: {
+              provider: 'ANP',
+              retrievedAt: '2026-03-01T01:05:00Z',
+              quality: 'observed',
+              status: 'observation',
+              coordinates: { latitude: targetStation.latitude, longitude: targetStation.longitude },
+              units: { waterLevel: 'm', rawUnit: 'm' },
+              isSimulatedFallback: false,
+            },
+            importBatchId: 'tx-rollback-batch',
+          },
+        ],
+        ignoreDuplicates: true,
+        finalizeBatch: () => {
+          throw new Error('Forced finalize failure');
+        },
+      })
+    ).toThrow('Forced finalize failure');
+
+    expect(repo.getBatch('tx-rollback-batch')).toBeNull();
+    expect(repo.getObservations({ stationId: targetStation.id })).toHaveLength(0);
+
+    // Atomic commitIngestionBatch success + close/reopen persistence
+    repo.commitIngestionBatch({
+      initialBatch: {
+        batchId: 'tx-commit-batch',
+        stationId: targetStation.id,
+        totalRows: 1,
+        importedCount: 0,
+        duplicateCount: 0,
+        errorCount: 0,
+        status: 'SUCCESS',
+        startedAt: '2026-03-01T00:00:00.000Z',
+        completedAt: '2026-03-01T00:00:01.000Z',
+        errors: [],
+      },
+      observations: [
+        {
+          id: 'tx-commit-obs',
+          stationId: targetStation.id,
+          timestampUtc: '2026-03-01T01:00:00.000Z',
+          waterLevelMeters: 2.1,
+          verticalDatum: targetStation.verticalDatum,
+          rawValue: 2.1,
+          rawUnit: 'm',
+          qualityTier: 'observed',
+          dataStatus: 'observation',
+          provenance: {
+            provider: 'ANP',
+            retrievedAt: '2026-03-01T01:05:00Z',
+            quality: 'observed',
+            status: 'observation',
+            coordinates: { latitude: targetStation.latitude, longitude: targetStation.longitude },
+            units: { waterLevel: 'm', rawUnit: 'm' },
+            isSimulatedFallback: false,
+          },
+          importBatchId: 'tx-commit-batch',
+        },
+      ],
+      ignoreDuplicates: true,
+      finalizeBatch: (persistResult) => ({
+        batchId: 'tx-commit-batch',
+        stationId: targetStation.id,
+        totalRows: 1,
+        importedCount: persistResult.insertedCount,
+        duplicateCount: persistResult.duplicateCount,
+        errorCount: 0,
+        status: 'SUCCESS',
+        startedAt: '2026-03-01T00:00:00.000Z',
+        completedAt: '2026-03-01T00:00:02.000Z',
+        errors: [],
+      }),
+    });
+
+    closeDatabase();
+    const reopened = getDatabase(dbPath);
+    expect(getSchemaVersion(reopened)).toBe(CURRENT_SCHEMA_VERSION);
+    const reopenedRepo = new HydrographicRepository();
+    expect(reopenedRepo.getBatch('tx-commit-batch')?.importedCount).toBe(1);
+    expect(reopenedRepo.getObservations({ stationId: targetStation.id })).toHaveLength(1);
+  });
+
+  it('Scenario 20: preserves hydrographic empirical validation protection (calibration permanently false, simulated data isolated)', async () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+
+    const repo = new HydrographicRepository();
+    const station = repo.getAllStations()[0];
+    const engine = new EmpiricalValidationEngine(repo);
+
+    const run = await engine.validateStation({
+      stationId: station.id,
+      startDateUtc: '2026-03-01T00:00:00.000Z',
+      endDateUtc: '2026-03-02T00:00:00.000Z',
+    });
+
+    expect(run.isCalibrationEnabled).toBe(false);
+    expect(repo.getStationQualityReport(station.id).calibrationReadiness.isCalibrationEnabled).toBe(false);
+
+    // Even if a stored row has is_calibration_enabled=1 directly in DB, repository forces false on read
+    const tamperedRun: TideValidationRun = {
+      ...run,
+      id: 'tampered-run-check',
+      suitability: {
+        ...run.suitability,
+        classification: 'UNSUITABLE',
+      },
+    };
+    repo.saveValidationRun(tamperedRun);
+    db.prepare('UPDATE tide_validation_runs SET is_calibration_enabled = 1 WHERE id = ?').run('tampered-run-check');
+    expect(repo.getValidationRun('tampered-run-check')?.isCalibrationEnabled).toBe(false);
+  });
+});

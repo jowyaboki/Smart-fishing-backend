@@ -93,7 +93,7 @@ const envSchema = z
       .refine((val) => /^(\d+([smhdwy])|\d+)$/.test(val.trim()), {
         message: 'Invalid JWT_EXPIRES_IN format (expected e.g. 7d, 24h, 15m, 3600)',
       }),
-    DATABASE_PATH: z.string().min(1).default('smart_fishing.db'),
+    DATABASE_PATH: z.string().min(1).optional(),
     GEMINI_API_KEY: z.string().default(''),
     CORS_ORIGIN: z.string().optional(),
     TRUST_PROXY: z
@@ -242,12 +242,15 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
   }
 
+  const finalDatabasePath =
+    data.DATABASE_PATH ?? (data.NODE_ENV === 'test' ? ':memory:' : 'smart_fishing.db');
+
   return {
     port: data.PORT,
     nodeEnv: data.NODE_ENV,
     jwtSecret: finalSecret!,
     jwtExpiresIn: data.JWT_EXPIRES_IN,
-    databasePath: data.DATABASE_PATH,
+    databasePath: finalDatabasePath,
     geminiApiKey: data.GEMINI_API_KEY,
     corsOrigin: finalCors!,
     trustProxy: data.TRUST_PROXY,

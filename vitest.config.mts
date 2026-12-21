@@ -6,6 +6,7 @@ export default defineConfig({
     environment: 'node',
     env: {
       NODE_ENV: 'test',
+      DATABASE_PATH: ':memory:',
     },
     coverage: {
       provider: 'v8',
