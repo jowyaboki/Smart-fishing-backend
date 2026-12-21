@@ -3,13 +3,406 @@ import { getDatabase } from './database';
 import {
   HydrographicObservation,
   HydrographicStation,
+  IngestionRowError,
   IngestionSummary,
   HydrographicQualityReport,
   CALIBRATION_REQUIREMENTS,
+  SUPPORTED_VERTICAL_DATUMS,
   VerticalDatum,
 } from '../domain/hydrographicModels';
-import { TideValidationRun } from '../domain/tideValidationModels';
+import { DataProvenance, DataQualityTier } from '../domain/marineModels';
+import {
+  DataSuitabilityClassification,
+  DataSuitabilityResult,
+  DatumVerificationBenchmarkProof,
+  DatumVerificationStatus,
+  PeakValidationMetrics,
+  StatisticalMetrics,
+  TideValidationRun,
+  ValidationExclusionCounters,
+} from '../domain/tideValidationModels';
 import { MOROCCAN_TIDE_STATIONS } from '../services/marine/tides/moroccanTideStations';
+import {
+  PersistedDataCorruptionError,
+  isFiniteNumber,
+  isNonEmptyString,
+  isPlainObject,
+  isStringRecord,
+  parseNullablePersistedJson,
+  parsePersistedJson,
+} from '../utils/persistedJson';
+
+export { PersistedDataCorruptionError };
+
+const VALID_QUALITY_TIERS: readonly DataQualityTier[] = [
+  'observed',
+  'astronomical_forecast',
+  'numerical_forecast',
+  'estimated',
+  'simulated',
+];
+
+const VALID_SUITABILITY_CLASSIFICATIONS: readonly DataSuitabilityClassification[] = [
+  'SUITABLE',
+  'MARGINAL',
+  'UNSUITABLE',
+];
+
+const VALID_DATUM_VERIFICATION_STATUSES: readonly DatumVerificationStatus[] = [
+  'CONFIGURED',
+  'SOURCE_DECLARED',
+  'INDEPENDENTLY_VERIFIED',
+];
+
+function parseStationMetadata(
+  raw: string | null | undefined,
+  recordId: string
+): Record<string, unknown> | undefined {
+  const entity = 'hydrographic_stations';
+  const field = 'metadata';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  return parsed;
+}
+
+function isValidBenchmarkProof(value: unknown): value is DatumVerificationBenchmarkProof {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.benchmarkCertificateId) &&
+    isNonEmptyString(value.surveyReference) &&
+    isNonEmptyString(value.verificationAuthority) &&
+    isNonEmptyString(value.verificationDateUtc) &&
+    isNonEmptyString(value.verificationDocumentReference)
+  );
+}
+
+function parseObservationProvenance(raw: string, recordId: string): DataProvenance {
+  const entity = 'hydrographic_observations';
+  const field = 'provenance';
+  const parsed = parsePersistedJson(raw, entity, field, recordId);
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  if (!isNonEmptyString(parsed.provider)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'missing or invalid provider');
+  }
+  if (!isNonEmptyString(parsed.retrievedAt)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'missing or invalid retrievedAt');
+  }
+  if (
+    typeof parsed.quality !== 'string' ||
+    !VALID_QUALITY_TIERS.includes(parsed.quality as DataQualityTier)
+  ) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid quality tier');
+  }
+  if (!isNonEmptyString(parsed.status)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'missing or invalid data status');
+  }
+  if (parsed.coordinates !== undefined && parsed.coordinates !== null) {
+    if (
+      !isPlainObject(parsed.coordinates) ||
+      !(isFiniteNumber(parsed.coordinates.latitude) || parsed.coordinates.latitude === null) ||
+      !(isFiniteNumber(parsed.coordinates.longitude) || parsed.coordinates.longitude === null)
+    ) {
+      throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid coordinates');
+    }
+  }
+  if (parsed.units !== undefined && parsed.units !== null && !isStringRecord(parsed.units)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid units object');
+  }
+  if (typeof parsed.isSimulatedFallback !== 'boolean') {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'missing or invalid isSimulatedFallback boolean'
+    );
+  }
+  if (
+    parsed.confidenceScore !== undefined &&
+    (!isFiniteNumber(parsed.confidenceScore) ||
+      parsed.confidenceScore < 0 ||
+      parsed.confidenceScore > 1)
+  ) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid confidenceScore');
+  }
+  return parsed as unknown as DataProvenance;
+}
+
+function parseBatchErrors(raw: string | null | undefined, recordId: string): IngestionRowError[] {
+  const entity = 'ingestion_batches';
+  const field = 'errors';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON array');
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    if (
+      !isPlainObject(entry) ||
+      !isFiniteNumber(entry.rowNumber) ||
+      !isStringRecord(entry.rawRow) ||
+      typeof entry.reason !== 'string' ||
+      (entry.field !== undefined && typeof entry.field !== 'string')
+    ) {
+      throw new PersistedDataCorruptionError(
+        entity,
+        field,
+        recordId,
+        `invalid error entry at index ${i}`
+      );
+    }
+  }
+  return parsed as IngestionRowError[];
+}
+
+function parseValidationSuitability(raw: string, recordId: string): DataSuitabilityResult {
+  const entity = 'tide_validation_runs';
+  const field = 'suitability';
+  const parsed = parsePersistedJson(raw, entity, field, recordId);
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  if (
+    typeof parsed.classification !== 'string' ||
+    !VALID_SUITABILITY_CLASSIFICATIONS.includes(
+      parsed.classification as DataSuitabilityClassification
+    )
+  ) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid classification');
+  }
+  const numericFields = [
+    'observationCount',
+    'timeSpanDays',
+    'expectedHourlySlots',
+    'coveredHourlySlots',
+    'missingHourlySlots',
+    'dataCompletenessPercentage',
+  ] as const;
+  for (const key of numericFields) {
+    if (!isFiniteNumber(parsed[key])) {
+      throw new PersistedDataCorruptionError(entity, field, recordId, `invalid ${key}`);
+    }
+  }
+  if (
+    typeof parsed.coverageCheck !== 'boolean' ||
+    typeof parsed.datumCheck !== 'boolean' ||
+    typeof parsed.provenanceCheck !== 'boolean'
+  ) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid boolean check flags');
+  }
+  if (
+    typeof parsed.datumVerificationStatus !== 'string' ||
+    !VALID_DATUM_VERIFICATION_STATUSES.includes(
+      parsed.datumVerificationStatus as DatumVerificationStatus
+    )
+  ) {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'invalid datumVerificationStatus'
+    );
+  }
+  if (parsed.benchmarkProof !== undefined && !isValidBenchmarkProof(parsed.benchmarkProof)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid benchmarkProof');
+  }
+  if (!Array.isArray(parsed.reasons) || !parsed.reasons.every((r) => typeof r === 'string')) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid reasons array');
+  }
+  return parsed as unknown as DataSuitabilityResult;
+}
+
+function parseValidationStatistics(
+  raw: string | null | undefined,
+  recordId: string
+): StatisticalMetrics | null {
+  const entity = 'tide_validation_runs';
+  const field = 'statistics';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return null;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  const numericFields = [
+    'totalPairs',
+    'biasMeters',
+    'maeMeters',
+    'rmseMeters',
+    'standardDeviationMeters',
+    'maxAbsoluteErrorMeters',
+    'minAbsoluteErrorMeters',
+  ] as const;
+  for (const key of numericFields) {
+    if (!isFiniteNumber(parsed[key])) {
+      throw new PersistedDataCorruptionError(entity, field, recordId, `invalid ${key}`);
+    }
+  }
+  return parsed as unknown as StatisticalMetrics;
+}
+
+function parseValidationPeakMetrics(
+  raw: string | null | undefined,
+  recordId: string
+): PeakValidationMetrics | null {
+  const entity = 'tide_validation_runs';
+  const field = 'peak_metrics';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return null;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  const numericFields = [
+    'totalPeaksDetected',
+    'observedPeaksDetected',
+    'predictedPeaksDetected',
+    'highTidePeaksMatched',
+    'lowTidePeaksMatched',
+    'unmatchedObservedPeaks',
+    'unmatchedPredictedPeaks',
+    'meanPeakHeightErrorMeters',
+    'peakHeightRmseMeters',
+    'meanPeakTimingErrorMinutes',
+    'peakTimingRmseMinutes',
+    'observationSamplingIntervalMinutes',
+  ] as const;
+  for (const key of numericFields) {
+    if (!isFiniteNumber(parsed[key])) {
+      throw new PersistedDataCorruptionError(entity, field, recordId, `invalid ${key}`);
+    }
+  }
+  if (typeof parsed.isTimingResolutionScientificallyDefensible !== 'boolean') {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'invalid isTimingResolutionScientificallyDefensible'
+    );
+  }
+  if (
+    parsed.timingResolutionDisclaimer !== undefined &&
+    typeof parsed.timingResolutionDisclaimer !== 'string'
+  ) {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'invalid timingResolutionDisclaimer'
+    );
+  }
+  if (!Array.isArray(parsed.matchedPeaks)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid matchedPeaks array');
+  }
+  for (let i = 0; i < parsed.matchedPeaks.length; i++) {
+    const peak = parsed.matchedPeaks[i];
+    if (
+      !isPlainObject(peak) ||
+      (peak.type !== 'High' && peak.type !== 'Low') ||
+      typeof peak.observedTimeUtc !== 'string' ||
+      !isFiniteNumber(peak.observedHeightMeters) ||
+      typeof peak.predictedTimeUtc !== 'string' ||
+      !isFiniteNumber(peak.predictedHeightMeters) ||
+      !isFiniteNumber(peak.heightErrorMeters) ||
+      !isFiniteNumber(peak.timingErrorMinutes)
+    ) {
+      throw new PersistedDataCorruptionError(
+        entity,
+        field,
+        recordId,
+        `invalid matchedPeak entry at index ${i}`
+      );
+    }
+  }
+  return parsed as unknown as PeakValidationMetrics;
+}
+
+function parseExclusionReasons(
+  raw: string | null | undefined,
+  recordId: string
+): ValidationExclusionCounters {
+  const entity = 'tide_validation_runs';
+  const field = 'exclusion_reasons';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return {} as ValidationExclusionCounters;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!isFiniteNumber(value)) {
+      throw new PersistedDataCorruptionError(
+        entity,
+        field,
+        recordId,
+        `expected finite numeric counter for '${key}'`
+      );
+    }
+  }
+  return parsed as unknown as ValidationExclusionCounters;
+}
+
+function parseValidationMetadata(raw: string, recordId: string): TideValidationRun['metadata'] {
+  const entity = 'tide_validation_runs';
+  const field = 'metadata';
+  const parsed = parsePersistedJson(raw, entity, field, recordId);
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  if (!isNonEmptyString(parsed.engineVersion) || !isNonEmptyString(parsed.predictionProviderId)) {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'missing or invalid engineVersion/predictionProviderId'
+    );
+  }
+  if (
+    typeof parsed.verticalDatum !== 'string' ||
+    !SUPPORTED_VERTICAL_DATUMS.includes(parsed.verticalDatum as VerticalDatum)
+  ) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid verticalDatum');
+  }
+  if (
+    typeof parsed.datumVerificationStatus !== 'string' ||
+    !VALID_DATUM_VERIFICATION_STATUSES.includes(
+      parsed.datumVerificationStatus as DatumVerificationStatus
+    )
+  ) {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'invalid datumVerificationStatus'
+    );
+  }
+  if (parsed.benchmarkProof !== undefined && !isValidBenchmarkProof(parsed.benchmarkProof)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'invalid benchmarkProof');
+  }
+  if (!isFiniteNumber(parsed.predictionResolutionMinutes) || typeof parsed.notes !== 'string') {
+    throw new PersistedDataCorruptionError(
+      entity,
+      field,
+      recordId,
+      'invalid predictionResolutionMinutes or notes'
+    );
+  }
+  return parsed as unknown as TideValidationRun['metadata'];
+}
 
 /**
  * Seed definition for baseline Moroccan hydrographic reference stations
@@ -111,7 +504,7 @@ export class HydrographicRepository {
       referenceOffsetMeters: row.reference_offset_meters,
       sensorType: row.sensor_type || undefined,
       status: row.status as HydrographicStation['status'],
-      metadata: row.metadata ? JSON.parse(row.metadata) : undefined,
+      metadata: parseStationMetadata(row.metadata, row.id),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -146,7 +539,7 @@ export class HydrographicRepository {
       referenceOffsetMeters: row.reference_offset_meters,
       sensorType: row.sensor_type || undefined,
       status: row.status as HydrographicStation['status'],
-      metadata: row.metadata ? JSON.parse(row.metadata) : undefined,
+      metadata: parseStationMetadata(row.metadata, row.id),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
@@ -193,15 +586,13 @@ export class HydrographicRepository {
    * Inserts a batch of observations inside a database transaction.
    * Handles deduplication via ignoreDuplicates option.
    */
-  public saveObservationsBatch(
+  private insertObservationsInternal(
     observations: HydrographicObservation[],
-    options: { ignoreDuplicates?: boolean } = {}
+    ignoreDuplicates: boolean
   ): { insertedCount: number; duplicateCount: number } {
     if (observations.length === 0) {
       return { insertedCount: 0, duplicateCount: 0 };
     }
-
-    const ignoreDuplicates = options.ignoreDuplicates ?? true;
 
     const sql = ignoreDuplicates
       ? `INSERT OR IGNORE INTO hydrographic_observations (
@@ -216,36 +607,77 @@ export class HydrographicRepository {
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`;
 
     const stmt = this.db.prepare(sql);
-
     let inserted = 0;
     let duplicates = 0;
 
-    const runBatch = this.db.transaction((obsList: HydrographicObservation[]) => {
-      for (const obs of obsList) {
-        const info = stmt.run(
-          obs.id,
-          obs.stationId,
-          obs.timestampUtc,
-          obs.waterLevelMeters,
-          obs.verticalDatum,
-          obs.rawValue,
-          obs.rawUnit,
-          obs.qualityTier,
-          obs.dataStatus,
-          JSON.stringify(obs.provenance),
-          obs.importBatchId ?? null
-        );
+    for (const obs of observations) {
+      const info = stmt.run(
+        obs.id,
+        obs.stationId,
+        obs.timestampUtc,
+        obs.waterLevelMeters,
+        obs.verticalDatum,
+        obs.rawValue,
+        obs.rawUnit,
+        obs.qualityTier,
+        obs.dataStatus,
+        JSON.stringify(obs.provenance),
+        obs.importBatchId ?? null
+      );
 
-        if (info.changes > 0) {
-          inserted++;
-        } else {
-          duplicates++;
-        }
+      if (info.changes > 0) {
+        inserted++;
+      } else {
+        duplicates++;
       }
+    }
+
+    return { insertedCount: inserted, duplicateCount: duplicates };
+  }
+
+  /**
+   * Inserts a batch of observations inside a database transaction.
+   * Handles deduplication via ignoreDuplicates option.
+   */
+  public saveObservationsBatch(
+    observations: HydrographicObservation[],
+    options: { ignoreDuplicates?: boolean } = {}
+  ): { insertedCount: number; duplicateCount: number } {
+    if (observations.length === 0) {
+      return { insertedCount: 0, duplicateCount: 0 };
+    }
+
+    const ignoreDuplicates = options.ignoreDuplicates ?? true;
+    const runBatch = this.db.transaction((obsList: HydrographicObservation[]) => {
+      return this.insertObservationsInternal(obsList, ignoreDuplicates);
     });
 
-    runBatch(observations);
-    return { insertedCount: inserted, duplicateCount: duplicates };
+    return runBatch(observations);
+  }
+
+  /**
+   * Atomically creates the ingestion batch record, persists all observations,
+   * and writes the finalized batch metadata inside a single flat SQLite transaction.
+   * Any failure rolls back all batch and observation writes completely.
+   */
+  public commitIngestionBatch(params: {
+    initialBatch: IngestionSummary;
+    observations: HydrographicObservation[];
+    ignoreDuplicates: boolean;
+    finalizeBatch: (persistResult: { insertedCount: number; duplicateCount: number }) => IngestionSummary;
+  }): IngestionSummary {
+    const runAtomicIngestion = this.db.transaction(() => {
+      this.recordBatchInternal(params.initialBatch);
+      const persistResult = this.insertObservationsInternal(
+        params.observations,
+        params.ignoreDuplicates
+      );
+      const finalSummary = params.finalizeBatch(persistResult);
+      this.recordBatchInternal(finalSummary);
+      return finalSummary;
+    });
+
+    return runAtomicIngestion();
   }
 
   /**
@@ -306,16 +738,13 @@ export class HydrographicRepository {
       rawUnit: r.raw_unit,
       qualityTier: r.quality_tier,
       dataStatus: r.data_status,
-      provenance: JSON.parse(r.provenance),
+      provenance: parseObservationProvenance(r.provenance, r.id),
       importBatchId: r.import_batch_id || undefined,
       createdAt: r.created_at,
     }));
   }
 
-  /**
-   * Records or updates an ingestion batch record
-   */
-  public recordBatch(summary: IngestionSummary): void {
+  private recordBatchInternal(summary: IngestionSummary): void {
     const stmt = this.db.prepare(`
       INSERT INTO ingestion_batches (
         id, filename, station_id, total_rows, imported_count,
@@ -345,6 +774,13 @@ export class HydrographicRepository {
       summary.completedAt,
       summary.errors.length > 0 ? JSON.stringify(summary.errors) : null
     );
+  }
+
+  /**
+   * Records or updates an ingestion batch record
+   */
+  public recordBatch(summary: IngestionSummary): void {
+    this.recordBatchInternal(summary);
   }
 
   /**
@@ -380,7 +816,7 @@ export class HydrographicRepository {
       status: row.status as IngestionSummary['status'],
       startedAt: row.started_at,
       completedAt: row.completed_at,
-      errors: row.errors ? JSON.parse(row.errors) : [],
+      errors: parseBatchErrors(row.errors, row.id),
     };
   }
 
@@ -548,13 +984,13 @@ export class HydrographicRepository {
       periodEndUtc: r.period_end_utc,
       executedAtUtc: r.executed_at_utc,
       status: r.status,
-      suitability: JSON.parse(r.suitability),
-      statistics: r.statistics ? JSON.parse(r.statistics) : null,
-      peakMetrics: r.peak_metrics ? JSON.parse(r.peak_metrics) : null,
+      suitability: parseValidationSuitability(r.suitability, r.id),
+      statistics: parseValidationStatistics(r.statistics, r.id),
+      peakMetrics: parseValidationPeakMetrics(r.peak_metrics, r.id),
       excludedCount: r.excluded_count,
-      exclusionReasons: r.exclusion_reasons ? JSON.parse(r.exclusion_reasons) : {},
+      exclusionReasons: parseExclusionReasons(r.exclusion_reasons, r.id),
       isCalibrationEnabled: false as const,
-      metadata: JSON.parse(r.metadata),
+      metadata: parseValidationMetadata(r.metadata, r.id),
     }));
   }
 
@@ -591,13 +1027,13 @@ export class HydrographicRepository {
       periodEndUtc: row.period_end_utc,
       executedAtUtc: row.executed_at_utc,
       status: row.status,
-      suitability: JSON.parse(row.suitability),
-      statistics: row.statistics ? JSON.parse(row.statistics) : null,
-      peakMetrics: row.peak_metrics ? JSON.parse(row.peak_metrics) : null,
+      suitability: parseValidationSuitability(row.suitability, row.id),
+      statistics: parseValidationStatistics(row.statistics, row.id),
+      peakMetrics: parseValidationPeakMetrics(row.peak_metrics, row.id),
       excludedCount: row.excluded_count,
-      exclusionReasons: row.exclusion_reasons ? JSON.parse(row.exclusion_reasons) : {},
+      exclusionReasons: parseExclusionReasons(row.exclusion_reasons, row.id),
       isCalibrationEnabled: false as const,
-      metadata: JSON.parse(row.metadata),
+      metadata: parseValidationMetadata(row.metadata, row.id),
     };
   }
 }

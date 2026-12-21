@@ -91,6 +91,48 @@ function findHeaderMatch(headers: string[], candidates: string[]): string | unde
   return undefined;
 }
 
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]|$)/;
+
+function hasUnclosedQuotes(line: string): boolean {
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '"') {
+      if (inQuotes && i + 1 < line.length && line[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    }
+  }
+  return inQuotes;
+}
+
+function assertValidCalendarDatePrefix(rawTimestamp: string): void {
+  if (typeof rawTimestamp !== 'string') {
+    return;
+  }
+  const trimmed = rawTimestamp.trim();
+  const match = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (!match) {
+    return;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    throw new HydrographicValidationError(
+      `Invalid calendar date in timestamp: '${rawTimestamp}'`,
+      'timestamp'
+    );
+  }
+}
+
 export class CsvIngestionEngine {
   private repo: HydrographicRepository;
 
@@ -181,6 +223,19 @@ export class CsvIngestionEngine {
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
       const rowNumber = i + 1; // 1-indexed (line 1 is header)
+      if (hasUnclosedQuotes(line)) {
+        errors.push({
+          rowNumber,
+          rawRow: { line },
+          reason: '[HydrographicValidation] Malformed CSV row: unclosed double quote',
+          field: 'row',
+        });
+        if (options.continueOnError === false) {
+          break;
+        }
+        continue;
+      }
+
       const values = parseCsvLine(line, delimiter);
 
       const rowMap: Record<string, string> = {};
@@ -207,11 +262,19 @@ export class CsvIngestionEngine {
         }
 
         const rawTimestamp = rowMap[timeCol];
+        assertValidCalendarDatePrefix(rawTimestamp);
         const timestampUtc = normalizeTimestampToUtc(rawTimestamp);
 
         const rawValueStr = rowMap[valCol];
-        const rawValue = parseFloat(rawValueStr);
-        if (isNaN(rawValue)) {
+        const trimmedValueStr = typeof rawValueStr === 'string' ? rawValueStr.trim() : '';
+        if (!STRICT_DECIMAL_RE.test(trimmedValueStr)) {
+          throw new HydrographicValidationError(
+            `Non-numeric water level value: '${rawValueStr}'`,
+            'waterLevel'
+          );
+        }
+        const rawValue = Number(trimmedValueStr);
+        if (!Number.isFinite(rawValue)) {
           throw new HydrographicValidationError(
             `Non-numeric water level value: '${rawValueStr}'`,
             'waterLevel'
@@ -302,7 +365,24 @@ export class CsvIngestionEngine {
       }
     }
 
-    // Ensure batch record is created first so FOREIGN KEY (import_batch_id) succeeds
+    // Strict fail-fast mode: do not persist any partial rows when an error occurred
+    if (options.continueOnError === false && errors.length > 0) {
+      const failedSummary: IngestionSummary = {
+        batchId,
+        stationId: options.stationId,
+        totalRows: lines.length - 1,
+        importedCount: 0,
+        duplicateCount: 0,
+        errorCount: errors.length,
+        status: 'FAILED',
+        startedAt,
+        completedAt: new Date().toISOString(),
+        errors,
+      };
+      this.repo.recordBatch(failedSummary);
+      return failedSummary;
+    }
+
     const initialBatchSummary: IngestionSummary = {
       batchId,
       stationId: options.stationId,
@@ -315,36 +395,34 @@ export class CsvIngestionEngine {
       completedAt: new Date().toISOString(),
       errors,
     };
-    this.repo.recordBatch(initialBatchSummary);
 
-    // Persist valid observations in transaction with database deduplication
-    const persistResult = this.repo.saveObservationsBatch(validObservations, {
+    // Atomically persist batch record, observations, and finalized summary in one transaction
+    return this.repo.commitIngestionBatch({
+      initialBatch: initialBatchSummary,
+      observations: validObservations,
       ignoreDuplicates: options.ignoreDuplicates ?? true,
+      finalizeBatch: (persistResult) => {
+        const totalDuplicates = duplicateCount + persistResult.duplicateCount;
+        let status: IngestionSummary['status'] = 'SUCCESS';
+        if (errors.length > 0 && persistResult.insertedCount > 0) {
+          status = 'PARTIAL';
+        } else if (errors.length > 0 && persistResult.insertedCount === 0) {
+          status = 'FAILED';
+        }
+
+        return {
+          batchId,
+          stationId: options.stationId,
+          totalRows: lines.length - 1,
+          importedCount: persistResult.insertedCount,
+          duplicateCount: totalDuplicates,
+          errorCount: errors.length,
+          status,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          errors,
+        };
+      },
     });
-
-    duplicateCount += persistResult.duplicateCount;
-
-    let status: IngestionSummary['status'] = 'SUCCESS';
-    if (errors.length > 0 && persistResult.insertedCount > 0) {
-      status = 'PARTIAL';
-    } else if (errors.length > 0 && persistResult.insertedCount === 0) {
-      status = 'FAILED';
-    }
-
-    const summary: IngestionSummary = {
-      batchId,
-      stationId: options.stationId,
-      totalRows: lines.length - 1,
-      importedCount: persistResult.insertedCount,
-      duplicateCount,
-      errorCount: errors.length,
-      status,
-      startedAt,
-      completedAt: new Date().toISOString(),
-      errors,
-    };
-
-    this.repo.recordBatch(summary);
-    return summary;
   }
 }
