@@ -1,4 +1,30 @@
 import { config } from '../config';
+import {
+  GEMINI_CIRCUIT_COOLDOWN_MS,
+  GEMINI_CIRCUIT_FAILURE_THRESHOLD,
+  GEMINI_MAX_HALF_OPEN_PROBES,
+  GEMINI_MAX_RETRY_AFTER_MS,
+  GeminiCircuitBreaker,
+  GeminiCircuitBreakerOptions,
+  GeminiCircuitMetrics,
+  GeminiCircuitOpenError,
+  GeminiFailureCategory,
+  GeminiHttpError,
+  GeminiInvalidResponseError,
+  MAX_GEMINI_RESPONSE_BYTES,
+  classifyGeminiFailure,
+  parseGeminiRetryAfterHeader,
+  readBoundedGeminiJsonResponse,
+  safeCancelGeminiBody,
+} from './geminiResilience';
+
+export {
+  GEMINI_CIRCUIT_COOLDOWN_MS,
+  GEMINI_CIRCUIT_FAILURE_THRESHOLD,
+  GEMINI_MAX_HALF_OPEN_PROBES,
+  GEMINI_MAX_RETRY_AFTER_MS,
+  MAX_GEMINI_RESPONSE_BYTES,
+};
 
 export interface AiAdvisorRequest {
   query: string;
@@ -27,17 +53,6 @@ export const GEMINI_ENDPOINT_URL =
   'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent';
 const GEMINI_TIMEOUT_MS = 5000;
 
-type GeminiErrorCategory =
-  | 'auth_unauthorized'
-  | 'auth_forbidden'
-  | 'rate_limited'
-  | 'upstream_server_error'
-  | 'upstream_client_error'
-  | 'timeout'
-  | 'network_error'
-  | 'invalid_json'
-  | 'invalid_response';
-
 interface GeminiResponsePayload {
   candidates?: Array<{
     content?: {
@@ -48,25 +63,34 @@ interface GeminiResponsePayload {
   }>;
 }
 
-function classifyGeminiHttpStatus(status: number): GeminiErrorCategory {
-  if (status === 401) return 'auth_unauthorized';
-  if (status === 403) return 'auth_forbidden';
-  if (status === 429) return 'rate_limited';
-  if (status >= 500) return 'upstream_server_error';
-  return 'upstream_client_error';
+let geminiCircuitBreaker = new GeminiCircuitBreaker();
+let geminiMaxResponseBytes = MAX_GEMINI_RESPONSE_BYTES;
+
+export function getGeminiCircuitMetrics(): GeminiCircuitMetrics {
+  return geminiCircuitBreaker.getMetrics();
 }
 
-function isTimeoutError(err: unknown): boolean {
-  if (typeof err !== 'object' || err === null || !('name' in err)) {
-    return false;
-  }
-  const errName = (err as { name?: unknown }).name;
-  return errName === 'TimeoutError' || errName === 'AbortError';
+export function resetGeminiResilience(): void {
+  geminiCircuitBreaker = new GeminiCircuitBreaker();
+  geminiMaxResponseBytes = MAX_GEMINI_RESPONSE_BYTES;
+}
+
+export function configureGeminiResilienceForTesting(options?: {
+  circuitBreaker?: GeminiCircuitBreakerOptions;
+  maxResponseBytes?: number;
+}): void {
+  geminiCircuitBreaker = new GeminiCircuitBreaker(options?.circuitBreaker);
+  geminiMaxResponseBytes =
+    options?.maxResponseBytes !== undefined &&
+    Number.isFinite(options.maxResponseBytes) &&
+    options.maxResponseBytes >= 0
+      ? Math.floor(options.maxResponseBytes)
+      : MAX_GEMINI_RESPONSE_BYTES;
 }
 
 function logGeminiWarning(event: {
   provider: 'gemini';
-  category: GeminiErrorCategory;
+  category: GeminiFailureCategory;
   status?: number;
   timedOut: boolean;
 }): void {
@@ -85,89 +109,89 @@ export class AiAssistantService {
 
     // If Gemini API key is configured, query Gemini Generative Language API via header auth
     if (apiKey) {
-      let geminiRes: globalThis.Response | undefined;
       try {
-        geminiRes = await fetch(GEMINI_ENDPOINT_URL, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `You are the Smart Fishing Morocco AI Advisor, an expert in Atlantic & Mediterranean surfcasting, rock fishing, and offshore angling in Morocco.
+        const answer = await geminiCircuitBreaker.execute(async () => {
+          const timeoutSignal = AbortSignal.timeout(GEMINI_TIMEOUT_MS);
+          const geminiRes = await fetch(GEMINI_ENDPOINT_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [
+                    {
+                      text: `You are the Smart Fishing Morocco AI Advisor, an expert in Atlantic & Mediterranean surfcasting, rock fishing, and offshore angling in Morocco.
 Context: ${JSON.stringify(req.context || {})}
 User question: ${req.query}
 Provide a clear answer, fishing tips, recommended gear, and safety precautions.`,
-                  },
-                ],
-              },
-            ],
-          }),
-          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-        });
-      } catch (err: unknown) {
-        const timedOut = isTimeoutError(err);
-        logGeminiWarning({
-          provider: 'gemini',
-          category: timedOut ? 'timeout' : 'network_error',
-          timedOut,
-        });
-      }
+                    },
+                  ],
+                },
+              ],
+            }),
+            signal: timeoutSignal,
+          });
 
-      if (geminiRes) {
-        if (!geminiRes.ok) {
+          if (!geminiRes.ok) {
+            await safeCancelGeminiBody(geminiRes.body);
+            const shouldCheckRetryAfter =
+              geminiRes.status === 429 || (geminiRes.status >= 500 && geminiRes.status < 600);
+            const retryAfterMs = shouldCheckRetryAfter
+              ? parseGeminiRetryAfterHeader(
+                  geminiRes.headers?.get('retry-after'),
+                  geminiCircuitBreaker.now()
+                )
+              : undefined;
+            throw new GeminiHttpError(geminiRes.status, retryAfterMs);
+          }
+
+          const data = await readBoundedGeminiJsonResponse(
+            geminiRes,
+            geminiMaxResponseBytes,
+            timeoutSignal
+          );
+
+          const payload =
+            typeof data === 'object' && data !== null ? (data as GeminiResponsePayload) : undefined;
+          const candidates = Array.isArray(payload?.candidates) ? payload.candidates : undefined;
+          const parts = Array.isArray(candidates?.[0]?.content?.parts)
+            ? candidates[0].content?.parts
+            : undefined;
+          const text = parts?.[0]?.text;
+
+          if (typeof text === 'string' && text.trim() !== '') {
+            return text;
+          }
+
+          throw new GeminiInvalidResponseError(geminiRes.status);
+        });
+
+        return {
+          answer,
+          tips: [
+            'Time your cast 2 hours before high tide for peak strike rates.',
+            'Use fresh local Moroccan sardine or ragworm for best results.',
+          ],
+          source: 'gemini',
+        };
+      } catch (err: unknown) {
+        const classified = classifyGeminiFailure(err);
+        if (!(err instanceof GeminiCircuitOpenError)) {
           logGeminiWarning({
             provider: 'gemini',
-            category: classifyGeminiHttpStatus(geminiRes.status),
-            status: geminiRes.status,
-            timedOut: false,
+            category: classified.category,
+            status: classified.statusCode,
+            timedOut: classified.timedOut,
           });
         } else {
-          let data: unknown;
-          let parsedOk = false;
-          try {
-            data = await geminiRes.json();
-            parsedOk = true;
-          } catch {
-            logGeminiWarning({
-              provider: 'gemini',
-              category: 'invalid_json',
-              status: geminiRes.status,
-              timedOut: false,
-            });
-          }
-
-          if (parsedOk) {
-            const payload =
-              typeof data === 'object' && data !== null ? (data as GeminiResponsePayload) : undefined;
-            const candidates = Array.isArray(payload?.candidates) ? payload.candidates : undefined;
-            const parts = Array.isArray(candidates?.[0]?.content?.parts)
-              ? candidates[0].content?.parts
-              : undefined;
-            const text = parts?.[0]?.text;
-
-            if (typeof text === 'string' && text.trim() !== '') {
-              return {
-                answer: text,
-                tips: [
-                  'Time your cast 2 hours before high tide for peak strike rates.',
-                  'Use fresh local Moroccan sardine or ragworm for best results.',
-                ],
-                source: 'gemini',
-              };
-            }
-
-            logGeminiWarning({
-              provider: 'gemini',
-              category: 'invalid_response',
-              status: geminiRes.status,
-              timedOut: false,
-            });
-          }
+          logGeminiWarning({
+            provider: 'gemini',
+            category: 'circuit_open',
+            timedOut: false,
+          });
         }
       }
     }
