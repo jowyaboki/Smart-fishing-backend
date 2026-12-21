@@ -6,7 +6,22 @@ import {
   TideType,
   SolunarRating,
   DEFAULT_MARINE_UNITS,
+  isValidCoordinate,
+  MarineDataValidationError,
 } from '../../../domain/marineModels';
+
+const KNOWN_NEW_MOON_UTC_MS = Date.UTC(2000, 0, 6, 18, 14, 0, 0);
+const LUNAR_CYCLE_MS = 29.53058770576 * 86400 * 1000;
+
+function normalizeCyclicPhaseRatio(timestampMs: number): number {
+  const diffMs = timestampMs - KNOWN_NEW_MOON_UTC_MS;
+  const wrappedMs = ((diffMs % LUNAR_CYCLE_MS) + LUNAR_CYCLE_MS) % LUNAR_CYCLE_MS;
+  const phaseRatio = wrappedMs / LUNAR_CYCLE_MS;
+  if (!Number.isFinite(phaseRatio) || phaseRatio < 0 || phaseRatio >= 1) {
+    return 0;
+  }
+  return phaseRatio;
+}
 
 export class SimulatedTideProvider implements ITidePredictionProvider {
   public readonly providerId = 'simulated-tide-engine';
@@ -17,35 +32,53 @@ export class SimulatedTideProvider implements ITidePredictionProvider {
 
   public async getTidePrediction(params: TidePredictionParams): Promise<NormalizedTidePrediction> {
     const { latitude, longitude, targetDate } = params;
-    const isoDate = targetDate.toISOString().split('T')[0];
+
+    if (!isValidCoordinate(latitude, longitude)) {
+      throw new MarineDataValidationError(
+        `Invalid coordinates for tide prediction: latitude=${latitude}, longitude=${longitude}`
+      );
+    }
+
+    if (!(targetDate instanceof Date) || !Number.isFinite(targetDate.getTime())) {
+      throw new MarineDataValidationError('Invalid targetDate for tide prediction');
+    }
+
+    const year = targetDate.getUTCFullYear();
+    const month = targetDate.getUTCMonth();
+    const day = targetDate.getUTCDate();
+    const isoDate = new Date(Date.UTC(year, month, day, 0, 0, 0, 0)).toISOString().split('T')[0];
 
     // Atlantic & Mediterranean tide cycles (approx 12h 25m semi-diurnal)
-    const baseHour = (Math.abs(Math.sin(targetDate.getDate())) * 4) + 1;
+    const baseHour = Math.abs(Math.sin(day)) * 4 + 1;
+    const baseHourInt = Math.floor(baseHour);
+    const buildUtcEventTime = (hourOffset: number, minute: number): string =>
+      new Date(Date.UTC(year, month, day, baseHourInt + hourOffset, minute, 0, 0)).toISOString();
+
     const tideEvents: TideEvent[] = [
       {
-        time: `${isoDate}T${String(Math.floor(baseHour)).padStart(2, '0')}:15:00Z`,
+        time: buildUtcEventTime(0, 15),
         type: 'Low',
         heightMeters: 0.65,
       },
       {
-        time: `${isoDate}T${String(Math.floor(baseHour + 6)).padStart(2, '0')}:28:00Z`,
+        time: buildUtcEventTime(6, 28),
         type: 'High',
         heightMeters: 2.85,
       },
       {
-        time: `${isoDate}T${String(Math.floor(baseHour + 12)).padStart(2, '0')}:40:00Z`,
+        time: buildUtcEventTime(12, 40),
         type: 'Low',
         heightMeters: 0.72,
       },
       {
-        time: `${isoDate}T${String(Math.min(23, Math.floor(baseHour + 18))).padStart(2, '0')}:55:00Z`,
+        time: buildUtcEventTime(18, 55),
         type: 'High',
         heightMeters: 2.9,
       },
     ];
 
-    // Current hour estimation
-    const currentHour = new Date().getUTCHours();
+    // Hour estimation derived strictly from targetDate UTC clock
+    const currentHour = targetDate.getUTCHours();
     let currentTide: { type: TideType; heightMeters: number } = { type: 'Rising', heightMeters: 1.8 };
     if (currentHour >= 4 && currentHour <= 8) {
       currentTide = { type: 'Rising', heightMeters: 2.1 };
@@ -58,6 +91,7 @@ export class SimulatedTideProvider implements ITidePredictionProvider {
     }
 
     const solunar = this.calculateSolunar(targetDate);
+    const targetIsoTimestamp = targetDate.toISOString();
 
     return {
       location: { latitude, longitude },
@@ -67,26 +101,24 @@ export class SimulatedTideProvider implements ITidePredictionProvider {
       solunar,
       provenance: {
         provider: this.providerId,
-        retrievedAt: new Date().toISOString(),
+        retrievedAt: targetIsoTimestamp,
         quality: 'simulated',
         status: 'simulated',
-        sourceGeneratedAt: targetDate.toISOString(),
+        sourceGeneratedAt: targetIsoTimestamp,
         forecastHorizonHours: 24,
         coordinates: { latitude, longitude },
         units: { ...DEFAULT_MARINE_UNITS },
         isSimulatedFallback: true,
         confidenceScore: 0.3,
-        disclaimer: 'Notice: Tide predictions for these coordinates are approximate semi-diurnal estimations and not hydrographic tidal gauge measurements.',
+        disclaimer:
+          'Notice: Tide predictions for these coordinates are approximate semi-diurnal estimations and not hydrographic tidal gauge measurements.',
       },
       disclaimer: 'Approximate astronomical estimation. Not for navigation.',
     };
   }
 
   private calculateSolunar(date: Date): SolunarRating {
-    const knownNewMoon = new Date('2000-01-06T18:14:00Z').getTime();
-    const lunarCycleMs = 29.53058770576 * 86400 * 1000;
-    const diff = (date.getTime() - knownNewMoon) % lunarCycleMs;
-    const phaseRatio = diff / lunarCycleMs;
+    const phaseRatio = normalizeCyclicPhaseRatio(date.getTime());
 
     let moonPhase = 'New Moon';
     let rating = 65;

@@ -60,6 +60,8 @@ export interface GeminiCircuitMetrics {
   state: GeminiCircuitState;
   consecutiveFailures: number;
   activeCooldownMs: number;
+  openUntilMs: number | null;
+  retryAfterUntilMs: number | null;
   lastRetryAfterMs: number | null;
   lastFailureTime: number | null;
   lastFailureCategory: GeminiFailureCategory | null;
@@ -579,6 +581,8 @@ export class GeminiCircuitBreaker {
 
   private state: GeminiCircuitState = 'CLOSED';
   private activeCooldownMs: number;
+  private openUntilMs: number | null = null;
+  private retryAfterUntilMs: number | null = null;
   private lastRetryAfterMs: number | null = null;
   private consecutiveFailures = 0;
   private lastFailureTime: number | null = null;
@@ -615,14 +619,17 @@ export class GeminiCircuitBreaker {
     const now = this.clock();
     this.totalCalls++;
 
+    const activeDeadline = this.getActiveBlockDeadlineMs();
     if (this.state === 'OPEN') {
-      const elapsed = now - (this.lastFailureTime ?? this.lastStateChange);
-      if (elapsed >= this.activeCooldownMs) {
+      if (now >= activeDeadline) {
         this.transitionTo('HALF_OPEN');
       } else {
         this.totalRejections++;
-        throw new GeminiCircuitOpenError(this.activeCooldownMs - elapsed);
+        throw new GeminiCircuitOpenError(activeDeadline - now);
       }
+    } else if (this.retryAfterUntilMs !== null && now < this.retryAfterUntilMs) {
+      this.totalRejections++;
+      throw new GeminiCircuitOpenError(this.retryAfterUntilMs - now);
     }
 
     if (this.state === 'HALF_OPEN') {
@@ -646,8 +653,8 @@ export class GeminiCircuitBreaker {
   public getState(): GeminiCircuitState {
     const now = this.clock();
     if (this.state === 'OPEN') {
-      const elapsed = now - (this.lastFailureTime ?? this.lastStateChange);
-      if (elapsed >= this.activeCooldownMs) {
+      const activeDeadline = this.getActiveBlockDeadlineMs();
+      if (now >= activeDeadline) {
         this.transitionTo('HALF_OPEN');
       }
     }
@@ -659,6 +666,8 @@ export class GeminiCircuitBreaker {
       state: this.getState(),
       consecutiveFailures: this.consecutiveFailures,
       activeCooldownMs: this.activeCooldownMs,
+      openUntilMs: this.openUntilMs,
+      retryAfterUntilMs: this.retryAfterUntilMs,
       lastRetryAfterMs: this.lastRetryAfterMs,
       lastFailureTime: this.lastFailureTime,
       lastFailureCategory: this.lastFailureCategory,
@@ -673,22 +682,43 @@ export class GeminiCircuitBreaker {
     this.consecutiveFailures = 0;
     this.currentHalfOpenProbes = 0;
     this.activeCooldownMs = this.cooldownMs;
+    this.openUntilMs = null;
+    this.retryAfterUntilMs = null;
     this.lastRetryAfterMs = null;
     this.lastFailureTime = null;
     this.lastFailureCategory = null;
     this.transitionTo('CLOSED');
   }
 
+  private getActiveBlockDeadlineMs(): number {
+    const fallbackDeadline = (this.lastFailureTime ?? this.lastStateChange) + this.activeCooldownMs;
+    return Math.max(this.openUntilMs ?? 0, this.retryAfterUntilMs ?? 0, fallbackDeadline);
+  }
+
   private onSuccess(): void {
+    const now = this.clock();
+    if (this.retryAfterUntilMs !== null && now < this.retryAfterUntilMs) {
+      // A concurrently started call completed after a later Retry-After already opened the circuit:
+      // never clear or shorten the active Retry-After window.
+      if (this.state === 'HALF_OPEN') {
+        this.currentHalfOpenProbes = Math.max(0, this.currentHalfOpenProbes - 1);
+      }
+      return;
+    }
+
     if (this.state === 'HALF_OPEN') {
       this.currentHalfOpenProbes = 0;
       this.consecutiveFailures = 0;
       this.activeCooldownMs = this.cooldownMs;
+      this.openUntilMs = null;
+      this.retryAfterUntilMs = null;
       this.lastRetryAfterMs = null;
       this.transitionTo('CLOSED');
     } else if (this.state === 'CLOSED') {
       this.consecutiveFailures = 0;
       this.activeCooldownMs = this.cooldownMs;
+      this.openUntilMs = null;
+      this.retryAfterUntilMs = null;
       this.lastRetryAfterMs = null;
     }
   }
@@ -702,25 +732,42 @@ export class GeminiCircuitBreaker {
       return;
     }
 
+    const now = this.clock();
     this.totalFailures++;
     this.consecutiveFailures++;
-    this.lastFailureTime = this.clock();
+    this.lastFailureTime = now;
     this.lastFailureCategory = classified.category;
 
-    const retryAfterMs = classified.retryAfterMs;
-    if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
-      this.lastRetryAfterMs = Math.min(retryAfterMs, this.maxRetryAfterMs);
+    const rawRetryAfterMs = classified.retryAfterMs;
+    const hasPositiveRetryAfter =
+      typeof rawRetryAfterMs === 'number' && Number.isFinite(rawRetryAfterMs) && rawRetryAfterMs > 0;
+    const boundedRetryAfterMs = hasPositiveRetryAfter
+      ? Math.min(rawRetryAfterMs, this.maxRetryAfterMs)
+      : null;
+
+    if (boundedRetryAfterMs !== null) {
+      this.lastRetryAfterMs = boundedRetryAfterMs;
+      const retryAfterDeadline = now + boundedRetryAfterMs;
+      this.retryAfterUntilMs = Math.max(this.retryAfterUntilMs ?? 0, retryAfterDeadline);
     } else {
       this.lastRetryAfterMs = null;
     }
 
-    if (this.state === 'HALF_OPEN' || this.consecutiveFailures >= this.failureThreshold) {
+    const thresholdOrHalfOpenTripped =
+      this.state === 'HALF_OPEN' || this.consecutiveFailures >= this.failureThreshold;
+
+    if (thresholdOrHalfOpenTripped || boundedRetryAfterMs !== null) {
       this.currentHalfOpenProbes = 0;
-      if (this.lastRetryAfterMs !== null && this.lastRetryAfterMs > 0) {
-        this.activeCooldownMs = Math.max(this.cooldownMs, this.lastRetryAfterMs);
-      } else {
-        this.activeCooldownMs = this.cooldownMs;
-      }
+      const defaultCooldownDeadline = thresholdOrHalfOpenTripped ? now + this.cooldownMs : 0;
+      const retryAfterDeadline = this.retryAfterUntilMs ?? 0;
+      const existingOpenDeadline = this.openUntilMs ?? 0;
+      const nextOpenDeadline = Math.max(
+        existingOpenDeadline,
+        retryAfterDeadline,
+        defaultCooldownDeadline
+      );
+      this.openUntilMs = nextOpenDeadline;
+      this.activeCooldownMs = Math.max(0, nextOpenDeadline - now);
       this.transitionTo('OPEN');
     }
   }

@@ -677,4 +677,395 @@ describe('Gemini HTTP Resilience (SF-P2.13-T12)', () => {
       expect(new GeminiCircuitBreaker().getState()).toBe('CLOSED');
     });
   });
+
+  describe('E. Immediate Retry-After enforcement & non-shortening deadlines (SF-P2.13-T12-R1)', () => {
+    it('1 & 3. HTTP 429 + Retry-After: 60 on CLOSED circuit (threshold=5) blocks immediately and serves rule_engine until deadline', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let now = Date.UTC(2026, 11, 21, 15, 0, 0);
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const fetchMock = vi.fn().mockResolvedValueOnce(
+        new Response('Too Many Requests', { status: 429, headers: { 'retry-after': '60' } })
+      );
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      // Single 429 with Retry-After: 60 on CLOSED circuit (default failureThreshold = 5)
+      const firstRes = await AiAssistantService.askAdvisor({ query: 'Best bait for Loubina?' });
+      expect(firstRes.source).toBe('rule_engine');
+      expect(firstRes.answer).toContain('Loubina');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const metrics = getGeminiCircuitMetrics();
+      expect(metrics.state).toBe('OPEN');
+      expect(metrics.consecutiveFailures).toBe(1);
+      expect(metrics.activeCooldownMs).toBe(60_000);
+      expect(metrics.retryAfterUntilMs).toBe(now + 60_000);
+      expect(metrics.openUntilMs).toBe(now + 60_000);
+
+      // Subsequent calls at +10s, +30s (past default cooldown), and +59.999s -> zero fetch calls, rule_engine fallback
+      for (const offsetMs of [10_000, 30_000, 59_999]) {
+        now = Date.UTC(2026, 11, 21, 15, 0, 0) + offsetMs;
+        const blockedRes = await AiAssistantService.askAdvisor({ query: 'Best bait for Loubina?' });
+        expect(blockedRes.source).toBe('rule_engine');
+        expect(blockedRes.answer).toContain('Loubina');
+      }
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(getGeminiCircuitMetrics().totalRejections).toBe(3);
+    });
+
+    it('2 & 4. HTTP 503 + valid Retry-After on CLOSED circuit (threshold=5) blocks immediately and serves rule_engine before expiration', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 16, 0, 0);
+      let now = baseNow;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const retryDate45s = new Date(baseNow + 45_000).toUTCString();
+      const fetchMock = vi.fn().mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503, headers: { 'retry-after': retryDate45s } })
+      );
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      const firstRes = await AiAssistantService.askAdvisor({ query: 'Sar fishing tips?' });
+      expect(firstRes.source).toBe('rule_engine');
+      expect(firstRes.answer).toContain('Sar');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const metrics = getGeminiCircuitMetrics();
+      expect(metrics.state).toBe('OPEN');
+      expect(metrics.consecutiveFailures).toBe(1);
+      expect(metrics.activeCooldownMs).toBe(45_000);
+      expect(metrics.retryAfterUntilMs).toBe(baseNow + 45_000);
+      expect(metrics.openUntilMs).toBe(baseNow + 45_000);
+
+      now = baseNow + 44_999;
+      const blockedRes = await AiAssistantService.askAdvisor({ query: 'Sar fishing tips?' });
+      expect(blockedRes.source).toBe('rule_engine');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(getGeminiCircuitMetrics().totalRejections).toBe(1);
+    });
+
+    it('5. resumes cleanly via HALF_OPEN on deadline expiration and closes on successful probe', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 17, 0, 0);
+      let now = baseNow;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Rate Limited', { status: 429, headers: { 'retry-after': '60' } })
+        )
+        .mockResolvedValueOnce(makeGeminiSuccessResponse('Recovered after Retry-After window.'));
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      const res1 = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(res1.source).toBe('rule_engine');
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+
+      // 1ms before deadline: still OPEN
+      now = baseNow + 59_999;
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+
+      // Exactly at deadline: HALF_OPEN, allows controlled probe
+      now = baseNow + 60_000;
+      expect(getGeminiCircuitMetrics().state).toBe('HALF_OPEN');
+
+      const res2 = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(res2.source).toBe('gemini');
+      expect(res2.answer).toBe('Recovered after Retry-After window.');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const finalMetrics = getGeminiCircuitMetrics();
+      expect(finalMetrics.state).toBe('CLOSED');
+      expect(finalMetrics.consecutiveFailures).toBe(0);
+      expect(finalMetrics.retryAfterUntilMs).toBeNull();
+      expect(finalMetrics.openUntilMs).toBeNull();
+    });
+
+    it('6. caps Retry-After > 300s at GEMINI_MAX_RETRY_AFTER_MS (300_000ms) for immediate blocks', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 18, 0, 0);
+      let now = baseNow;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Overloaded', { status: 429, headers: { 'retry-after': '600' } })
+        )
+        .mockResolvedValueOnce(makeGeminiSuccessResponse('Resumed after 300s cap.'));
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(GEMINI_MAX_RETRY_AFTER_MS).toBe(300_000);
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(getGeminiCircuitMetrics().activeCooldownMs).toBe(300_000);
+      expect(getGeminiCircuitMetrics().retryAfterUntilMs).toBe(baseNow + 300_000);
+
+      now = baseNow + 299_999;
+      const stillBlocked = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(stillBlocked.source).toBe('rule_engine');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      now = baseNow + 300_000;
+      expect(getGeminiCircuitMetrics().state).toBe('HALF_OPEN');
+      const probeRes = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(probeRes.source).toBe('gemini');
+      expect(probeRes.answer).toBe('Resumed after 300s cap.');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('7. preserves 5-failure threshold when Retry-After is missing, zero, negative, or invalid', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let now = 5_000_000;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response('No header', { status: 429 }))
+        .mockResolvedValueOnce(new Response('Zero header', { status: 429, headers: { 'retry-after': '0' } }))
+        .mockResolvedValueOnce(new Response('Neg header', { status: 503, headers: { 'retry-after': '-5' } }))
+        .mockResolvedValueOnce(new Response('Bad header', { status: 500, headers: { 'retry-after': 'soon' } }))
+        .mockResolvedValueOnce(new Response('Fifth err', { status: 503 }));
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      // Failures 1..4 keep circuit CLOSED because none has a valid strictly positive Retry-After
+      for (let i = 1; i <= 4; i++) {
+        const res = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+        expect(res.source).toBe('rule_engine');
+        expect(getGeminiCircuitMetrics().state).toBe('CLOSED');
+        expect(getGeminiCircuitMetrics().consecutiveFailures).toBe(i);
+        expect(getGeminiCircuitMetrics().retryAfterUntilMs).toBeNull();
+      }
+
+      // 5th consecutive failure trips circuit with default 30s cooldown
+      await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(getGeminiCircuitMetrics().activeCooldownMs).toBe(GEMINI_CIRCUIT_COOLDOWN_MS);
+    });
+
+    it('8. never shortens an active Retry-After deadline on shorter Retry-After or shorter default cooldown, and extends on longer Retry-After', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 19, 0, 0);
+      let now = baseNow;
+
+      const breaker = new GeminiCircuitBreaker({
+        failureThreshold: 5,
+        cooldownMs: 30_000,
+        maxRetryAfterMs: 300_000,
+        clock: () => now,
+      });
+
+      // Case A: First 429 sets Retry-After 120s -> deadline = baseNow + 120s
+      await expect(
+        breaker.execute(async () => {
+          throw new GeminiHttpError(429, 120_000);
+        })
+      ).rejects.toBeInstanceOf(GeminiHttpError);
+      expect(breaker.getMetrics().openUntilMs).toBe(baseNow + 120_000);
+      expect(breaker.getMetrics().retryAfterUntilMs).toBe(baseNow + 120_000);
+
+      // Move to +120s -> HALF_OPEN probe returns 503 with shorter Retry-After (10s),
+      // while default cooldownMs (30s) is longer -> longest deadline (30s) must apply!
+      now = baseNow + 120_000;
+      expect(breaker.getState()).toBe('HALF_OPEN');
+      await expect(
+        breaker.execute(async () => {
+          throw new GeminiHttpError(503, 10_000);
+        })
+      ).rejects.toBeInstanceOf(GeminiHttpError);
+      expect(breaker.getState()).toBe('OPEN');
+      expect(breaker.getMetrics().openUntilMs).toBe(baseNow + 120_000 + 30_000);
+      expect(breaker.getMetrics().activeCooldownMs).toBe(30_000);
+
+      // Case B: Shorter Retry-After (15s) arrives after an active 90s Retry-After via concurrent in-flight probe
+      breaker.reset();
+      now = baseNow + 500_000;
+      let rejectInFlightShorter!: (err: unknown) => void;
+      const inFlightPromise = breaker.execute(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectInFlightShorter = reject;
+          })
+      );
+      await breaker
+        .execute(async () => {
+          throw new GeminiHttpError(429, 90_000);
+        })
+        .catch(() => {});
+
+      const expectedDeadline = now + 90_000;
+      expect(breaker.getMetrics().retryAfterUntilMs).toBe(expectedDeadline);
+
+      now += 2_000;
+      rejectInFlightShorter(new GeminiHttpError(429, 15_000));
+      await expect(inFlightPromise).rejects.toBeInstanceOf(GeminiHttpError);
+
+      // Deadline MUST remain expectedDeadline (never shortened to now + 15_000)
+      expect(breaker.getMetrics().retryAfterUntilMs).toBe(expectedDeadline);
+      expect(breaker.getMetrics().openUntilMs).toBe(expectedDeadline);
+
+      // Case C: Later longer Retry-After extends deadline further
+      breaker.reset();
+      now = baseNow + 800_000;
+      let rejectInFlightLonger!: (err: unknown) => void;
+      const inFlightLonger = breaker.execute(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectInFlightLonger = reject;
+          })
+      );
+      await breaker
+        .execute(async () => {
+          throw new GeminiHttpError(429, 45_000);
+        })
+        .catch(() => {});
+      expect(breaker.getMetrics().retryAfterUntilMs).toBe(now + 45_000);
+
+      now += 1_000;
+      rejectInFlightLonger(new GeminiHttpError(503, 180_000));
+      await expect(inFlightLonger).rejects.toBeInstanceOf(GeminiHttpError);
+      expect(breaker.getMetrics().retryAfterUntilMs).toBe(now + 180_000);
+      expect(breaker.getMetrics().openUntilMs).toBe(now + 180_000);
+    });
+
+    it('9. handles concurrent requests cleanly: blocks new callers immediately and prevents in-flight 200/shorter-429 from resetting active Retry-After', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 20, 0, 0);
+      let now = baseNow;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      let resolveInFlightOk!: (res: Response) => void;
+      const inFlightOkPromise = new Promise<Response>((resolve) => {
+        resolveInFlightOk = resolve;
+      });
+
+      const fetchMock = vi
+        .fn()
+        .mockReturnValueOnce(inFlightOkPromise)
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', { status: 429, headers: { 'retry-after': '120' } })
+        );
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      // Launch Request A (slow) and Request B (returns 429 + Retry-After: 120) concurrently while CLOSED
+      const reqA = AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      const reqB = AiAssistantService.askAdvisor({ query: 'Loubina?' });
+
+      const resB = await reqB;
+      expect(resB.source).toBe('rule_engine');
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(getGeminiCircuitMetrics().retryAfterUntilMs).toBe(baseNow + 120_000);
+
+      // Launch 5 concurrent callers immediately after 429 -> all fail fast to rule_engine with 0 additional fetch calls
+      const burstResults = await Promise.all(
+        Array.from({ length: 5 }, (_, idx) =>
+          AiAssistantService.askAdvisor({ query: `Concurrent Loubina ${idx}` })
+        )
+      );
+      expect(burstResults.every((r) => r.source === 'rule_engine')).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(getGeminiCircuitMetrics().totalRejections).toBe(5);
+
+      // Now in-flight Request A completes with 200 OK while Retry-After (120s) is still active
+      now = baseNow + 1_000;
+      resolveInFlightOk(makeGeminiSuccessResponse('Late 200 response'));
+      const resA = await reqA;
+      expect(resA.source).toBe('gemini');
+
+      // Active Retry-After block MUST remain OPEN until baseNow + 120_000
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(getGeminiCircuitMetrics().retryAfterUntilMs).toBe(baseNow + 120_000);
+      const afterLateOk = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(afterLateOk.source).toBe('rule_engine');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('10. preserves 5-failure breaker, 1 HALF_OPEN concurrent probe, 30s default cooldown, and Open-Meteo isolation', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const baseNow = Date.UTC(2026, 11, 21, 21, 0, 0);
+      let now = baseNow;
+      configureGeminiResilienceForTesting({
+        circuitBreaker: {
+          clock: () => now,
+        },
+      });
+
+      const marineBreaker = new CircuitBreaker('open-meteo', {
+        failureThreshold: 5,
+        cooldownMs: 30_000,
+        clock: () => now,
+      });
+
+      // Trip Gemini immediately via Retry-After: 40s
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', { status: 429, headers: { 'retry-after': '40' } })
+        );
+      globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+
+      await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(marineBreaker.getState()).toBe('CLOSED');
+
+      // Advance to HALF_OPEN and verify single concurrent probe enforcement
+      let resolveProbe!: (res: Response) => void;
+      fetchMock.mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          resolveProbe = resolve;
+        })
+      );
+
+      now = baseNow + 40_000;
+      expect(getGeminiCircuitMetrics().state).toBe('HALF_OPEN');
+
+      const probeCall = AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      const concurrentCaller = await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(concurrentCaller.source).toBe('rule_engine');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      resolveProbe(makeGeminiSuccessResponse('Single probe ok'));
+      const probeResult = await probeCall;
+      expect(probeResult.source).toBe('gemini');
+      expect(getGeminiCircuitMetrics().state).toBe('CLOSED');
+
+      // Confirm ordinary 5-failure threshold & 30s default cooldown still hold after recovery
+      fetchMock.mockResolvedValue(new Response('Server error', { status: 500 }));
+      for (let i = 0; i < 4; i++) {
+        await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+        expect(getGeminiCircuitMetrics().state).toBe('CLOSED');
+      }
+      await AiAssistantService.askAdvisor({ query: 'Loubina?' });
+      expect(getGeminiCircuitMetrics().state).toBe('OPEN');
+      expect(getGeminiCircuitMetrics().activeCooldownMs).toBe(GEMINI_CIRCUIT_COOLDOWN_MS);
+      expect(marineBreaker.getState()).toBe('CLOSED');
+    });
+  });
 });
