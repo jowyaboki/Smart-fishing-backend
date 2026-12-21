@@ -22,6 +22,75 @@ import {
   DiscreteWaterLevelPoint,
 } from './validationStatistics';
 
+export const HOUR_MS = 3600 * 1000;
+
+/**
+ * Explicit upper bound for discrete hourly coverage slots in evaluateSuitability().
+ * Distinct from MAX_PREDICTION_POINTS (50,000): 52,560 hourly slots covers 6 full years
+ * (6 * 365 * 24h) using at most ~51.3 KiB (Uint8Array) and O(K + S) bounded CPU work,
+ * while blocking multi-decade windows when predictionResolutionMinutes > 60 (e.g. 1440m).
+ */
+export const MAX_HOURLY_SLOTS = 52560;
+
+/**
+ * Explicit upper bound for hourlySlotToleranceMinutes (1,440 minutes = 24 hours).
+ * Consistent with predictionResolutionMinutes (<= 1440) and maxMatchingWindowMinutes (<= 1440).
+ * Caps the maximum candidate slots per observation interval [-tol, +tol] to T <= 49
+ * and prevents arithmetic overflow in toleranceMs = slotToleranceMinutes * 60_000.
+ */
+export const MAX_HOURLY_SLOT_TOLERANCE_MINUTES = 1440;
+
+function computeEligibleSlotRange(
+  obsTime: number,
+  toleranceMs: number,
+  startSlotMs: number,
+  expectedHourlySlots: number
+): { kMin: number; kMax: number } {
+  const minWindowMs = obsTime - toleranceMs;
+  const maxWindowMs = obsTime + toleranceMs;
+  const lastSlotMs = startSlotMs + (expectedHourlySlots - 1) * HOUR_MS;
+
+  if (maxWindowMs < startSlotMs) {
+    return { kMin: 0, kMax: -1 };
+  }
+  if (minWindowMs > lastSlotMs) {
+    return { kMin: expectedHourlySlots, kMax: expectedHourlySlots - 1 };
+  }
+
+  let kMin = Math.max(0, Math.ceil((minWindowMs - startSlotMs) / HOUR_MS));
+  while (kMin > 0 && startSlotMs + (kMin - 1) * HOUR_MS >= minWindowMs) {
+    kMin--;
+  }
+  while (kMin < expectedHourlySlots && startSlotMs + kMin * HOUR_MS < minWindowMs) {
+    kMin++;
+  }
+
+  let kMax = Math.min(expectedHourlySlots - 1, Math.floor((maxWindowMs - startSlotMs) / HOUR_MS));
+  while (kMax + 1 < expectedHourlySlots && startSlotMs + (kMax + 1) * HOUR_MS <= maxWindowMs) {
+    kMax++;
+  }
+  while (kMax >= 0 && startSlotMs + kMax * HOUR_MS > maxWindowMs) {
+    kMax--;
+  }
+
+  return { kMin, kMax };
+}
+
+export class ExcessiveHourlySlotsError extends Error {
+  public readonly expectedHourlySlots: number;
+  public readonly maxHourlySlots: number;
+
+  constructor(expectedHourlySlots: number, maxHourlySlots: number = MAX_HOURLY_SLOTS) {
+    super(
+      `[EmpiricalValidationEngine] Excessive hourly slot workload: ${expectedHourlySlots} slots exceeds safe limit of ${maxHourlySlots}`
+    );
+    this.name = 'ExcessiveHourlySlotsError';
+    this.expectedHourlySlots = expectedHourlySlots;
+    this.maxHourlySlots = maxHourlySlots;
+    Object.setPrototypeOf(this, ExcessiveHourlySlotsError.prototype);
+  }
+}
+
 /**
  * Checks whether a benchmark proof object contains all 5 required traceable fields
  */
@@ -78,7 +147,9 @@ export class EmpiricalValidationEngine {
 
     if (
       options.hourlySlotToleranceMinutes !== undefined &&
-      (!Number.isFinite(options.hourlySlotToleranceMinutes) || options.hourlySlotToleranceMinutes <= 0)
+      (!Number.isFinite(options.hourlySlotToleranceMinutes) ||
+        options.hourlySlotToleranceMinutes <= 0 ||
+        options.hourlySlotToleranceMinutes > MAX_HOURLY_SLOT_TOLERANCE_MINUTES)
     ) {
       throw new Error(
         `[EmpiricalValidationEngine] Invalid hourlySlotToleranceMinutes: ${options.hourlySlotToleranceMinutes}`
@@ -113,7 +184,7 @@ export class EmpiricalValidationEngine {
     };
 
     let excludedCount = 0;
-    const validPairs: ValidationObservationPair[] = [];
+    const validPairEntries: Array<{ pair: ValidationObservationPair; timeMs: number }> = [];
     const observedPoints: DiscreteWaterLevelPoint[] = [];
 
     const seenTimestamps = new Set<string>();
@@ -291,17 +362,20 @@ export class EmpiricalValidationEngine {
       }
 
       const residual = Math.round((predictedHeight - obs.waterLevelMeters) * 10000) / 10000;
+      const timeMs = date.getTime();
 
-      validPairs.push({
-        timestampUtc: obs.timestampUtc,
-        observedWaterLevelMeters: obs.waterLevelMeters,
-        predictedWaterLevelMeters: predictedHeight,
-        residualMeters: residual,
-        verticalDatum: obs.verticalDatum,
-        qualityTier: obs.qualityTier,
+      validPairEntries.push({
+        pair: {
+          timestampUtc: obs.timestampUtc,
+          observedWaterLevelMeters: obs.waterLevelMeters,
+          predictedWaterLevelMeters: predictedHeight,
+          residualMeters: residual,
+          verticalDatum: obs.verticalDatum,
+          qualityTier: obs.qualityTier,
+        },
+        timeMs,
       });
 
-      const timeMs = date.getTime();
       observedPoints.push({
         timestampUtc: obs.timestampUtc,
         timeMs,
@@ -313,10 +387,14 @@ export class EmpiricalValidationEngine {
     let periodStartUtc = options.startDateUtc || '';
     let periodEndUtc = options.endDateUtc || '';
     let timeSpanDays = 0;
+    let validPairs: ValidationObservationPair[] = [];
+    let validPairTimesMs: number[] = [];
 
-    if (validPairs.length > 0) {
-      // Sort valid pairs chronologically
-      validPairs.sort((a, b) => new Date(a.timestampUtc).getTime() - new Date(b.timestampUtc).getTime());
+    if (validPairEntries.length > 0) {
+      // Sort valid pairs chronologically using precomputed epoch timestamps
+      validPairEntries.sort((a, b) => a.timeMs - b.timeMs);
+      validPairs = validPairEntries.map((entry) => entry.pair);
+      validPairTimesMs = validPairEntries.map((entry) => entry.timeMs);
 
       if (!periodStartUtc) periodStartUtc = validPairs[0].timestampUtc;
       if (!periodEndUtc) periodEndUtc = validPairs[validPairs.length - 1].timestampUtc;
@@ -340,8 +418,8 @@ export class EmpiricalValidationEngine {
       }
 
       // Actual observation timespan is between first and last valid observation
-      const firstObsMs = new Date(validPairs[0].timestampUtc).getTime();
-      const lastObsMs = new Date(validPairs[validPairs.length - 1].timestampUtc).getTime();
+      const firstObsMs = validPairTimesMs[0];
+      const lastObsMs = validPairTimesMs[validPairTimesMs.length - 1];
       timeSpanDays = Math.max(0, Math.round(((lastObsMs - firstObsMs) / (86400 * 1000)) * 100) / 100);
     } else {
       if (!periodStartUtc) periodStartUtc = executedAtUtc;
@@ -361,6 +439,7 @@ export class EmpiricalValidationEngine {
       datumVerificationStatus,
       benchmarkProof,
       validPairs,
+      validPairTimesMs,
       timeSpanDays,
       hasSimulatedOrInvalidData: excludedCount > 0,
       periodStartUtc,
@@ -504,6 +583,7 @@ export class EmpiricalValidationEngine {
     datumVerificationStatus: DatumVerificationStatus;
     benchmarkProof?: DatumVerificationBenchmarkProof;
     validPairs: ValidationObservationPair[];
+    validPairTimesMs?: number[];
     timeSpanDays: number;
     hasSimulatedOrInvalidData: boolean;
     periodStartUtc: string;
@@ -513,7 +593,8 @@ export class EmpiricalValidationEngine {
     const reasons: string[] = [];
 
     // True Temporal Grid Slot Construction:
-    // Builds an explicit array of top-of-hour UTC slot timestamps between periodStartUtc and periodEndUtc
+    // Computes discrete top-of-hour UTC slots between periodStartUtc and periodEndUtc
+    // using bounded O(K + S) temporal index matching and explicit MAX_HOURLY_SLOTS guard.
     const startMs = new Date(params.periodStartUtc).getTime();
     const endMs = new Date(params.periodEndUtc).getTime();
 
@@ -522,13 +603,7 @@ export class EmpiricalValidationEngine {
     let missingHourlySlots = 0;
     let dataCompletenessPercentage = 0;
 
-    if (params.validPairs.length === 0 || endMs <= startMs) {
-      expectedHourlySlots = 0;
-      coveredHourlySlots = 0;
-      missingHourlySlots = 0;
-      dataCompletenessPercentage = 0;
-    } else {
-      // Find starting hour floor (YYYY-MM-DDTHH:00:00.000Z)
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
       const startDate = new Date(startMs);
       const startSlotMs = Date.UTC(
         startDate.getUTCFullYear(),
@@ -540,39 +615,144 @@ export class EmpiricalValidationEngine {
         0
       );
 
-      const toleranceMs = params.slotToleranceMinutes * 60 * 1000;
-      const slotMap = new Map<number, boolean>();
-
-      // Generate expected hourly slots
-      for (let slotTime = startSlotMs; slotTime <= endMs; slotTime += 3600 * 1000) {
-        slotMap.set(slotTime, false);
+      if (!Number.isFinite(startSlotMs)) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Non-finite hourly slot grid origin computed from startMs (${startMs})`
+        );
       }
-      expectedHourlySlots = slotMap.size;
 
-      // Assign valid observations to discrete hourly slots
-      for (const pair of params.validPairs) {
-        const obsTime = new Date(pair.timestampUtc).getTime();
-        // Check which slot this observation falls into within tolerance
-        for (const [slotTime, isCovered] of slotMap.entries()) {
-          if (!isCovered && Math.abs(obsTime - slotTime) <= toleranceMs) {
-            slotMap.set(slotTime, true);
-            break; // One observation covers one slot
+      const spanMs = endMs - startSlotMs;
+      const computedExpectedSlots = Math.floor(spanMs / HOUR_MS) + 1;
+      if (
+        !Number.isFinite(spanMs) ||
+        spanMs < 0 ||
+        !Number.isSafeInteger(computedExpectedSlots) ||
+        computedExpectedSlots <= 0
+      ) {
+        throw new Error(
+          `[EmpiricalValidationEngine] Arithmetic overflow in hourly slot count calculation: ${computedExpectedSlots}`
+        );
+      }
+
+      if (computedExpectedSlots > MAX_HOURLY_SLOTS) {
+        throw new ExcessiveHourlySlotsError(computedExpectedSlots, MAX_HOURLY_SLOTS);
+      }
+
+      if (params.validPairs.length > 0) {
+        if (
+          !Number.isFinite(params.slotToleranceMinutes) ||
+          params.slotToleranceMinutes <= 0 ||
+          params.slotToleranceMinutes > MAX_HOURLY_SLOT_TOLERANCE_MINUTES
+        ) {
+          throw new Error(
+            `[EmpiricalValidationEngine] Invalid slotToleranceMinutes: ${params.slotToleranceMinutes}`
+          );
+        }
+
+        const toleranceMs = params.slotToleranceMinutes * 60 * 1000;
+        if (!Number.isFinite(toleranceMs) || toleranceMs <= 0) {
+          throw new Error(
+            `[EmpiricalValidationEngine] Invalid slotToleranceMinutes: ${params.slotToleranceMinutes}`
+          );
+        }
+
+        expectedHourlySlots = computedExpectedSlots;
+
+        const pairCount = params.validPairs.length;
+        const usePrecomputedTimes =
+          params.validPairTimesMs !== undefined && params.validPairTimesMs.length === pairCount;
+        const obsTimes = usePrecomputedTimes ? params.validPairTimesMs! : new Array<number>(pairCount);
+
+        let isNonDecreasing = true;
+        for (let i = 0; i < pairCount; i++) {
+          const t = usePrecomputedTimes
+            ? obsTimes[i]
+            : new Date(params.validPairs[i].timestampUtc).getTime();
+          if (!usePrecomputedTimes) {
+            obsTimes[i] = t;
+          }
+          if (i > 0 && t < obsTimes[i - 1]) {
+            isNonDecreasing = false;
           }
         }
-      }
 
-      for (const isCovered of slotMap.values()) {
-        if (isCovered) {
-          coveredHourlySlots++;
+        if (isNonDecreasing) {
+          // O(P): Since obsTimes[i] is non-decreasing and every matched/skipped slot < scanCursor
+          // is either covered or strictly < minWindowMs(obs_i), kStart = max(scanCursor, kMin) is
+          // guaranteed uncovered when kStart <= kMax. Zero already-covered slots are ever re-examined.
+          let scanCursor = 0;
+          for (let i = 0; i < pairCount; i++) {
+            const obsTime = obsTimes[i];
+            if (!Number.isFinite(obsTime)) {
+              continue;
+            }
+
+            const { kMin, kMax } = computeEligibleSlotRange(
+              obsTime,
+              toleranceMs,
+              startSlotMs,
+              expectedHourlySlots
+            );
+            const kStart = Math.max(scanCursor, kMin);
+            if (kStart <= kMax) {
+              coveredHourlySlots++;
+              scanCursor = kStart + 1;
+            } else {
+              scanCursor = kStart;
+            }
+          }
         } else {
-          missingHourlySlots++;
-        }
-      }
+          // Defensive fallback for unsorted direct invocations: path-compressed next-uncovered
+          // jump table (DSU) prevents re-scanning already-covered slots -> O(P * alpha(S) + S).
+          const nextUncovered = new Int32Array(expectedHourlySlots + 1);
+          for (let idx = 0; idx <= expectedHourlySlots; idx++) {
+            nextUncovered[idx] = idx;
+          }
 
-      dataCompletenessPercentage =
-        expectedHourlySlots > 0
-          ? Math.round((coveredHourlySlots / expectedHourlySlots) * 1000) / 10
-          : 0;
+          const findNextUncovered = (startIdx: number): number => {
+            let root = startIdx;
+            while (nextUncovered[root] !== root) {
+              root = nextUncovered[root];
+            }
+            let curr = startIdx;
+            while (curr !== root) {
+              const next = nextUncovered[curr];
+              nextUncovered[curr] = root;
+              curr = next;
+            }
+            return root;
+          };
+
+          for (let i = 0; i < pairCount; i++) {
+            const obsTime = obsTimes[i];
+            if (!Number.isFinite(obsTime)) {
+              continue;
+            }
+
+            const { kMin, kMax } = computeEligibleSlotRange(
+              obsTime,
+              toleranceMs,
+              startSlotMs,
+              expectedHourlySlots
+            );
+            if (kMin > kMax) {
+              continue;
+            }
+
+            const k = findNextUncovered(kMin);
+            if (k <= kMax) {
+              coveredHourlySlots++;
+              nextUncovered[k] = findNextUncovered(k + 1);
+            }
+          }
+        }
+
+        missingHourlySlots = expectedHourlySlots - coveredHourlySlots;
+        dataCompletenessPercentage =
+          expectedHourlySlots > 0
+            ? Math.round((coveredHourlySlots / expectedHourlySlots) * 1000) / 10
+            : 0;
+      }
     }
 
     // Strict 85.0% temporal completeness rule
