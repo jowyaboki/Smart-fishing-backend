@@ -7,13 +7,28 @@ import { authRateLimiter } from '../middlewares/rateLimiter';
 
 const router = Router();
 
+/**
+ * bcryptjs@3.0.3 silently truncates passwords longer than 72 UTF-8 bytes.
+ * Reject oversized passwords during request validation before reaching bcrypt.
+ */
+const MAX_PASSWORD_BYTES = 72;
+
+function isWithinPasswordByteLimit(password: string): boolean {
+  return Buffer.byteLength(password, 'utf8') <= MAX_PASSWORD_BYTES;
+}
+
 const registerSchema = z.object({
   email: z
     .string()
     .trim()
     .toLowerCase()
     .email('Invalid email address'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .refine(isWithinPasswordByteLimit, {
+      message: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+    }),
   name: z.string().trim().min(1, 'Name is required'),
   preferredRegion: z.string().trim().optional(),
 });
@@ -24,7 +39,12 @@ const loginSchema = z.object({
     .trim()
     .toLowerCase()
     .email('Invalid email address'),
-  password: z.string().min(1, 'Password is required'),
+  password: z
+    .string()
+    .min(1, 'Password is required')
+    .refine(isWithinPasswordByteLimit, {
+      message: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+    }),
 });
 
 router.post('/register', authRateLimiter, validateBody(registerSchema), async (req: Request, res: Response, next: NextFunction) => {

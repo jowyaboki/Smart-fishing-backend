@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { isIP } from 'net';
 import { z } from 'zod';
 
 dotenv.config();
@@ -14,6 +15,30 @@ const KNOWN_INSECURE_SECRETS = new Set([
   '1234567890',
   'replace_with_a_secure_random_32_chars_secret_in_production',
 ]);
+
+const TRUST_PROXY_PRESETS = new Set(['loopback', 'linklocal', 'uniquelocal']);
+
+function isValidTrustProxyToken(token: string): boolean {
+  if (TRUST_PROXY_PRESETS.has(token.toLowerCase())) {
+    return true;
+  }
+  if (isIP(token) !== 0) {
+    return true;
+  }
+  const slashIdx = token.indexOf('/');
+  if (slashIdx !== -1 && token.indexOf('/', slashIdx + 1) === -1) {
+    const addr = token.slice(0, slashIdx);
+    const prefixStr = token.slice(slashIdx + 1);
+    const ipVersion = isIP(addr);
+    if (ipVersion === 0 || !/^\d+$/.test(prefixStr)) {
+      return false;
+    }
+    const prefix = Number(prefixStr);
+    const maxPrefix = ipVersion === 4 ? 32 : 128;
+    return prefix >= 0 && prefix <= maxPrefix;
+  }
+  return false;
+}
 
 function hasWildcardToken(corsValue: string | undefined): boolean {
   if (!corsValue) return false;
@@ -74,13 +99,37 @@ const envSchema = z
     TRUST_PROXY: z
       .string()
       .default('false')
-      .transform((val) => {
-        const trimmed = val.trim().toLowerCase();
-        if (trimmed === 'true') return true;
-        if (trimmed === 'false') return false;
-        const num = parseInt(trimmed, 10);
-        if (!isNaN(num) && num >= 0) return num;
-        return val.trim();
+      .transform((val, ctx) => {
+        if (val === '' || val !== val.trim()) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Invalid TRUST_PROXY value: "${val}". Expected "true", "false", a non-negative integer, or a valid IP/CIDR/preset list without leading or trailing whitespace.`,
+          });
+          return z.NEVER;
+        }
+        const lower = val.toLowerCase();
+        if (lower === 'true') return true;
+        if (lower === 'false') return false;
+        if (/^\d+$/.test(val)) {
+          const hopCount = Number(val);
+          if (!Number.isSafeInteger(hopCount)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `Invalid TRUST_PROXY hop count: "${val}".`,
+            });
+            return z.NEVER;
+          }
+          return hopCount;
+        }
+        const tokens = val.split(',').map((t) => t.trim());
+        if (tokens.length > 0 && tokens.every((t) => t.length > 0 && isValidTrustProxyToken(t))) {
+          return val;
+        }
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid TRUST_PROXY value: "${val}". Expected "true", "false", a non-negative integer, or a valid IP/CIDR/preset list.`,
+        });
+        return z.NEVER;
       }),
   })
   .superRefine((data, ctx) => {

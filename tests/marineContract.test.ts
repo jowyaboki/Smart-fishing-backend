@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import { createApp } from '../src/app';
@@ -12,6 +12,10 @@ describe('Android API Marine Contract Regression Suite', () => {
     const testDb = new Database(':memory:');
     setDatabaseForTesting(testDb);
     app = createApp();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   afterAll(() => {
@@ -105,6 +109,66 @@ describe('Android API Marine Contract Regression Suite', () => {
       if (res.body.provenance) {
         expect(typeof res.body.provenance.quality).toBe('string');
       }
+    });
+
+    it('accepts valid calendar YYYY-MM-DD, leap day, and UTC ISO 8601 date parameters', async () => {
+      const validDates = ['2026-11-08', '2024-02-29', '2026-11-08T12:00:00Z'];
+
+      for (const date of validDates) {
+        const res = await request(app).get(
+          `/api/v1/marine/tides?latitude=33.58&longitude=-7.61&date=${encodeURIComponent(date)}`
+        );
+        expect(res.status).toBe(200);
+        expect(res.body.date).toBe(date.slice(0, 10));
+      }
+    });
+
+    it('rejects impossible calendar dates with HTTP 400 without calling MarineService.getTides', async () => {
+      const spy = vi.spyOn(MarineService, 'getTides');
+      const impossibleDates = ['2026-02-29', '2026-02-30', '2026-04-31', '2026-13-01'];
+
+      for (const date of impossibleDates) {
+        const res = await request(app).get(
+          `/api/v1/marine/tides?latitude=33.58&longitude=-7.61&date=${encodeURIComponent(date)}`
+        );
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+        expect(res.body.details).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              field: 'date',
+            }),
+          ])
+        );
+        expect(res.body.stack).toBeUndefined();
+      }
+
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed date strings with HTTP 400 without calling MarineService.getTides', async () => {
+      const spy = vi.spyOn(MarineService, 'getTides');
+      const malformedDates = [
+        'not-a-date',
+        '2026-11-08abc',
+        '2026-2-8',
+        '2026-11-08T12:00:00',
+        '2026-11-08T12:00:00+01:00',
+        '2026-11-08T25:00:00Z',
+        ' 2026-11-08 ',
+        '',
+      ];
+
+      for (const date of malformedDates) {
+        const res = await request(app).get(
+          `/api/v1/marine/tides?latitude=33.58&longitude=-7.61&date=${encodeURIComponent(date)}`
+        );
+        expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+        expect(res.body.stack).toBeUndefined();
+      }
+
+      expect(spy).not.toHaveBeenCalled();
     });
   });
 

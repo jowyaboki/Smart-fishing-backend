@@ -128,6 +128,52 @@ describe('Smart Fishing Backend API Endpoints', () => {
       expect(res.body.breakdown.speciesScore).toBeDefined();
       expect(res.body.safety).toBeDefined();
     });
+
+    it('POST /api/v1/fishing/score preserves valid optional species parameters', async () => {
+      const res = await request(app).post('/api/v1/fishing/score').send({
+        waveHeightMeters: 1.0,
+        windSpeedKmh: 12,
+        pressureHpa: 1015,
+        tideType: 'High',
+        solunarRating: 80,
+        timeOfDayHours: 18,
+        targetSpeciesOptimalTide: 'High',
+        targetSpeciesOptimalWindMax: 25,
+        waterTemperature: 18,
+        targetSpeciesOptimalWaterTempMin: 15,
+        targetSpeciesOptimalWaterTempMax: 22,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body.finalScore).toBeGreaterThanOrEqual(0);
+    });
+
+    it('POST /api/v1/fishing/score rejects invalid types, out-of-range values, reversed temp range, and extra keys', async () => {
+      const base = {
+        waveHeightMeters: 1.2,
+        windSpeedKmh: 15,
+        tideType: 'Rising',
+      };
+
+      const invalidPayloads: Array<Record<string, unknown>> = [
+        { ...base, waveHeightMeters: 35 },
+        { ...base, waveHeightMeters: '1.2' },
+        { ...base, waveHeightMeters: null },
+        { ...base, pressureHpa: 1e308 },
+        { ...base, targetSpeciesOptimalWindMax: -1 },
+        { ...base, targetSpeciesOptimalWindMax: 250 },
+        { ...base, waterTemperature: 80 },
+        { ...base, waterTemperature: -20 },
+        { ...base, targetSpeciesOptimalWaterTempMin: 24, targetSpeciesOptimalWaterTempMax: 16 },
+        { ...base, unexpectedProperty: true },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const res = await request(app).post('/api/v1/fishing/score').send(payload);
+        expect(res.status, `Expected 400 for fishing payload ${JSON.stringify(payload)}`).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+      }
+    });
   });
 
   describe('Journal & Catch Log API (/api/v1/journal)', () => {
@@ -244,6 +290,34 @@ describe('Smart Fishing Backend API Endpoints', () => {
     it('GET /api/v1/encyclopedia/species/unknown returns 404', async () => {
       const res = await request(app).get('/api/v1/encyclopedia/species/non-existent-fish');
       expect(res.status).toBe(404);
+    });
+
+    it('GET /api/v1/encyclopedia/species accepts all documented categories', async () => {
+      for (const category of ['rock', 'beach', 'pelagic', 'deep_sea']) {
+        const res = await request(app).get(`/api/v1/encyclopedia/species?category=${category}`);
+        expect(res.status, `Expected 200 for category=${category}`).toBe(200);
+        expect(Array.isArray(res.body.species)).toBe(true);
+        for (const sp of res.body.species) {
+          expect(sp.category).toBe(category);
+        }
+      }
+    });
+
+    it('GET /api/v1/encyclopedia/species rejects invalid, empty, padded, uppercase, and repeated categories', async () => {
+      const invalidQueries = [
+        'category=unknown',
+        'category=',
+        'category=%20',
+        'category=%20rock%20',
+        'category=Rock',
+        'category=rock&category=beach',
+      ];
+
+      for (const query of invalidQueries) {
+        const res = await request(app).get(`/api/v1/encyclopedia/species?${query}`);
+        expect(res.status, `Expected 400 for query ?${query}`).toBe(400);
+        expect(res.body.error).toBe('Validation failed');
+      }
     });
   });
 });

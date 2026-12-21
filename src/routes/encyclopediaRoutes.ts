@@ -1,11 +1,19 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
 import { EncyclopediaService } from '../services/encyclopediaService';
+import { validateQuery } from '../middlewares/validationMiddleware';
 
 const router = Router();
 
-router.get('/species', (req: Request, res: Response, next: NextFunction) => {
+const SPECIES_CATEGORIES = ['rock', 'beach', 'pelagic', 'deep_sea'] as const;
+
+const listSpeciesQuerySchema = z.object({
+  category: z.enum(SPECIES_CATEGORIES).optional(),
+});
+
+router.get('/species', validateQuery(listSpeciesQuerySchema), (req: Request, res: Response, next: NextFunction) => {
   try {
-    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const { category } = req.query as z.infer<typeof listSpeciesQuerySchema>;
     const species = EncyclopediaService.getAllSpecies(category);
     res.json({ count: species.length, species });
   } catch (err) {

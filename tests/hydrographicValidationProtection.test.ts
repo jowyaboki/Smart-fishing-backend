@@ -336,6 +336,36 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
       expect(singleRunRes.body.status).toBe('NOT_VERIFIED');
       expect(singleRunRes.body.isCalibrationEnabled).toBe(false);
     });
+
+    it('preserves empty 200 response for a known station with zero validation runs', async () => {
+      const res = await request(app).get('/api/v1/hydrographic/stations/casablanca-port/validations');
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        count: 0,
+        stationId: 'casablanca-port',
+        runs: [],
+      });
+    });
+
+    it('returns HTTP 404 for unknown station IDs on /quality and /validations', async () => {
+      const qualityRes = await request(app).get(
+        '/api/v1/hydrographic/stations/unknown-station/quality'
+      );
+      expect(qualityRes.status).toBe(404);
+      expect(qualityRes.body).toEqual({
+        error: "Station not found: 'unknown-station'",
+      });
+      expect(qualityRes.body.stack).toBeUndefined();
+
+      const validationsRes = await request(app).get(
+        '/api/v1/hydrographic/stations/unknown-station/validations'
+      );
+      expect(validationsRes.status).toBe(404);
+      expect(validationsRes.body).toEqual({
+        error: "Station not found: 'unknown-station'",
+      });
+      expect(validationsRes.body.stack).toBeUndefined();
+    });
   });
 
   describe('6. Safe error handling without internal leakage', () => {

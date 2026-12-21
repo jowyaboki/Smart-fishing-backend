@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import jwt from 'jsonwebtoken';
-import express from 'express';
+import bcrypt from 'bcryptjs';
+import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { createApp, configureCors } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
@@ -17,6 +18,10 @@ describe('Security Hardening & Authentication API Tests', () => {
     const testDb = new Database(':memory:');
     setDatabaseForTesting(testDb);
     app = createApp();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   afterAll(() => {
@@ -70,6 +75,73 @@ describe('Security Hardening & Authentication API Tests', () => {
       expect(res.body.token).toBeDefined();
       expect(res.body.user.password_hash).toBeUndefined();
       expect(res.body.user.passwordHash).toBeUndefined();
+    });
+
+    it('accepts exact 72-byte ASCII and multi-byte UTF-8 passwords on register and login', async () => {
+      const ascii72 = 'a'.repeat(72);
+      const utf8_72 = 'é'.repeat(36); // 36 characters, 72 bytes in UTF-8
+
+      expect(Buffer.byteLength(ascii72, 'utf8')).toBe(72);
+      expect(Buffer.byteLength(utf8_72, 'utf8')).toBe(72);
+
+      const regAscii = await request(app).post('/api/v1/auth/register').send({
+        email: 'ascii72@morocco.ma',
+        password: ascii72,
+        name: 'ASCII 72 User',
+      });
+      expect(regAscii.status).toBe(201);
+
+      const loginAscii = await request(app).post('/api/v1/auth/login').send({
+        email: 'ascii72@morocco.ma',
+        password: ascii72,
+      });
+      expect(loginAscii.status).toBe(200);
+
+      const regUtf8 = await request(app).post('/api/v1/auth/register').send({
+        email: 'utf872@morocco.ma',
+        password: utf8_72,
+        name: 'UTF8 72 User',
+      });
+      expect(regUtf8.status).toBe(201);
+
+      const loginUtf8 = await request(app).post('/api/v1/auth/login').send({
+        email: 'utf872@morocco.ma',
+        password: utf8_72,
+      });
+      expect(loginUtf8.status).toBe(200);
+    });
+
+    it('rejects ASCII and multi-byte UTF-8 passwords exceeding 72 bytes before calling bcrypt', async () => {
+      const hashSpy = vi.spyOn(bcrypt, 'hash');
+      const compareSpy = vi.spyOn(bcrypt, 'compare');
+
+      const oversizedPasswords: unknown[] = [
+        'a'.repeat(73), // 73 bytes ASCII
+        'é'.repeat(37), // 37 chars, 74 bytes UTF-8
+        '🔑'.repeat(18) + 'x', // 19 chars, 73 bytes UTF-8
+        '', // empty
+        12345678, // wrong type
+      ];
+
+      for (const password of oversizedPasswords) {
+        const regRes = await request(app).post('/api/v1/auth/register').send({
+          email: 'oversized@morocco.ma',
+          password,
+          name: 'Oversized Password User',
+        });
+        expect(regRes.status).toBe(400);
+        expect(regRes.body.error).toBe('Validation failed');
+
+        const loginRes = await request(app).post('/api/v1/auth/login').send({
+          email: 'ascii72@morocco.ma',
+          password,
+        });
+        expect(loginRes.status).toBe(400);
+        expect(loginRes.body.error).toBe('Validation failed');
+      }
+
+      expect(hashSpy).not.toHaveBeenCalled();
+      expect(compareSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -291,6 +363,56 @@ describe('Security Hardening & Authentication API Tests', () => {
         .set('Origin', 'https://malicious-website.com');
       expect(blockedRes.status).toBe(403);
       expect(blockedRes.body.error).toBe('CORS policy violation: origin not allowed');
+    });
+
+    function invokeErrorHandler(err: unknown): { statusCode: number; body: unknown } {
+      let statusCode = 0;
+      let body: unknown;
+      const mockReq = {} as Request;
+      const mockRes = {
+        status(code: number) {
+          statusCode = code;
+          return mockRes;
+        },
+        json(payload: unknown) {
+          body = payload;
+          return mockRes;
+        },
+      } as Response;
+      const mockNext: NextFunction = () => {};
+
+      errorHandler(err, mockReq, mockRes, mockNext);
+      return { statusCode, body };
+    }
+
+    it('preserves valid HTTP error statuses and JSON format in errorHandler', () => {
+      const err = Object.assign(new Error('Conflict detected'), { status: 409 });
+      const result = invokeErrorHandler(err);
+
+      expect(result.statusCode).toBe(409);
+      expect(result.body).toEqual({ error: 'Conflict detected' });
+    });
+
+    it('defaults to HTTP 500 when error status is missing or invalid', () => {
+      expect(invokeErrorHandler(new Error('No status'))).toEqual({
+        statusCode: 500,
+        body: { error: 'No status' },
+      });
+
+      const invalidStatuses: unknown[] = [200, 399, 600, 999, 404.5, '404', NaN, Infinity, null];
+      for (const status of invalidStatuses) {
+        const result = invokeErrorHandler({ status, message: 'Bad status' });
+        expect(result.statusCode).toBe(500);
+        expect(result.body).toEqual({ error: 'Bad status' });
+      }
+    });
+
+    it('handles null, undefined, and primitive errors without throwing a secondary error', () => {
+      for (const err of [null, undefined, 'unexpected failure', 42]) {
+        const result = invokeErrorHandler(err);
+        expect(result.statusCode).toBe(500);
+        expect(result.body).toEqual({ error: 'Internal Server Error' });
+      }
     });
   });
 });

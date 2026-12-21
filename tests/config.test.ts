@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import jwt from 'jsonwebtoken';
-import { loadConfig } from '../src/config';
+import { loadConfig, config } from '../src/config';
 
 describe('Configuration Security Hardening', () => {
   it('throws an error when starting in production without JWT_SECRET', () => {
@@ -86,15 +86,30 @@ describe('Configuration Security Hardening', () => {
     expect(loaded.trustProxy).toBe(1);
   });
 
-  it('provides safe dev fallback in development mode with a warning', () => {
-    const loaded = loadConfig({
-      NODE_ENV: 'development',
-      JWT_SECRET: '',
-    });
+  it('runs the test suite deterministically under NODE_ENV=test before module evaluation', () => {
+    expect(process.env.NODE_ENV).toBe('test');
+    expect(config.nodeEnv).toBe('test');
+    expect(config.corsOrigin).toBe('http://localhost:3000');
+  });
 
-    expect(loaded.nodeEnv).toBe('development');
-    expect(loaded.jwtSecret).toBeDefined();
-    expect(loaded.jwtSecret.length).toBeGreaterThanOrEqual(32);
+  it('provides safe dev fallback in development mode with a warning', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const loaded = loadConfig({
+        NODE_ENV: 'development',
+        JWT_SECRET: '',
+      });
+
+      expect(loaded.nodeEnv).toBe('development');
+      expect(loaded.jwtSecret).toBeDefined();
+      expect(loaded.jwtSecret.length).toBeGreaterThanOrEqual(32);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0].join(' ')).toContain(
+        '[SECURITY WARNING] JWT_SECRET is not set in development mode'
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('provides test secret in test mode', () => {
@@ -347,6 +362,65 @@ describe('Configuration Security Hardening', () => {
       expect(testWhitespace.jwtSecret).toBe('test-environment-jwt-secret-key-32chars!!');
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  it('accepts all documented valid TRUST_PROXY formats', () => {
+    const validCases: Array<{ input: string | undefined; expected: boolean | number | string }> = [
+      { input: undefined, expected: false },
+      { input: 'false', expected: false },
+      { input: 'FALSE', expected: false },
+      { input: 'true', expected: true },
+      { input: 'TRUE', expected: true },
+      { input: '0', expected: 0 },
+      { input: '1', expected: 1 },
+      { input: '2', expected: 2 },
+      { input: '127.0.0.1', expected: '127.0.0.1' },
+      { input: '::1', expected: '::1' },
+      { input: '10.0.0.0/8', expected: '10.0.0.0/8' },
+      { input: 'fe80::/10', expected: 'fe80::/10' },
+      { input: 'loopback', expected: 'loopback' },
+      { input: 'linklocal', expected: 'linklocal' },
+      { input: 'uniquelocal', expected: 'uniquelocal' },
+      { input: 'loopback, 127.0.0.1', expected: 'loopback, 127.0.0.1' },
+    ];
+
+    for (const { input, expected } of validCases) {
+      const loaded = loadConfig({
+        NODE_ENV: 'test',
+        TRUST_PROXY: input,
+      });
+      expect(loaded.trustProxy).toBe(expected);
+    }
+  });
+
+  it('rejects malformed or unsafe TRUST_PROXY values fail-closed', () => {
+    const invalidValues = [
+      '1abc',
+      '1.5',
+      '-1',
+      '+1',
+      ' 1 ',
+      ' true ',
+      '',
+      '   ',
+      '999.999.999.999',
+      '10.0.0.0/33',
+      'fe80::/129',
+      '10.0.0.0/abc',
+      '10.0.0.0/8/16',
+      '127.0.0.1,',
+      'invalid-preset',
+      '99999999999999999999',
+    ];
+
+    for (const value of invalidValues) {
+      expect(() => {
+        loadConfig({
+          NODE_ENV: 'test',
+          TRUST_PROXY: value,
+        });
+      }).toThrow(/Invalid TRUST_PROXY/);
     }
   });
 });

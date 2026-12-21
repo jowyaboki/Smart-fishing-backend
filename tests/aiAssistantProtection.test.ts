@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import { createApp } from '../src/app';
@@ -25,8 +26,8 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
     let app: express.Express;
 
     const resetProductionSingletonForLocalhost = async () => {
-      await Promise.resolve(aiAssistantRateLimiter.resetKey('127.0.0.1'));
-      await Promise.resolve(aiAssistantRateLimiter.resetKey('::1'));
+      await Promise.resolve(aiAssistantRateLimiter.resetKey(ipKeyGenerator('127.0.0.1')));
+      await Promise.resolve(aiAssistantRateLimiter.resetKey(ipKeyGenerator('::1')));
     };
 
     beforeEach(async () => {
@@ -148,6 +149,69 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         .set('X-Forwarded-For', '2001:db8:bbbb:100::1')
         .send({ query: 'Dorade Royale advice' });
       expect(otherIpv6Subnet.status).toBe(200);
+    });
+
+    it('normalizes IPv4/IPv6 localhost keys identically to express-rate-limit and resets ::1 via ::/56', async () => {
+      expect(ipKeyGenerator('127.0.0.1')).toBe('127.0.0.1');
+      expect(ipKeyGenerator('::ffff:127.0.0.1')).toBe('127.0.0.1');
+      expect(ipKeyGenerator('::1')).toBe('::/56');
+
+      const limiter = createAiAssistantRateLimiter({ max: 1 });
+      const loopbackApp = express();
+      loopbackApp.set('trust proxy', 1);
+      loopbackApp.use(express.json());
+      loopbackApp.use('/api/v1/ai', createAiRouter(limiter));
+      loopbackApp.use(errorHandler);
+
+      // IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) shares the 127.0.0.1 bucket
+      const mappedRes = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '::ffff:127.0.0.1')
+        .send({ query: 'Loubina tide advice' });
+      expect(mappedRes.status).toBe(200);
+
+      const ipv4Blocked = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '127.0.0.1')
+        .send({ query: 'Loubina tide advice' });
+      expect(ipv4Blocked.status).toBe(429);
+
+      // IPv6 loopback (::1) uses an independent bucket stored under ::/56
+      const ipv6Allowed = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '::1')
+        .send({ query: 'Sar bait advice' });
+      expect(ipv6Allowed.status).toBe(200);
+
+      const ipv6Blocked = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '::1')
+        .send({ query: 'Sar bait advice' });
+      expect(ipv6Blocked.status).toBe(429);
+
+      // Raw '::1' does not match the normalized stored key '::/56'
+      await Promise.resolve(limiter.resetKey('::1'));
+      const stillBlockedAfterRawReset = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '::1')
+        .send({ query: 'Sar bait advice' });
+      expect(stillBlockedAfterRawReset.status).toBe(429);
+
+      // Resetting the normalized key '::/56' clears the IPv6 loopback counter
+      await Promise.resolve(limiter.resetKey(ipKeyGenerator('::1')));
+      const allowedAfterNormalizedReset = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '::1')
+        .send({ query: 'Sar bait advice' });
+      expect(allowedAfterNormalizedReset.status).toBe(200);
+
+      // Resetting the normalized key '127.0.0.1' clears the IPv4 loopback counter
+      await Promise.resolve(limiter.resetKey(ipKeyGenerator('127.0.0.1')));
+      const ipv4AllowedAfterReset = await request(loopbackApp)
+        .post('/api/v1/ai/fishing-assistant')
+        .set('X-Forwarded-For', '127.0.0.1')
+        .send({ query: 'Loubina tide advice' });
+      expect(ipv4AllowedAfterReset.status).toBe(200);
     });
 
     it('respects trustProxy=false by ignoring spoofed X-Forwarded-For headers', async () => {
@@ -550,6 +614,60 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         expect(Array.isArray(abortRes.body.tips)).toBe(true);
         expect(abortRes.body.recommendedGear).toBeDefined();
         expect(abortRes.body.safetyNotice).toBeDefined();
+      } finally {
+        config.geminiApiKey = originalKey;
+      }
+    });
+
+    it('configures AbortSignal.timeout(5000) and falls back when the signal aborts', async () => {
+      const originalKey = config.geminiApiKey;
+      try {
+        config.geminiApiKey = 'test-gemini-key-for-signal-abort';
+
+        const controller = new AbortController();
+        const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal);
+
+        let capturedSignal: AbortSignal | null | undefined;
+        let abortListenerFired = false;
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_url, init) => {
+          capturedSignal = init?.signal;
+          return new Promise<Response>((_resolve, reject) => {
+            capturedSignal?.addEventListener(
+              'abort',
+              () => {
+                abortListenerFired = true;
+                reject(capturedSignal?.reason);
+              },
+              { once: true }
+            );
+            queueMicrotask(() => {
+              controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+            });
+          });
+        });
+
+        const res = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send({
+            query: 'Best bait for Loubina during swell?',
+            context: { targetSpecies: 'Loubina', tide: 'Rising' },
+          });
+
+        expect(res.status).toBe(200);
+        expect(timeoutSpy).toHaveBeenCalledTimes(1);
+        expect(timeoutSpy).toHaveBeenCalledWith(5000);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(capturedSignal).toBe(controller.signal);
+        expect(abortListenerFired).toBe(true);
+        expect(controller.signal.aborted).toBe(true);
+        expect(controller.signal.reason).toBeInstanceOf(DOMException);
+        expect((controller.signal.reason as DOMException).name).toBe('TimeoutError');
+        expect(res.body.source).toBe('rule_engine');
+        expect(res.body.answer).toContain('Loubina');
+        expect(Array.isArray(res.body.tips)).toBe(true);
+        expect(res.body.recommendedGear).toBeDefined();
+        expect(res.body.safetyNotice).toBeDefined();
       } finally {
         config.geminiApiKey = originalKey;
       }

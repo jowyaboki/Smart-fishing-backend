@@ -115,3 +115,122 @@ export function createAiAssistantRateLimiter(options?: {
 }
 
 export const aiAssistantRateLimiter = createAiAssistantRateLimiter();
+
+export const MARINE_FORECAST_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const MARINE_FORECAST_RATE_LIMIT_MAX = 30; // 30 requests per IP per minute
+export const MARINE_FORECAST_UNKNOWN_IP_KEY = 'marine-forecast:unknown-ip';
+
+export const MARINE_TIDES_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const MARINE_TIDES_RATE_LIMIT_MAX = 60; // 60 requests per IP per minute
+export const MARINE_TIDES_UNKNOWN_IP_KEY = 'marine-tides:unknown-ip';
+
+export const FISHING_SCORE_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const FISHING_SCORE_RATE_LIMIT_MAX = 60; // 60 requests per IP per minute
+export const FISHING_SCORE_UNKNOWN_IP_KEY = 'fishing-score:unknown-ip';
+
+export const HYDROGRAPHIC_READ_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const HYDROGRAPHIC_READ_RATE_LIMIT_MAX = 60; // 60 requests per IP per minute
+export const HYDROGRAPHIC_READ_UNKNOWN_IP_KEY = 'hydrographic-read:unknown-ip';
+
+export interface PublicRateLimiterOptions {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}
+
+function createPublicIpRateLimiter(config: {
+  defaultWindowMs: number;
+  defaultMax: number;
+  unknownIpKey: string;
+  errorMessage: string;
+  options?: PublicRateLimiterOptions;
+}): RateLimitRequestHandler {
+  const windowMs = config.options?.windowMs ?? config.defaultWindowMs;
+  const max = config.options?.max ?? config.defaultMax;
+  const skipInTests = config.options?.skipInTests ?? false;
+
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false },
+    keyGenerator: (req: Request) => {
+      const rawIp =
+        typeof req.ip === 'string' && req.ip.trim() !== ''
+          ? req.ip.trim()
+          : typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.trim() !== ''
+            ? req.socket.remoteAddress.trim()
+            : undefined;
+
+      if (!rawIp) {
+        return config.unknownIpKey;
+      }
+
+      return ipKeyGenerator(rawIp);
+    },
+    message: {
+      error: config.errorMessage,
+    },
+    skip: (_req: Request, _res: Response) => {
+      if (skipInTests && process.env.NODE_ENV === 'test') {
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+export function createMarineForecastRateLimiter(
+  options?: PublicRateLimiterOptions
+): RateLimitRequestHandler {
+  return createPublicIpRateLimiter({
+    defaultWindowMs: MARINE_FORECAST_RATE_LIMIT_WINDOW_MS,
+    defaultMax: MARINE_FORECAST_RATE_LIMIT_MAX,
+    unknownIpKey: MARINE_FORECAST_UNKNOWN_IP_KEY,
+    errorMessage: 'Too many marine forecast requests from this IP, please try again shortly',
+    options,
+  });
+}
+
+export function createMarineTidesRateLimiter(
+  options?: PublicRateLimiterOptions
+): RateLimitRequestHandler {
+  return createPublicIpRateLimiter({
+    defaultWindowMs: MARINE_TIDES_RATE_LIMIT_WINDOW_MS,
+    defaultMax: MARINE_TIDES_RATE_LIMIT_MAX,
+    unknownIpKey: MARINE_TIDES_UNKNOWN_IP_KEY,
+    errorMessage: 'Too many tide prediction requests from this IP, please try again shortly',
+    options,
+  });
+}
+
+export function createFishingScoreRateLimiter(
+  options?: PublicRateLimiterOptions
+): RateLimitRequestHandler {
+  return createPublicIpRateLimiter({
+    defaultWindowMs: FISHING_SCORE_RATE_LIMIT_WINDOW_MS,
+    defaultMax: FISHING_SCORE_RATE_LIMIT_MAX,
+    unknownIpKey: FISHING_SCORE_UNKNOWN_IP_KEY,
+    errorMessage: 'Too many fishing score requests from this IP, please try again shortly',
+    options,
+  });
+}
+
+export function createHydrographicReadRateLimiter(
+  options?: PublicRateLimiterOptions
+): RateLimitRequestHandler {
+  return createPublicIpRateLimiter({
+    defaultWindowMs: HYDROGRAPHIC_READ_RATE_LIMIT_WINDOW_MS,
+    defaultMax: HYDROGRAPHIC_READ_RATE_LIMIT_MAX,
+    unknownIpKey: HYDROGRAPHIC_READ_UNKNOWN_IP_KEY,
+    errorMessage: 'Too many hydrographic read requests from this IP, please try again shortly',
+    options,
+  });
+}
+
+export const marineForecastRateLimiter = createMarineForecastRateLimiter();
+export const marineTidesRateLimiter = createMarineTidesRateLimiter();
+export const fishingScoreRateLimiter = createFishingScoreRateLimiter();
+export const hydrographicReadRateLimiter = createHydrographicReadRateLimiter();
+
