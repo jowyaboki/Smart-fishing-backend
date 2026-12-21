@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { AuthService } from '../services/authService';
+import { AuthService, EmailAlreadyRegisteredError } from '../services/authService';
 import { validateBody } from '../middlewares/validationMiddleware';
 import { authMiddleware, AuthenticatedRequest } from '../middlewares/authMiddleware';
 import { authRateLimiter } from '../middlewares/rateLimiter';
@@ -51,8 +51,8 @@ router.post('/register', authRateLimiter, validateBody(registerSchema), async (r
   try {
     const result = await AuthService.register(req.body);
     res.status(201).json(result);
-  } catch (err: any) {
-    if (err.message === 'Email already registered') {
+  } catch (err: unknown) {
+    if (err instanceof EmailAlreadyRegisteredError) {
       res.status(409).json({ error: err.message });
       return;
     }

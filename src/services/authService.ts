@@ -28,6 +28,23 @@ export interface AuthTokens {
   };
 }
 
+export class EmailAlreadyRegisteredError extends Error {
+  constructor() {
+    super('Email already registered');
+    this.name = 'EmailAlreadyRegisteredError';
+    Object.setPrototypeOf(this, EmailAlreadyRegisteredError.prototype);
+  }
+}
+
+function isSqliteUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'SQLITE_CONSTRAINT_UNIQUE'
+  );
+}
+
 export class AuthService {
   public static async register(data: RegisterDTO): Promise<AuthTokens> {
     const normalizedEmail = data.email.toLowerCase().trim();
@@ -36,7 +53,7 @@ export class AuthService {
     const db = getDatabase();
     const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
     if (existing) {
-      throw new Error('Email already registered');
+      throw new EmailAlreadyRegisteredError();
     }
 
     const salt = await bcrypt.genSalt(10);
@@ -49,14 +66,26 @@ export class AuthService {
       VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    insert.run(
-      id,
-      normalizedEmail,
-      passwordHash,
-      normalizedName,
-      data.preferredRegion?.trim() || null,
-      createdAt
-    );
+    try {
+      insert.run(
+        id,
+        normalizedEmail,
+        passwordHash,
+        normalizedName,
+        data.preferredRegion?.trim() || null,
+        createdAt
+      );
+    } catch (err: unknown) {
+      // Complementary lookup confirms the UNIQUE violation is specifically on users.email
+      // without fragile parsing of SQLite's error message text.
+      if (isSqliteUniqueConstraintError(err)) {
+        const conflict = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+        if (conflict) {
+          throw new EmailAlreadyRegisteredError();
+        }
+      }
+      throw err;
+    }
 
     const token = this.generateToken(id, normalizedEmail);
 
