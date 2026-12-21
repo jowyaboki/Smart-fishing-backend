@@ -134,7 +134,7 @@ describe('SQLite busy_timeout & Connection Configuration (P2.13-T7)', () => {
     }
   });
 
-  it('keeps transactional writes working and preserves idempotent closeDatabase()', () => {
+  it('keeps transactional writes working and releases singleton idempotently on successful close', () => {
     const { dir, dbPath } = createTempDbPath();
     tempDirs.push(dir);
 
@@ -151,23 +151,92 @@ describe('SQLite busy_timeout & Connection Configuration (P2.13-T7)', () => {
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
 
-    // Calling closeDatabase() multiple times is safe and idempotent
+    let closeCalls = 0;
+    const originalClose = db.close.bind(db);
+    db.close = (() => {
+      closeCalls++;
+      return originalClose();
+    }) as typeof db.close;
+
+    // First close succeeds, closes native handle, and releases singleton
     closeDatabase();
+    expect(db.open).toBe(false);
+    expect(closeCalls).toBe(1);
+
+    // Subsequent calls after successful close have no side effects
     expect(() => closeDatabase()).not.toThrow();
+    expect(closeCalls).toBe(1);
+
+    // A fresh call opens a new independent connection
+    const reopened = getDatabase(dbPath);
+    expect(reopened).not.toBe(db);
+    expect(reopened.open).toBe(true);
   });
 
-  it('propagates close() errors without leaving a stale database reference', () => {
+  it('retains the open connection on real better-sqlite3 close failure, prevents replacement, and allows retry', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+    const { dir: otherDir, dbPath: otherDbPath } = createTempDbPath();
+    tempDirs.push(otherDir);
+
+    const db = getDatabase(dbPath);
+    const iterator = db.prepare('SELECT id FROM fish_species').iterate();
+    // Advance once so SQLite holds an active iterator on the connection
+    const first = iterator.next();
+    expect(first.done).toBe(false);
+
+    // better-sqlite3 throws TypeError without closing the handle when iterators > 0
+    expect(() => closeDatabase()).toThrow(
+      'This database connection is busy executing a query'
+    );
+    expect(db.open).toBe(true);
+
+    // Singleton must remain the still-open connection (no silent replacement)
+    expect(getDatabase()).toBe(db);
+    expect(getDatabase(otherDbPath)).toBe(db);
+
+    // Once the iterator finishes, retrying closeDatabase() closes cleanly and releases singleton
+    iterator.return?.();
+    expect(() => closeDatabase()).not.toThrow();
+    expect(db.open).toBe(false);
+
+    // After confirmed close, a new connection can be opened normally
+    const nextDb = getDatabase(otherDbPath);
+    expect(nextDb).not.toBe(db);
+    expect(nextDb.open).toBe(true);
+  });
+
+  it('clears the singleton when close() throws after the underlying connection is already closed', () => {
     const memDb = new Database(':memory:');
     setDatabaseForTesting(memDb);
 
+    let closeCalls = 0;
     const originalClose = memDb.close.bind(memDb);
     memDb.close = (() => {
+      closeCalls++;
       originalClose();
-      throw new Error('simulated close failure');
+      throw new Error('simulated post-close failure');
     }) as typeof memDb.close;
 
-    expect(() => closeDatabase()).toThrow('simulated close failure');
-    // Second call must be a no-op because the reference was already cleared
+    expect(() => closeDatabase()).toThrow('simulated post-close failure');
+    expect(memDb.open).toBe(false);
+    expect(closeCalls).toBe(1);
+
+    // Second call must be a no-op because the underlying handle is confirmed closed
     expect(() => closeDatabase()).not.toThrow();
+    expect(closeCalls).toBe(1);
+  });
+
+  it('clears the singleton without throwing if the connection was closed externally', () => {
+    const memDb = new Database(':memory:');
+    setDatabaseForTesting(memDb);
+
+    memDb.close();
+    expect(memDb.open).toBe(false);
+
+    expect(() => closeDatabase()).not.toThrow();
+    const freshDb = getDatabase(':memory:');
+    expect(freshDb).not.toBe(memDb);
+    expect(freshDb.open).toBe(true);
   });
 });

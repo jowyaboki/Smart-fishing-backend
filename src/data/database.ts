@@ -28,8 +28,20 @@ export function closeDatabase(): void {
   }
 
   const current = dbInstance;
-  dbInstance = null;
-  current.close();
+  if (!current.open) {
+    dbInstance = null;
+    return;
+  }
+
+  try {
+    current.close();
+    dbInstance = null;
+  } catch (err) {
+    if (!current.open) {
+      dbInstance = null;
+    }
+    throw err;
+  }
 }
 
 export function setDatabaseForTesting(db: DatabaseType): void {
