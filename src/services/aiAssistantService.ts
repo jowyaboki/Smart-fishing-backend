@@ -23,52 +23,152 @@ export interface AiAdvisorResponse {
   source: 'gemini' | 'rule_engine';
 }
 
+export const GEMINI_ENDPOINT_URL =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent';
+const GEMINI_TIMEOUT_MS = 5000;
+
+type GeminiErrorCategory =
+  | 'auth_unauthorized'
+  | 'auth_forbidden'
+  | 'rate_limited'
+  | 'upstream_server_error'
+  | 'upstream_client_error'
+  | 'timeout'
+  | 'network_error'
+  | 'invalid_json'
+  | 'invalid_response';
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{
+        text?: unknown;
+      }>;
+    };
+  }>;
+}
+
+function classifyGeminiHttpStatus(status: number): GeminiErrorCategory {
+  if (status === 401) return 'auth_unauthorized';
+  if (status === 403) return 'auth_forbidden';
+  if (status === 429) return 'rate_limited';
+  if (status >= 500) return 'upstream_server_error';
+  return 'upstream_client_error';
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null || !('name' in err)) {
+    return false;
+  }
+  const errName = (err as { name?: unknown }).name;
+  return errName === 'TimeoutError' || errName === 'AbortError';
+}
+
+function logGeminiWarning(event: {
+  provider: 'gemini';
+  category: GeminiErrorCategory;
+  status?: number;
+  timedOut: boolean;
+}): void {
+  console.warn('[AI_PROVIDER_WARNING]', {
+    provider: event.provider,
+    category: event.category,
+    ...(event.status !== undefined ? { status: event.status } : {}),
+    timedOut: event.timedOut,
+  });
+}
+
 export class AiAssistantService {
   public static async askAdvisor(req: AiAdvisorRequest): Promise<AiAdvisorResponse> {
     const userPrompt = req.query.toLowerCase();
+    const apiKey = typeof config.geminiApiKey === 'string' ? config.geminiApiKey.trim() : '';
 
-    // If Gemini API key is configured, query Gemini Generative Language API
-    if (config.geminiApiKey) {
+    // If Gemini API key is configured, query Gemini Generative Language API via header auth
+    if (apiKey) {
+      let geminiRes: globalThis.Response | undefined;
       try {
-        const geminiRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${config.geminiApiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    {
-                      text: `You are the Smart Fishing Morocco AI Advisor, an expert in Atlantic & Mediterranean surfcasting, rock fishing, and offshore angling in Morocco.
+        geminiRes = await fetch(GEMINI_ENDPOINT_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `You are the Smart Fishing Morocco AI Advisor, an expert in Atlantic & Mediterranean surfcasting, rock fishing, and offshore angling in Morocco.
 Context: ${JSON.stringify(req.context || {})}
 User question: ${req.query}
 Provide a clear answer, fishing tips, recommended gear, and safety precautions.`,
-                    },
-                  ],
-                },
-              ],
-            }),
-            signal: AbortSignal.timeout(5000),
-          }
-        );
+                  },
+                ],
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        });
+      } catch (err: unknown) {
+        const timedOut = isTimeoutError(err);
+        logGeminiWarning({
+          provider: 'gemini',
+          category: timedOut ? 'timeout' : 'network_error',
+          timedOut,
+        });
+      }
 
-        if (geminiRes.ok) {
-          const data = (await geminiRes.json()) as any;
-          const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text) {
-            return {
-              answer: text,
-              tips: [
-                'Time your cast 2 hours before high tide for peak strike rates.',
-                'Use fresh local Moroccan sardine or ragworm for best results.',
-              ],
-              source: 'gemini',
-            };
+      if (geminiRes) {
+        if (!geminiRes.ok) {
+          logGeminiWarning({
+            provider: 'gemini',
+            category: classifyGeminiHttpStatus(geminiRes.status),
+            status: geminiRes.status,
+            timedOut: false,
+          });
+        } else {
+          let data: unknown;
+          let parsedOk = false;
+          try {
+            data = await geminiRes.json();
+            parsedOk = true;
+          } catch {
+            logGeminiWarning({
+              provider: 'gemini',
+              category: 'invalid_json',
+              status: geminiRes.status,
+              timedOut: false,
+            });
+          }
+
+          if (parsedOk) {
+            const payload =
+              typeof data === 'object' && data !== null ? (data as GeminiResponsePayload) : undefined;
+            const candidates = Array.isArray(payload?.candidates) ? payload.candidates : undefined;
+            const parts = Array.isArray(candidates?.[0]?.content?.parts)
+              ? candidates[0].content?.parts
+              : undefined;
+            const text = parts?.[0]?.text;
+
+            if (typeof text === 'string' && text.trim() !== '') {
+              return {
+                answer: text,
+                tips: [
+                  'Time your cast 2 hours before high tide for peak strike rates.',
+                  'Use fresh local Moroccan sardine or ragworm for best results.',
+                ],
+                source: 'gemini',
+              };
+            }
+
+            logGeminiWarning({
+              provider: 'gemini',
+              category: 'invalid_response',
+              status: geminiRes.status,
+              timedOut: false,
+            });
           }
         }
-      } catch {
-        // Fall back gracefully to rule-based expert engine
       }
     }
 

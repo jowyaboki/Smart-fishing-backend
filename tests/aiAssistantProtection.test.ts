@@ -13,7 +13,7 @@ import {
   aiAssistantRateLimiter,
   createAiAssistantRateLimiter,
 } from '../src/middlewares/rateLimiter';
-import { AiAssistantService } from '../src/services/aiAssistantService';
+import { AiAssistantService, GEMINI_ENDPOINT_URL } from '../src/services/aiAssistantService';
 import { errorHandler } from '../src/middlewares/errorHandler';
 import { config } from '../src/config';
 
@@ -668,6 +668,274 @@ describe('AI Fishing Assistant Abuse Protection (P2.12-T2)', () => {
         expect(Array.isArray(res.body.tips)).toBe(true);
         expect(res.body.recommendedGear).toBeDefined();
         expect(res.body.safetyNotice).toBeDefined();
+      } finally {
+        config.geminiApiKey = originalKey;
+      }
+    });
+  });
+
+  describe('Gemini API key header migration & safe logging (P2.13-T5)', () => {
+    const FAKE_SECRET = 'TEST_GEMINI_SECRET_NEVER_LOG';
+    let isolatedApp: express.Express;
+
+    beforeEach(() => {
+      isolatedApp = express();
+      isolatedApp.use(express.json());
+      isolatedApp.use('/api/v1/ai', createAiRouter(createAiAssistantRateLimiter({ max: 50 })));
+      isolatedApp.use(errorHandler);
+    });
+
+    it('sends the API key exclusively in the x-goog-api-key header and never in URL, query string, body, or response', async () => {
+      const originalKey = config.geminiApiKey;
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      try {
+        config.geminiApiKey = FAKE_SECRET;
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                { content: { parts: [{ text: 'Target rocky ledges on a rising tide.' }] } },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+
+        const res = await request(isolatedApp)
+          .post('/api/v1/ai/fishing-assistant')
+          .send({
+            query: 'Best tactic for Loubina in Tangier?',
+            context: { targetSpecies: 'Loubina', tide: 'Rising' },
+          });
+
+        expect(res.status).toBe(200);
+        expect(res.body.source).toBe('gemini');
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+        const [calledUrl, init] = fetchSpy.mock.calls[0];
+        const urlString = String(calledUrl);
+        expect(urlString).toBe(GEMINI_ENDPOINT_URL);
+        expect(urlString).not.toContain('?');
+        expect(urlString).not.toContain('key=');
+        expect(urlString).not.toContain(FAKE_SECRET);
+
+        const parsedUrl = new URL(urlString);
+        expect(parsedUrl.search).toBe('');
+        expect(parsedUrl.searchParams.has('key')).toBe(false);
+
+        const headers = new Headers(init?.headers);
+        expect(headers.get('x-goog-api-key')).toBe(FAKE_SECRET);
+        expect(headers.get('content-type')).toBe('application/json');
+
+        expect(typeof init?.body).toBe('string');
+        expect(String(init?.body)).not.toContain(FAKE_SECRET);
+
+        expect(JSON.stringify(res.body)).not.toContain(FAKE_SECRET);
+        expect(warnSpy).not.toHaveBeenCalled();
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(logSpy).not.toHaveBeenCalled();
+      } finally {
+        config.geminiApiKey = originalKey;
+      }
+    });
+
+    it('skips external fetch when API key is empty or whitespace-only and falls back to rule_engine', async () => {
+      const originalKey = config.geminiApiKey;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        for (const blankKey of ['', '   ', '\t\n']) {
+          config.geminiApiKey = blankKey;
+
+          const res = await request(isolatedApp)
+            .post('/api/v1/ai/fishing-assistant')
+            .send({ query: 'Best bait for Sar near Agadir?' });
+
+          expect(res.status).toBe(200);
+          expect(res.body.source).toBe('rule_engine');
+          expect(res.body.answer).toContain('Sar');
+        }
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        config.geminiApiKey = originalKey;
+      }
+    });
+
+    it('normalizes provider errors (401, 403, 429, 500, timeout, network+secret URL, bad JSON, invalid shape) without leaking secret in logs or HTTP response', async () => {
+      const originalKey = config.geminiApiKey;
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      const scenarios: Array<{
+        name: string;
+        setupMock: () => void;
+        expectedCategory: string;
+        expectedStatus?: number;
+        expectedTimedOut: boolean;
+      }> = [
+        {
+          name: 'HTTP 401',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(`Unauthorized key=${FAKE_SECRET}`, { status: 401 })
+            );
+          },
+          expectedCategory: 'auth_unauthorized',
+          expectedStatus: 401,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'HTTP 403',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(`Forbidden key=${FAKE_SECRET}`, { status: 403 })
+            );
+          },
+          expectedCategory: 'auth_forbidden',
+          expectedStatus: 403,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'HTTP 429',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(`Quota exceeded ${FAKE_SECRET}`, { status: 429 })
+            );
+          },
+          expectedCategory: 'rate_limited',
+          expectedStatus: 429,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'HTTP 500',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(`Server error ${FAKE_SECRET}`, { status: 500 })
+            );
+          },
+          expectedCategory: 'upstream_server_error',
+          expectedStatus: 500,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'Timeout',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(
+              new DOMException(`Timeout calling ?key=${FAKE_SECRET}`, 'TimeoutError')
+            );
+          },
+          expectedCategory: 'timeout',
+          expectedTimedOut: true,
+        },
+        {
+          name: 'Network error containing secret URL',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(
+              new TypeError(
+                `fetch failed: ${GEMINI_ENDPOINT_URL}?key=${FAKE_SECRET}`
+              )
+            );
+          },
+          expectedCategory: 'network_error',
+          expectedTimedOut: false,
+        },
+        {
+          name: 'JSON parse error',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(`not-valid-json ${FAKE_SECRET}`, {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              })
+            );
+          },
+          expectedCategory: 'invalid_json',
+          expectedStatus: 200,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'Invalid JSON response shape (null)',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response('null', {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              })
+            );
+          },
+          expectedCategory: 'invalid_response',
+          expectedStatus: 200,
+          expectedTimedOut: false,
+        },
+        {
+          name: 'Invalid JSON response shape (empty/non-string text)',
+          setupMock: () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+              new Response(
+                JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: '   ' }] } }],
+                  debugEcho: FAKE_SECRET,
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              )
+            );
+          },
+          expectedCategory: 'invalid_response',
+          expectedStatus: 200,
+          expectedTimedOut: false,
+        },
+      ];
+
+      try {
+        config.geminiApiKey = FAKE_SECRET;
+
+        for (const scenario of scenarios) {
+          warnSpy.mockClear();
+          errorSpy.mockClear();
+          logSpy.mockClear();
+          scenario.setupMock();
+
+          const res = await request(isolatedApp)
+            .post('/api/v1/ai/fishing-assistant')
+            .send({
+              query: 'Best bait for Loubina in Casablanca?',
+              context: { targetSpecies: 'Loubina' },
+            });
+
+          expect(res.status, scenario.name).toBe(200);
+          expect(res.body.source, scenario.name).toBe('rule_engine');
+          expect(res.body.stack, scenario.name).toBeUndefined();
+          expect(JSON.stringify(res.body), scenario.name).not.toContain(FAKE_SECRET);
+
+          expect(warnSpy, scenario.name).toHaveBeenCalledTimes(1);
+          const expectedLog: Record<string, unknown> = {
+            provider: 'gemini',
+            category: scenario.expectedCategory,
+            timedOut: scenario.expectedTimedOut,
+          };
+          if (scenario.expectedStatus !== undefined) {
+            expectedLog.status = scenario.expectedStatus;
+          }
+          expect(warnSpy, scenario.name).toHaveBeenCalledWith('[AI_PROVIDER_WARNING]', expectedLog);
+
+          const allLoggedText = JSON.stringify([
+            ...warnSpy.mock.calls,
+            ...errorSpy.mock.calls,
+            ...logSpy.mock.calls,
+          ]);
+          expect(allLoggedText, scenario.name).not.toContain(FAKE_SECRET);
+          expect(allLoggedText, scenario.name).not.toContain('generativelanguage.googleapis.com');
+          expect(allLoggedText, scenario.name).not.toContain('x-goog-api-key');
+          expect(allLoggedText, scenario.name).not.toContain('Best bait for Loubina');
+        }
       } finally {
         config.geminiApiKey = originalKey;
       }

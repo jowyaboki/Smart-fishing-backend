@@ -414,5 +414,46 @@ describe('Security Hardening & Authentication API Tests', () => {
         expect(result.body).toEqual({ error: 'Internal Server Error' });
       }
     });
+
+    it('redacts API keys, key query parameters, and auth headers in errorHandler logs and responses', () => {
+      const fakeSecret = 'TEST_GEMINI_SECRET_NEVER_LOG';
+      const originalNodeEnv = config.nodeEnv;
+      const originalGeminiKey = config.geminiApiKey;
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const leakyError = Object.assign(
+        new Error(
+          `Request failed for https://example.test/api?key=${fakeSecret} header x-goog-api-key: ${fakeSecret} auth Bearer ${fakeSecret}`
+        ),
+        {
+          name: 'UpstreamError',
+          stack: `UpstreamError: leak ${fakeSecret}\n    at handler (/app/src/route.ts:1:1)`,
+        }
+      );
+
+      try {
+        config.geminiApiKey = fakeSecret;
+
+        // Production mode: generic 500 error, no stack, redacted log without raw Error object
+        config.nodeEnv = 'production';
+        const prodResult = invokeErrorHandler(leakyError);
+        expect(prodResult.statusCode).toBe(500);
+        expect(prodResult.body).toEqual({ error: 'Internal Server Error' });
+        expect(JSON.stringify(prodResult.body)).not.toContain(fakeSecret);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(fakeSecret);
+
+        // Development mode: message and stack redacted
+        errorSpy.mockClear();
+        config.nodeEnv = 'development';
+        const devResult = invokeErrorHandler(leakyError);
+        expect(devResult.statusCode).toBe(500);
+        expect(JSON.stringify(devResult.body)).not.toContain(fakeSecret);
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(fakeSecret);
+      } finally {
+        config.nodeEnv = originalNodeEnv;
+        config.geminiApiKey = originalGeminiKey;
+      }
+    });
   });
 });

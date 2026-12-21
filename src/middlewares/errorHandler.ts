@@ -1,6 +1,18 @@
 import { Request, Response, NextFunction } from 'express';
 import { config } from '../config';
 
+function redactSecrets(text: string): string {
+  let sanitized = text;
+  const geminiKey = typeof config.geminiApiKey === 'string' ? config.geminiApiKey.trim() : '';
+  if (geminiKey) {
+    sanitized = sanitized.split(geminiKey).join('[REDACTED]');
+  }
+  return sanitized
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[^\s,;]+/gi, '$1[REDACTED]');
+}
+
 export function errorHandler(
   err: unknown,
   _req: Request,
@@ -40,7 +52,7 @@ export function errorHandler(
   const rawMessage = errObj?.message;
   const safeMessage =
     typeof rawMessage === 'string' && rawMessage.trim() !== ''
-      ? rawMessage
+      ? redactSecrets(rawMessage)
       : 'Internal Server Error';
 
   // In production, never expose raw error messages or stack traces for internal 500 errors
@@ -49,11 +61,19 @@ export function errorHandler(
     : safeMessage;
 
   if (isServerErr && config.nodeEnv !== 'test') {
-    console.error('Unhandled server error:', err);
+    const errName =
+      typeof errObj?.name === 'string' && errObj.name.trim() !== '' ? errObj.name : 'Error';
+    console.error('Unhandled server error:', {
+      status,
+      name: errName,
+      message: safeMessage,
+    });
   }
 
   res.status(status).json({
     error: message,
-    ...(config.nodeEnv === 'development' && typeof errObj?.stack === 'string' ? { stack: errObj.stack } : {}),
+    ...(config.nodeEnv === 'development' && typeof errObj?.stack === 'string'
+      ? { stack: redactSecrets(errObj.stack) }
+      : {}),
   });
 }
