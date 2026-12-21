@@ -1,12 +1,19 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import { createApp } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
 import { MarineService } from '../src/services/marineService';
+import {
+  DEFAULT_MARINE_UNITS,
+  IMarineForecastProvider,
+  NormalizedMarineForecast,
+} from '../src/domain/marineModels';
 
 describe('Android API Marine Contract Regression Suite', () => {
   let app: any;
+  const originalFetch = global.fetch;
+  let fetchGuard: ReturnType<typeof vi.fn>;
 
   beforeAll(() => {
     const testDb = new Database(':memory:');
@@ -14,7 +21,17 @@ describe('Android API Marine Contract Regression Suite', () => {
     app = createApp();
   });
 
+  beforeEach(() => {
+    fetchGuard = vi.fn().mockRejectedValue(new Error('Unexpected real network call in test'));
+    global.fetch = fetchGuard as unknown as typeof global.fetch;
+    MarineService.clearCache();
+  });
+
   afterEach(() => {
+    expect(fetchGuard).not.toHaveBeenCalled();
+    MarineService.resetProviders();
+    MarineService.clearCache();
+    global.fetch = originalFetch;
     vi.restoreAllMocks();
   });
 
@@ -22,13 +39,71 @@ describe('Android API Marine Contract Regression Suite', () => {
     closeDatabase();
     MarineService.resetProviders();
     MarineService.clearCache();
+    global.fetch = originalFetch;
   });
 
   describe('GET /api/v1/marine/forecast Android Contract', () => {
     it('strictly preserves the Android MarineForecastResponse schema', async () => {
+      const mockProvider: IMarineForecastProvider = {
+        providerId: 'mock-contract-provider',
+        isAvailable: async () => true,
+        getForecast: async (params): Promise<NormalizedMarineForecast> => ({
+          location: {
+            latitude: params.latitude,
+            longitude: params.longitude,
+            name: 'Rabat - Casablanca Atlantic Coast',
+          },
+          hourly: [
+            {
+              time: '2026-11-08T00:00:00.000Z',
+              waveHeightMeters: 1.5,
+              wavePeriodSeconds: 10,
+              waveDirectionDegrees: 315,
+              windSpeedKmh: 16,
+              windDirectionDegrees: 45,
+              surfaceTemperatureCelsius: 19.0,
+              pressureHpa: 1016,
+            },
+            {
+              time: '2026-11-08T01:00:00.000Z',
+              waveHeightMeters: 1.7,
+              wavePeriodSeconds: 11,
+              waveDirectionDegrees: 320,
+              windSpeedKmh: 18,
+              windDirectionDegrees: 50,
+              surfaceTemperatureCelsius: 18.8,
+              pressureHpa: 1015,
+            },
+          ],
+          dailySummary: {
+            maxWaveHeight: 1.7,
+            minWaveHeight: 1.5,
+            avgWindSpeed: 17,
+            recommendedTime: '2026-11-08T00:00:00.000Z',
+          },
+          provenance: {
+            provider: 'mock-contract-provider',
+            retrievedAt: '2026-11-08T00:00:00.000Z',
+            sourceGeneratedAt: '2026-11-08T00:00:00.000Z',
+            forecastHorizonHours: 2,
+            quality: 'numerical_forecast',
+            status: 'forecast',
+            coordinates: { latitude: params.latitude, longitude: params.longitude },
+            units: { ...DEFAULT_MARINE_UNITS },
+            isSimulatedFallback: false,
+            confidenceScore: 0.9,
+          },
+        }),
+      };
+
+      MarineService.setProviders({ forecastProvider: mockProvider });
+
       const res = await request(app).get('/api/v1/marine/forecast?latitude=33.58&longitude=-7.61&days=2');
 
       expect(res.status).toBe(200);
+      expect(fetchGuard).not.toHaveBeenCalled();
+      expect(res.body.provenance.provider).toBe('mock-contract-provider');
+      expect(res.body.provenance.isSimulatedFallback).toBe(false);
 
       // 1. location object
       expect(res.body).toHaveProperty('location');
