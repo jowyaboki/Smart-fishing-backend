@@ -7,6 +7,7 @@ export default defineConfig({
     env: {
       NODE_ENV: 'test',
       DATABASE_PATH: ':memory:',
+      GEMINI_API_KEY: '',
     },
     coverage: {
       provider: 'v8',
