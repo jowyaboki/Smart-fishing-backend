@@ -8,6 +8,7 @@ export default defineConfig({
       NODE_ENV: 'test',
       DATABASE_PATH: ':memory:',
       CORS_ORIGIN: 'http://localhost:3000',
+      GEMINI_API_KEY: '',
     },
     coverage: {
       provider: 'v8',
