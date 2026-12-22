@@ -1,0 +1,1033 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SmartFishingDomainTypes",
+  "description": "Modèles de données par domaine réconciliés (P2.14-T5-R3) avec les contrats API réels (T3-R2) pour Web et Android",
+  "definitions": {
+    "HealthResponse": {
+      "type": "object",
+      "required": ["status", "service", "timestamp"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok"] },
+        "service": { "type": "string", "enum": ["smart-fishing-backend"] },
+        "timestamp": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+      },
+      "additionalProperties": false
+    },
+    "ReadyResponse": {
+      "type": "object",
+      "required": ["status", "checks", "timestamp"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ready", "not_ready"] },
+        "checks": {
+          "type": "object",
+          "required": ["database"],
+          "properties": {
+            "database": { "type": "string", "enum": ["ok", "unavailable"] }
+          },
+          "additionalProperties": false
+        },
+        "timestamp": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+      },
+      "additionalProperties": false
+    },
+    "MetricsSnapshot": {
+      "type": "object",
+      "description": "Métriques d'observabilité exposées sur GET /metrics (protégé par authMiddleware sans RBAC ; requêtes /metrics exclues de l'auto-comptage)",
+      "required": [
+        "status",
+        "uptimeSeconds",
+        "http",
+        "cache",
+        "circuitBreakers",
+        "database",
+        "timestamp"
+      ],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok"] },
+        "uptimeSeconds": { "type": "integer", "minimum": 0 },
+        "http": {
+          "type": "object",
+          "required": ["totalRequests", "status", "methods", "latencyMs"],
+          "properties": {
+            "totalRequests": { "type": "integer", "minimum": 0 },
+            "status": {
+              "type": "object",
+              "required": ["2xx", "3xx", "4xx", "5xx", "other"],
+              "properties": {
+                "2xx": { "type": "integer", "minimum": 0 },
+                "3xx": { "type": "integer", "minimum": 0 },
+                "4xx": { "type": "integer", "minimum": 0 },
+                "5xx": { "type": "integer", "minimum": 0 },
+                "other": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            "methods": {
+              "type": "object",
+              "required": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"],
+              "properties": {
+                "GET": { "type": "integer", "minimum": 0 },
+                "POST": { "type": "integer", "minimum": 0 },
+                "PUT": { "type": "integer", "minimum": 0 },
+                "PATCH": { "type": "integer", "minimum": 0 },
+                "DELETE": { "type": "integer", "minimum": 0 },
+                "HEAD": { "type": "integer", "minimum": 0 },
+                "OPTIONS": { "type": "integer", "minimum": 0 },
+                "OTHER": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            "latencyMs": {
+              "type": "object",
+              "required": ["lt10", "lt50", "lt100", "lt500", "lt1000", "gte1000"],
+              "properties": {
+                "lt10": { "type": "integer", "minimum": 0 },
+                "lt50": { "type": "integer", "minimum": 0 },
+                "lt100": { "type": "integer", "minimum": 0 },
+                "lt500": { "type": "integer", "minimum": 0 },
+                "lt1000": { "type": "integer", "minimum": 0 },
+                "gte1000": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "cache": {
+          "type": "object",
+          "required": ["hits", "misses", "size", "evictions"],
+          "properties": {
+            "hits": { "type": "integer", "minimum": 0 },
+            "misses": { "type": "integer", "minimum": 0 },
+            "size": { "type": "integer", "minimum": 0 },
+            "evictions": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "circuitBreakers": {
+          "type": "object",
+          "required": ["open-meteo", "gemini"],
+          "properties": {
+            "open-meteo": {
+              "type": "object",
+              "required": [
+                "state",
+                "totalCalls",
+                "totalSuccesses",
+                "totalFailures",
+                "totalRejections",
+                "consecutiveFailures"
+              ],
+              "properties": {
+                "state": { "type": "string", "enum": ["CLOSED", "OPEN", "HALF_OPEN"] },
+                "totalCalls": { "type": "integer", "minimum": 0 },
+                "totalSuccesses": { "type": "integer", "minimum": 0 },
+                "totalFailures": { "type": "integer", "minimum": 0 },
+                "totalRejections": { "type": "integer", "minimum": 0 },
+                "consecutiveFailures": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            "gemini": {
+              "type": "object",
+              "required": [
+                "state",
+                "totalCalls",
+                "totalSuccesses",
+                "totalFailures",
+                "totalRejections",
+                "consecutiveFailures"
+              ],
+              "properties": {
+                "state": { "type": "string", "enum": ["CLOSED", "OPEN", "HALF_OPEN"] },
+                "totalCalls": { "type": "integer", "minimum": 0 },
+                "totalSuccesses": { "type": "integer", "minimum": 0 },
+                "totalFailures": { "type": "integer", "minimum": 0 },
+                "totalRejections": { "type": "integer", "minimum": 0 },
+                "consecutiveFailures": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "database": {
+          "type": "object",
+          "required": ["ready"],
+          "properties": {
+            "ready": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "timestamp": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+      },
+      "additionalProperties": false
+    },
+    "RegisterRequest": {
+      "type": "object",
+      "description": "Requête d'inscription (registerSchema utilise Zod strip : les clés inconnues sont ignorées sans erreur 400). La limite maximale de mot de passe de 72 octets UTF-8 est vérifiée au runtime par Buffer.byteLength et n'est pas modélisable par maxLength.",
+      "required": ["email", "password", "name"],
+      "properties": {
+        "email": { "type": "string", "format": "email" },
+        "password": {
+          "type": "string",
+          "minLength": 8,
+          "description": "Minimum 8 caractères ; maximum 72 octets UTF-8 vérifiés au runtime par Buffer.byteLength"
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "preferredRegion": {
+          "type": "string",
+          "description": "Optionnel ; trimmé puis converti en SQL NULL si vide et omis de la réponse"
+        }
+      },
+      "additionalProperties": true
+    },
+    "LoginRequest": {
+      "type": "object",
+      "description": "Requête de connexion (loginSchema utilise Zod strip : les clés inconnues sont ignorées sans erreur 400). La limite maximale de 72 octets UTF-8 sur password est vérifiée au runtime.",
+      "required": ["email", "password"],
+      "properties": {
+        "email": { "type": "string", "format": "email" },
+        "password": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Minimum 1 caractère ; maximum 72 octets UTF-8 vérifiés au runtime par Buffer.byteLength"
+        }
+      },
+      "additionalProperties": true
+    },
+    "AuthResponse": {
+      "type": "object",
+      "required": ["token", "user"],
+      "properties": {
+        "token": { "type": "string", "description": "JWT Bearer Token HS256 (claims sub et email)" },
+        "user": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UserProfile" }
+      },
+      "additionalProperties": false
+    },
+    "UserMeResponse": {
+      "type": "object",
+      "required": ["user"],
+      "properties": {
+        "user": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UserProfile" }
+      },
+      "additionalProperties": false
+    },
+    "MarineForecastResponse": {
+      "type": "object",
+      "description": "Réponse normalisée de prévision marine (OpenMeteoMarineProvider nominal ou repli SimulatedMarineProvider)",
+      "required": ["location", "hourly", "dailySummary"],
+      "properties": {
+        "location": {
+          "type": "object",
+          "required": ["latitude", "longitude"],
+          "properties": {
+            "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+            "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+            "name": {
+              "type": "string",
+              "description": "Nom du spot marocain résolu par MoroccanSpotResolver (omis si indéterminé)"
+            }
+          },
+          "additionalProperties": false
+        },
+        "hourly": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "time",
+              "waveHeightMeters",
+              "wavePeriodSeconds",
+              "waveDirectionDegrees",
+              "windSpeedKmh",
+              "windDirectionDegrees",
+              "surfaceTemperatureCelsius",
+              "pressureHpa"
+            ],
+            "properties": {
+              "time": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+              "waveHeightMeters": { "type": "number" },
+              "wavePeriodSeconds": { "type": "number" },
+              "waveDirectionDegrees": { "type": "number", "minimum": 0, "maximum": 360 },
+              "windSpeedKmh": { "type": "number" },
+              "windDirectionDegrees": { "type": "number", "minimum": 0, "maximum": 360 },
+              "surfaceTemperatureCelsius": { "type": "number" },
+              "pressureHpa": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "dailySummary": {
+          "type": "object",
+          "required": ["maxWaveHeight", "minWaveHeight", "avgWindSpeed", "recommendedTime"],
+          "properties": {
+            "maxWaveHeight": { "type": "number" },
+            "minWaveHeight": { "type": "number" },
+            "avgWindSpeed": { "type": "number" },
+            "recommendedTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+          },
+          "additionalProperties": false
+        },
+        "provenance": {
+          "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/DataProvenance"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TidePredictionResponse": {
+      "type": "object",
+      "description": "Prédiction de marées et indice solunaire (MoroccanHarmonicTideProvider avec stationId/stationName dans provenance <= 250 km, ou SimulatedTideProvider hors couverture sans stationId/stationName)",
+      "required": ["location", "date", "currentTide", "tideEvents", "solunar"],
+      "properties": {
+        "location": {
+          "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/Coordinates"
+        },
+        "date": {
+          "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/DateYMD"
+        },
+        "currentTide": {
+          "type": "object",
+          "required": ["type", "heightMeters"],
+          "properties": {
+            "type": { "type": "string", "enum": ["Rising", "High", "Falling", "Low"] },
+            "heightMeters": { "type": "number" }
+          },
+          "additionalProperties": false
+        },
+        "tideEvents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["time", "type", "heightMeters"],
+            "properties": {
+              "time": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+              "type": { "type": "string", "enum": ["Rising", "High", "Falling", "Low"] },
+              "heightMeters": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "solunar": {
+          "type": "object",
+          "required": [
+            "moonPhase",
+            "moonIlluminationPercentage",
+            "rating",
+            "majorPeriods",
+            "minorPeriods"
+          ],
+          "properties": {
+            "moonPhase": { "type": "string" },
+            "moonIlluminationPercentage": { "type": "number", "minimum": 0, "maximum": 100 },
+            "rating": { "type": "number", "minimum": 0, "maximum": 100 },
+            "majorPeriods": { "type": "array", "items": { "type": "string" } },
+            "minorPeriods": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "provenance": {
+          "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/DataProvenance"
+        },
+        "disclaimer": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishingScoreRequest": {
+      "type": "object",
+      "description": "Requête de calcul du score de pêche (calculateScoreSchema avec .strict() : rejette toute clé inconnue en HTTP 400). Règle runtime superRefine : si targetSpeciesOptimalWaterTempMin et targetSpeciesOptimalWaterTempMax sont fournis, min <= max.",
+      "required": ["waveHeightMeters", "windSpeedKmh", "tideType"],
+      "properties": {
+        "waveHeightMeters": { "type": "number", "minimum": 0, "maximum": 30 },
+        "windSpeedKmh": { "type": "number", "minimum": 0, "maximum": 200 },
+        "pressureHpa": {
+          "type": "number",
+          "minimum": 800,
+          "maximum": 1100,
+          "default": 1015
+        },
+        "tideType": { "type": "string", "enum": ["Rising", "High", "Falling", "Low"] },
+        "solunarRating": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 70
+        },
+        "timeOfDayHours": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24,
+          "default": 12
+        },
+        "targetSpeciesOptimalTide": {
+          "type": "string",
+          "enum": ["Rising", "High", "Falling", "Low"]
+        },
+        "targetSpeciesOptimalWindMax": { "type": "number", "minimum": 0, "maximum": 200 },
+        "waterTemperature": { "type": "number", "minimum": -5, "maximum": 50 },
+        "targetSpeciesOptimalWaterTempMin": { "type": "number", "minimum": -5, "maximum": 50 },
+        "targetSpeciesOptimalWaterTempMax": { "type": "number", "minimum": -5, "maximum": 50 }
+      },
+      "additionalProperties": false
+    },
+    "FishingScoreResponse": {
+      "type": "object",
+      "description": "Résultat réel de SmartFishingScoreEngine.calculate (FishingScoreResult)",
+      "required": ["finalScore", "breakdown", "safety"],
+      "properties": {
+        "finalScore": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "breakdown": {
+          "type": "object",
+          "required": ["waveScore", "windScore", "tideScore", "solunarScore", "speciesScore"],
+          "properties": {
+            "waveScore": { "type": "integer" },
+            "windScore": { "type": "integer" },
+            "tideScore": { "type": "integer" },
+            "solunarScore": { "type": "integer" },
+            "speciesScore": { "type": "integer" }
+          },
+          "additionalProperties": false
+        },
+        "safety": {
+          "type": "object",
+          "required": ["riskLevel", "isSafeToFish", "warnings"],
+          "properties": {
+            "riskLevel": { "type": "string", "enum": ["Safe", "Moderate", "High", "Severe"] },
+            "isSafeToFish": { "type": "boolean" },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishingSessionCreate": {
+      "type": "object",
+      "description": "Création de session (createSessionSchema utilise Zod strip : les clés inconnues comme userId usurpé sont ignorées). Règle runtime superRefine : endTime >= startTime si fourni.",
+      "required": ["title", "spotName", "latitude", "longitude", "startTime"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "spotName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "startTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "endTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "waterTemperature": { "type": "number", "minimum": -5, "maximum": 50 },
+        "notes": { "type": "string", "maxLength": 2000 }
+      },
+      "additionalProperties": true
+    },
+    "FishingSessionResponse": {
+      "type": "object",
+      "description": "Session de pêche retournée par POST /sessions et éléments de GET /sessions (les champs SQL NULL endTime, waterTemperature, notes sont omis / undefined, jamais null)",
+      "required": ["id", "userId", "title", "spotName", "latitude", "longitude", "startTime", "createdAt"],
+      "properties": {
+        "id": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "userId": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "title": { "type": "string" },
+        "spotName": { "type": "string" },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "startTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "endTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "waterTemperature": { "type": "number", "minimum": -5, "maximum": 50 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+      },
+      "additionalProperties": false
+    },
+    "FishingSessionListResponse": {
+      "type": "object",
+      "required": ["sessions"],
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/FishingSessionResponse" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishingSessionDetailResponse": {
+      "type": "object",
+      "description": "Détail d'une session sur GET /api/v1/journal/sessions/:id incluant les prises associées catches[]",
+      "required": [
+        "id",
+        "userId",
+        "title",
+        "spotName",
+        "latitude",
+        "longitude",
+        "startTime",
+        "createdAt",
+        "catches"
+      ],
+      "properties": {
+        "id": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "userId": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "title": { "type": "string" },
+        "spotName": { "type": "string" },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "startTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "endTime": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "waterTemperature": { "type": "number", "minimum": -5, "maximum": 50 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "catches": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/FishingCatchResponse" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishingCatchCreate": {
+      "type": "object",
+      "description": "Création de prise (createCatchSchema utilise Zod strip : les clés inconnues sont ignorées). caughtAt est optionnel à la création (défaut serveur = createdAt). sessionId est une chaîne de 1..128 caractères sans format UUID imposé.",
+      "required": ["sessionId", "speciesName"],
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "speciesName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "weightKg": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "lengthCm": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "baitUsed": { "type": "string", "maxLength": 200 },
+        "depthMeters": { "type": "number", "exclusiveMinimum": 0, "maximum": 11000 },
+        "caughtAt": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "photoUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "description": "URL http:// ou https:// valide avec hostname, sans espaces entourants ni caractères de contrôle (vérifié au runtime par isSafeHttpPhotoUrl)"
+        }
+      },
+      "additionalProperties": true
+    },
+    "FishingCatchResponse": {
+      "type": "object",
+      "description": "Prise retournée par POST/GET /catches (inclut toujours userId et caughtAt ; les champs SQL NULL sont omis / undefined, jamais null)",
+      "required": ["id", "sessionId", "userId", "speciesName", "caughtAt", "createdAt"],
+      "properties": {
+        "id": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/UUID" },
+        "speciesName": { "type": "string" },
+        "weightKg": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "lengthCm": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "baitUsed": { "type": "string" },
+        "depthMeters": { "type": "number", "exclusiveMinimum": 0, "maximum": 11000 },
+        "caughtAt": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "notes": { "type": "string" },
+        "photoUrl": { "type": "string", "format": "uri", "maxLength": 2048 },
+        "createdAt": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" }
+      },
+      "additionalProperties": false
+    },
+    "FishingCatchListResponse": {
+      "type": "object",
+      "required": ["catches"],
+      "properties": {
+        "catches": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/FishingCatchResponse" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishSpecies": {
+      "type": "object",
+      "description": "Espèce de poisson halieutique (moroccanName et minLegalSizeCm sont omis / undefined si SQL NULL ou vide)",
+      "required": [
+        "id",
+        "commonName",
+        "scientificName",
+        "category",
+        "preferredBait",
+        "optimalTide",
+        "optimalWaterTempMin",
+        "optimalWaterTempMax",
+        "optimalWindMaxKmh",
+        "description"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "commonName": { "type": "string" },
+        "scientificName": { "type": "string" },
+        "moroccanName": { "type": "string" },
+        "category": { "type": "string", "enum": ["rock", "beach", "pelagic", "deep_sea"] },
+        "preferredBait": { "type": "array", "items": { "type": "string" } },
+        "optimalTide": { "type": "string" },
+        "optimalWaterTempMin": { "type": "number" },
+        "optimalWaterTempMax": { "type": "number" },
+        "optimalWindMaxKmh": { "type": "number" },
+        "description": { "type": "string" },
+        "minLegalSizeCm": { "type": "number" }
+      },
+      "additionalProperties": false
+    },
+    "FishSpeciesListResponse": {
+      "type": "object",
+      "required": ["count", "species"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "species": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/FishSpecies" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FishingKnot": {
+      "type": "object",
+      "required": ["id", "name", "purpose", "difficulty", "strengthPercentage", "instructions"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "purpose": { "type": "string" },
+        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+        "strengthPercentage": { "type": "number" },
+        "instructions": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "FishingKnotListResponse": {
+      "type": "object",
+      "required": ["count", "knots"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "knots": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/FishingKnot" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HydrographicStation": {
+      "type": "object",
+      "description": "Station hydrographique côtière (sensorType et metadata sont omis / undefined si SQL NULL)",
+      "required": ["id", "name", "region", "latitude", "longitude", "verticalDatum", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "region": {
+          "type": "string",
+          "enum": ["Mediterranean", "Atlantic North", "Atlantic Central", "Atlantic South", "Sahara"]
+        },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "verticalDatum": { "type": "string", "enum": ["LAT", "CD", "MSL", "ZH"] },
+        "referenceOffsetMeters": { "type": "number" },
+        "sensorType": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "DECOMMISSIONED"] },
+        "metadata": { "type": "object", "additionalProperties": true },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "HydrographicStationListResponse": {
+      "type": "object",
+      "required": ["count", "stations"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "stations": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/HydrographicStation" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HydrographicQualityReport": {
+      "type": "object",
+      "description": "Rapport de qualité des observations d'une station (champs temporels/statistiques explicitement null si 0 observation valide ; isCalibrationEnabled strictement verrouillé à false)",
+      "required": [
+        "stationId",
+        "stationName",
+        "verticalDatum",
+        "totalObservations",
+        "firstObservationUtc",
+        "lastObservationUtc",
+        "observationSpanDays",
+        "minWaterLevelMeters",
+        "maxWaterLevelMeters",
+        "averageWaterLevelMeters",
+        "calibrationReadiness"
+      ],
+      "properties": {
+        "stationId": { "type": "string" },
+        "stationName": { "type": "string" },
+        "verticalDatum": { "type": "string", "enum": ["LAT", "CD", "MSL", "ZH"] },
+        "totalObservations": { "type": "integer", "minimum": 0 },
+        "firstObservationUtc": {
+          "anyOf": [
+            { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+            { "type": "null" }
+          ]
+        },
+        "lastObservationUtc": {
+          "anyOf": [
+            { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+            { "type": "null" }
+          ]
+        },
+        "observationSpanDays": { "type": "number", "minimum": 0 },
+        "minWaterLevelMeters": { "type": ["number", "null"] },
+        "maxWaterLevelMeters": { "type": ["number", "null"] },
+        "averageWaterLevelMeters": { "type": ["number", "null"] },
+        "calibrationReadiness": {
+          "type": "object",
+          "required": [
+            "hasSufficientObservations",
+            "hasSufficientTimeSpan",
+            "isDatumValidated",
+            "isCalibrationEnabled",
+            "reasons"
+          ],
+          "properties": {
+            "hasSufficientObservations": { "type": "boolean" },
+            "hasSufficientTimeSpan": { "type": "boolean" },
+            "isDatumValidated": { "type": "boolean" },
+            "isCalibrationEnabled": { "type": "boolean", "enum": [false] },
+            "reasons": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "HydrographicValidationRequest": {
+      "type": "object",
+      "description": "Corps de requête de POST /api/v1/hydrographic/stations/:stationId/validate (validateTideSchema utilise Zod strip ; startDateUtc et endDateUtc doivent être strictement UTC Z et respecter une charge max de 50000 points au pas de 10 min)",
+      "required": [],
+      "properties": {
+        "startDateUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "endDateUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "allowMarginalData": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "TideValidationRun": {
+      "type": "object",
+      "description": "Résultat de validation hydrographique empirique (remplace l'ancien modèle fictif HydrographicValidationResponse ; isCalibrationEnabled strictement verrouillé à false)",
+      "required": [
+        "id",
+        "stationId",
+        "stationName",
+        "periodStartUtc",
+        "periodEndUtc",
+        "executedAtUtc",
+        "status",
+        "suitability",
+        "statistics",
+        "peakMetrics",
+        "excludedCount",
+        "exclusionReasons",
+        "isCalibrationEnabled",
+        "metadata"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^val-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+        },
+        "stationId": { "type": "string" },
+        "stationName": { "type": "string" },
+        "periodStartUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "periodEndUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "executedAtUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "NOT_VERIFIED",
+            "SOFTWARE_TESTED",
+            "INTEGRATION_VERIFIED",
+            "EMPIRICALLY_VALIDATED"
+          ]
+        },
+        "suitability": {
+          "type": "object",
+          "required": [
+            "classification",
+            "observationCount",
+            "timeSpanDays",
+            "expectedHourlySlots",
+            "coveredHourlySlots",
+            "missingHourlySlots",
+            "dataCompletenessPercentage",
+            "coverageCheck",
+            "datumCheck",
+            "datumVerificationStatus",
+            "provenanceCheck",
+            "reasons"
+          ],
+          "properties": {
+            "classification": { "type": "string", "enum": ["SUITABLE", "MARGINAL", "UNSUITABLE"] },
+            "observationCount": { "type": "integer", "minimum": 0 },
+            "timeSpanDays": { "type": "number", "minimum": 0 },
+            "expectedHourlySlots": { "type": "integer", "minimum": 0 },
+            "coveredHourlySlots": { "type": "integer", "minimum": 0 },
+            "missingHourlySlots": { "type": "integer", "minimum": 0 },
+            "dataCompletenessPercentage": { "type": "number", "minimum": 0, "maximum": 100 },
+            "coverageCheck": { "type": "boolean" },
+            "datumCheck": { "type": "boolean" },
+            "datumVerificationStatus": {
+              "type": "string",
+              "enum": ["CONFIGURED", "SOURCE_DECLARED", "INDEPENDENTLY_VERIFIED"]
+            },
+            "benchmarkProof": {
+              "type": "object",
+              "required": [
+                "benchmarkCertificateId",
+                "surveyReference",
+                "verificationAuthority",
+                "verificationDateUtc",
+                "verificationDocumentReference"
+              ],
+              "properties": {
+                "benchmarkCertificateId": { "type": "string", "minLength": 1 },
+                "surveyReference": { "type": "string", "minLength": 1 },
+                "verificationAuthority": { "type": "string", "minLength": 1 },
+                "verificationDateUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+                "verificationDocumentReference": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": false
+            },
+            "provenanceCheck": { "type": "boolean" },
+            "reasons": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "statistics": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": [
+                "totalPairs",
+                "biasMeters",
+                "maeMeters",
+                "rmseMeters",
+                "standardDeviationMeters",
+                "maxAbsoluteErrorMeters",
+                "minAbsoluteErrorMeters"
+              ],
+              "properties": {
+                "totalPairs": { "type": "integer", "minimum": 0 },
+                "biasMeters": { "type": "number" },
+                "maeMeters": { "type": "number" },
+                "rmseMeters": { "type": "number" },
+                "standardDeviationMeters": { "type": "number" },
+                "maxAbsoluteErrorMeters": { "type": "number" },
+                "minAbsoluteErrorMeters": { "type": "number" }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "peakMetrics": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": [
+                "totalPeaksDetected",
+                "observedPeaksDetected",
+                "predictedPeaksDetected",
+                "highTidePeaksMatched",
+                "lowTidePeaksMatched",
+                "unmatchedObservedPeaks",
+                "unmatchedPredictedPeaks",
+                "meanPeakHeightErrorMeters",
+                "peakHeightRmseMeters",
+                "meanPeakTimingErrorMinutes",
+                "peakTimingRmseMinutes",
+                "observationSamplingIntervalMinutes",
+                "isTimingResolutionScientificallyDefensible",
+                "matchedPeaks"
+              ],
+              "properties": {
+                "totalPeaksDetected": { "type": "integer", "minimum": 0 },
+                "observedPeaksDetected": { "type": "integer", "minimum": 0 },
+                "predictedPeaksDetected": { "type": "integer", "minimum": 0 },
+                "highTidePeaksMatched": { "type": "integer", "minimum": 0 },
+                "lowTidePeaksMatched": { "type": "integer", "minimum": 0 },
+                "unmatchedObservedPeaks": { "type": "integer", "minimum": 0 },
+                "unmatchedPredictedPeaks": { "type": "integer", "minimum": 0 },
+                "meanPeakHeightErrorMeters": { "type": "number" },
+                "peakHeightRmseMeters": { "type": "number" },
+                "meanPeakTimingErrorMinutes": { "type": "number" },
+                "peakTimingRmseMinutes": { "type": "number" },
+                "observationSamplingIntervalMinutes": { "type": "number" },
+                "isTimingResolutionScientificallyDefensible": { "type": "boolean" },
+                "timingResolutionDisclaimer": { "type": "string" },
+                "matchedPeaks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "observedTimeUtc",
+                      "observedHeightMeters",
+                      "predictedTimeUtc",
+                      "predictedHeightMeters",
+                      "heightErrorMeters",
+                      "timingErrorMinutes"
+                    ],
+                    "properties": {
+                      "type": { "type": "string", "enum": ["High", "Low"] },
+                      "observedTimeUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+                      "observedHeightMeters": { "type": "number" },
+                      "predictedTimeUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+                      "predictedHeightMeters": { "type": "number" },
+                      "heightErrorMeters": { "type": "number" },
+                      "timingErrorMinutes": { "type": "number" }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "excludedCount": { "type": "integer", "minimum": 0 },
+        "exclusionReasons": {
+          "type": "object",
+          "required": [
+            "DATUM_MISMATCH",
+            "DATUM_NOT_VERIFIED",
+            "INVALID_PROVENANCE",
+            "INVALID_UNIT",
+            "INVALID_COORDINATES",
+            "INVALID_TIMESTAMP",
+            "DUPLICATE_TIMESTAMP",
+            "OUT_OF_BOUNDS",
+            "INSUFFICIENT_COVERAGE"
+          ],
+          "properties": {
+            "DATUM_MISMATCH": { "type": "integer", "minimum": 0 },
+            "DATUM_NOT_VERIFIED": { "type": "integer", "minimum": 0 },
+            "INVALID_PROVENANCE": { "type": "integer", "minimum": 0 },
+            "INVALID_UNIT": { "type": "integer", "minimum": 0 },
+            "INVALID_COORDINATES": { "type": "integer", "minimum": 0 },
+            "INVALID_TIMESTAMP": { "type": "integer", "minimum": 0 },
+            "DUPLICATE_TIMESTAMP": { "type": "integer", "minimum": 0 },
+            "OUT_OF_BOUNDS": { "type": "integer", "minimum": 0 },
+            "INSUFFICIENT_COVERAGE": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "isCalibrationEnabled": { "type": "boolean", "enum": [false] },
+        "metadata": {
+          "type": "object",
+          "required": [
+            "engineVersion",
+            "predictionProviderId",
+            "verticalDatum",
+            "datumVerificationStatus",
+            "predictionResolutionMinutes",
+            "notes"
+          ],
+          "properties": {
+            "engineVersion": { "type": "string" },
+            "predictionProviderId": { "type": "string" },
+            "verticalDatum": { "type": "string", "enum": ["LAT", "CD", "MSL", "ZH"] },
+            "datumVerificationStatus": {
+              "type": "string",
+              "enum": ["CONFIGURED", "SOURCE_DECLARED", "INDEPENDENTLY_VERIFIED"]
+            },
+            "benchmarkProof": {
+              "type": "object",
+              "required": [
+                "benchmarkCertificateId",
+                "surveyReference",
+                "verificationAuthority",
+                "verificationDateUtc",
+                "verificationDocumentReference"
+              ],
+              "properties": {
+                "benchmarkCertificateId": { "type": "string", "minLength": 1 },
+                "surveyReference": { "type": "string", "minLength": 1 },
+                "verificationAuthority": { "type": "string", "minLength": 1 },
+                "verificationDateUtc": { "$ref": "P2.14_T5_COMMON_TYPES.schema.json#/definitions/TimestampISO" },
+                "verificationDocumentReference": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": false
+            },
+            "predictionResolutionMinutes": { "type": "number", "exclusiveMinimum": 0 },
+            "notes": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "HydrographicValidationListResponse": {
+      "type": "object",
+      "required": ["count", "stationId", "runs"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "stationId": { "type": "string" },
+        "runs": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/TideValidationRun" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiAssistantRequest": {
+      "type": "object",
+      "description": "Requête AiAdvisorRequest (aiAdvisorSchema utilise .strict() au niveau racine, context et context.location)",
+      "required": ["query"],
+      "properties": {
+        "query": { "type": "string", "minLength": 2, "maxLength": 2000 },
+        "context": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "object",
+              "required": ["latitude", "longitude"],
+              "properties": {
+                "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+                "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+                "name": { "type": "string", "maxLength": 120 }
+              },
+              "additionalProperties": false
+            },
+            "targetSpecies": { "type": "string", "maxLength": 120 },
+            "tide": { "type": "string", "maxLength": 200 },
+            "weather": { "type": "string", "maxLength": 200 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "AiAssistantResponse": {
+      "type": "object",
+      "description": "Réponse AiAdvisorResponse : recommendedGear et safetyNotice sont omis (undefined) lorsque source === 'gemini' et présents lorsque source === 'rule_engine'",
+      "required": ["answer", "tips", "source"],
+      "properties": {
+        "answer": { "type": "string" },
+        "tips": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "recommendedGear": {
+          "type": "object",
+          "properties": {
+            "rod": { "type": "string" },
+            "line": { "type": "string" },
+            "hookSize": { "type": "string" },
+            "bait": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "safetyNotice": { "type": "string" },
+        "source": { "type": "string", "enum": ["gemini", "rule_engine"] }
+      },
+      "additionalProperties": false
+    }
+  }
+}

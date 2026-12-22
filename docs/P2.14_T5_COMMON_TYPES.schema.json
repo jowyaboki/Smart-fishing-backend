@@ -1,0 +1,186 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SmartFishingCommonTypes",
+  "description": "Types transversaux et communs réconciliés (P2.14-T5-R3) pour les contrats API Web et Android (Smart Fishing Morocco)",
+  "definitions": {
+    "UUID": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Identifiant unique universel (UUID v4)"
+    },
+    "TimestampISO": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Horodatage ISO 8601 (réponses serveur UTC en Z avec millisecondes via Date.toISOString() ; les règles d'acceptation en requête par endpoint sont détaillées dans COMPATIBILITY_RULES.md)"
+    },
+    "DateYMD": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "description": "Date calendaire au format YYYY-MM-DD (validité calendaire vérifiée au runtime, ex. 2026-02-30 rejeté)"
+    },
+    "Coordinates": {
+      "type": "object",
+      "required": ["latitude", "longitude"],
+      "properties": {
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90,
+          "description": "Latitude en degrés décimaux"
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180,
+          "description": "Longitude en degrés décimaux"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UserProfile": {
+      "type": "object",
+      "required": ["id", "email", "name", "createdAt"],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/UUID"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Adresse email normalisée en minuscules"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Nom complet de l'utilisateur"
+        },
+        "preferredRegion": {
+          "type": "string",
+          "description": "Région de pêche préférée (propriété optionnelle : omise / undefined si SQL NULL ou chaîne vide après trim, jamais sérialisée à null)"
+        },
+        "createdAt": {
+          "$ref": "#/definitions/TimestampISO"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DataProvenance": {
+      "type": "object",
+      "required": [
+        "provider",
+        "retrievedAt",
+        "quality",
+        "status",
+        "coordinates",
+        "units",
+        "isSimulatedFallback",
+        "confidenceScore"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Identifiant du fournisseur de données (ex. open-meteo, simulated-marine-engine, moroccan-harmonic-engine, simulated-tide-engine)"
+        },
+        "retrievedAt": {
+          "$ref": "#/definitions/TimestampISO"
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "astronomical_forecast",
+            "numerical_forecast",
+            "estimated",
+            "simulated"
+          ],
+          "description": "Niveau de qualité des données sans reclassement silencieux"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["observation", "forecast", "estimated", "simulated"]
+        },
+        "sourceGeneratedAt": {
+          "$ref": "#/definitions/TimestampISO"
+        },
+        "forecastHorizonHours": {
+          "type": "number"
+        },
+        "stationId": {
+          "type": "string",
+          "description": "Renseigné pour le moteur harmonique marocain dans un rayon de 250 km ; omis hors couverture"
+        },
+        "stationName": {
+          "type": "string"
+        },
+        "coordinates": {
+          "$ref": "#/definitions/Coordinates"
+        },
+        "units": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "isSimulatedFallback": {
+          "type": "boolean"
+        },
+        "confidenceScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "isStale": {
+          "type": "boolean"
+        },
+        "disclaimer": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HttpError": {
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "string",
+          "description": "Message d'erreur textuel sécurisé retourné par l'API (y compris les 4 messages 401 JWT distincts de authMiddleware)"
+        }
+      },
+      "additionalProperties": true
+    },
+    "ValidationErrorDetail": {
+      "type": "object",
+      "required": ["field", "message"],
+      "properties": {
+        "field": {
+          "type": "string",
+          "description": "Champ en échec de validation"
+        },
+        "message": {
+          "type": "string",
+          "description": "Description de l'erreur de validation"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ValidationErrorResponse": {
+      "type": "object",
+      "required": ["error", "details"],
+      "properties": {
+        "error": {
+          "type": "string",
+          "enum": ["Validation failed"]
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ValidationErrorDetail"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
