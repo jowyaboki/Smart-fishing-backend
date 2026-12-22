@@ -70,6 +70,17 @@ export function getGeminiCircuitMetrics(): GeminiCircuitMetrics {
   return geminiCircuitBreaker.getMetrics();
 }
 
+export function getPassiveGeminiCircuitMetrics(): {
+  state: string;
+  consecutiveFailures: number;
+  totalCalls: number;
+  totalFailures: number;
+  totalSuccesses: number;
+  totalRejections: number;
+} {
+  return geminiCircuitBreaker.getPassiveMetrics();
+}
+
 export function resetGeminiResilience(): void {
   geminiCircuitBreaker = new GeminiCircuitBreaker();
   geminiMaxResponseBytes = MAX_GEMINI_RESPONSE_BYTES;

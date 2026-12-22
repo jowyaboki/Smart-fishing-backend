@@ -593,6 +593,7 @@ export class GeminiCircuitBreaker {
   private totalCalls = 0;
   private totalFailures = 0;
   private totalRejections = 0;
+  private totalSuccesses = 0;
 
   constructor(options: GeminiCircuitBreakerOptions = {}) {
     this.failureThreshold = Math.max(1, options.failureThreshold ?? GEMINI_CIRCUIT_FAILURE_THRESHOLD);
@@ -678,6 +679,27 @@ export class GeminiCircuitBreaker {
     };
   }
 
+  /**
+   * Returns a passive, read-only snapshot without triggering state transitions.
+   */
+  public getPassiveMetrics(): {
+    state: GeminiCircuitState;
+    consecutiveFailures: number;
+    totalCalls: number;
+    totalFailures: number;
+    totalSuccesses: number;
+    totalRejections: number;
+  } {
+    return {
+      state: this.state,
+      consecutiveFailures: this.consecutiveFailures,
+      totalCalls: this.totalCalls,
+      totalFailures: this.totalFailures,
+      totalSuccesses: this.totalSuccesses,
+      totalRejections: this.totalRejections,
+    };
+  }
+
   public reset(): void {
     this.consecutiveFailures = 0;
     this.currentHalfOpenProbes = 0;
@@ -696,6 +718,9 @@ export class GeminiCircuitBreaker {
   }
 
   private onSuccess(): void {
+    if (this.totalSuccesses < Number.MAX_SAFE_INTEGER) {
+      this.totalSuccesses++;
+    }
     const now = this.clock();
     if (this.retryAfterUntilMs !== null && now < this.retryAfterUntilMs) {
       // A concurrently started call completed after a later Retry-After already opened the circuit:

@@ -86,6 +86,13 @@ export class MarineService {
   }
 
   /**
+   * Returns cache metrics (hits, misses, size, evictions) without exposing keys or coordinates
+   */
+  public static getCacheMetrics(): { hits: number; misses: number; size: number; evictions: number } {
+    return this.cache.getMetrics();
+  }
+
+  /**
    * Configures or swaps the forecast circuit breaker (e.g. for testing with custom clock)
    */
   public static setForecastCircuitBreaker(breaker: CircuitBreaker): void {
@@ -97,6 +104,20 @@ export class MarineService {
    */
   public static getForecastCircuitMetrics(): CircuitMetrics {
     return this.forecastCircuitBreaker.getMetrics();
+  }
+
+  /**
+   * Returns passive, read-only metrics for the forecast circuit breaker without triggering state transitions
+   */
+  public static getPassiveForecastCircuitMetrics(): {
+    state: string;
+    consecutiveFailures: number;
+    totalCalls: number;
+    totalFailures: number;
+    totalSuccesses: number;
+    totalRejections: number;
+  } {
+    return this.forecastCircuitBreaker.getPassiveMetrics();
   }
 
   /**

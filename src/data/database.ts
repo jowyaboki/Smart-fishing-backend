@@ -811,6 +811,34 @@ export function closeDatabase(): void {
   }
 }
 
+export interface DatabaseReadinessResult {
+  isReady: boolean;
+  reason?: string;
+}
+
+/**
+ * Non-initializing, non-migrating readiness probe for the active SQLite connection.
+ * Executes a fast read-only probe ('SELECT 1 as alive') without writing, altering pragmas,
+ * or opening an instance if one does not already exist.
+ */
+export function checkDatabaseReadiness(): DatabaseReadinessResult {
+  if (!dbInstance) {
+    return { isReady: false, reason: 'Database connection has not been initialized' };
+  }
+  if (!dbInstance.open) {
+    return { isReady: false, reason: 'Database connection is closed' };
+  }
+  try {
+    const row = dbInstance.prepare('SELECT 1 as alive').get() as { alive?: number } | undefined;
+    if (row && row.alive === 1) {
+      return { isReady: true };
+    }
+    return { isReady: false, reason: 'Unexpected query result' };
+  } catch {
+    return { isReady: false, reason: 'Database query execution failed' };
+  }
+}
+
 export function setDatabaseForTesting(db: DatabaseType): void {
   if (typeof db.name === 'string' && db.name.length > 0) {
     assertDatabasePathAllowedInCurrentEnv(db.name);

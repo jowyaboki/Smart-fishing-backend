@@ -57,6 +57,7 @@ export class CircuitBreaker {
   private totalCalls = 0;
   private totalFailures = 0;
   private totalRejections = 0;
+  private totalSuccesses = 0;
 
   constructor(providerId: string, options: CircuitBreakerOptions = {}) {
     this.providerId = providerId;
@@ -141,6 +142,27 @@ export class CircuitBreaker {
   }
 
   /**
+   * Returns a passive, read-only snapshot without triggering state transitions.
+   */
+  public getPassiveMetrics(): {
+    state: CircuitState;
+    consecutiveFailures: number;
+    totalCalls: number;
+    totalFailures: number;
+    totalSuccesses: number;
+    totalRejections: number;
+  } {
+    return {
+      state: this.state,
+      consecutiveFailures: this.consecutiveFailures,
+      totalCalls: this.totalCalls,
+      totalFailures: this.totalFailures,
+      totalSuccesses: this.totalSuccesses,
+      totalRejections: this.totalRejections,
+    };
+  }
+
+  /**
    * Manually resets the circuit breaker to CLOSED.
    */
   public reset(): void {
@@ -162,6 +184,9 @@ export class CircuitBreaker {
   }
 
   private onSuccess(): void {
+    if (this.totalSuccesses < Number.MAX_SAFE_INTEGER) {
+      this.totalSuccesses++;
+    }
     if (this.state === 'HALF_OPEN') {
       this.currentHalfOpenProbes = 0;
       this.consecutiveFailures = 0;

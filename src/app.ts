@@ -2,7 +2,7 @@ import express, { Express } from 'express';
 import cors, { CorsOptions } from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import { getDatabase } from './data/database';
+import { getDatabase, checkDatabaseReadiness } from './data/database';
 import { config } from './config';
 import authRoutes from './routes/authRoutes';
 import marineRoutes from './routes/marineRoutes';
@@ -13,6 +13,9 @@ import encyclopediaRoutes from './routes/encyclopediaRoutes';
 import hydrographicRoutes from './routes/hydrographicRoutes';
 import { errorHandler } from './middlewares/errorHandler';
 import { requestIdMiddleware } from './middlewares/requestId';
+import { metricsMiddleware } from './middlewares/metricsMiddleware';
+import { metricsService } from './services/observability/metricsService';
+import { authMiddleware } from './middlewares/authMiddleware';
 
 // Define custom Morgan tokens for request correlation and query param sanitization
 morgan.token('id', (req: express.Request) => req.id || '-');
@@ -83,22 +86,55 @@ export function createApp(options?: CreateAppOptions): Express {
     app.use(morgan(MORGAN_LOG_FORMAT, morganOptions));
   }
 
-  // 3. Security headers with Helmet
+  // 3. HTTP Metrics Middleware - records completed requests, status codes, and latency buckets
+  app.use(metricsMiddleware);
+
+  // 4. Security headers with Helmet
   app.use(helmet());
 
-  // 4. CORS configuration
+  // 5. CORS configuration
   app.use(cors(configureCors()));
 
-  // 5. Payload limitation
+  // 6. Payload limitation
   app.use(express.json({ limit: '1mb' }));
 
-  // Health check
+  // Health check (Liveness) - indicates that the Express process is running
   app.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
       service: 'smart-fishing-backend',
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // Readiness check - verifies that the SQLite connection is available and operational
+  app.get('/ready', (_req, res) => {
+    const readiness = checkDatabaseReadiness();
+    const timestamp = new Date().toISOString();
+
+    if (readiness.isReady) {
+      res.status(200).json({
+        status: 'ready',
+        checks: {
+          database: 'ok',
+        },
+        timestamp,
+      });
+    } else {
+      res.status(503).json({
+        status: 'not_ready',
+        checks: {
+          database: 'unavailable',
+        },
+        timestamp,
+      });
+    }
+  });
+
+  // Internal metrics snapshot endpoint - protected by authMiddleware to prevent unauthorized exposure
+  app.get('/metrics', authMiddleware, (_req, res) => {
+    const snapshot = metricsService.getMetricsSnapshot();
+    res.status(200).json(snapshot);
   });
 
   // API v1 Routes

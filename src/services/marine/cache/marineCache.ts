@@ -26,6 +26,9 @@ export class BoundedMarineCache<T = any> {
   private readonly maxCapacity: number;
   private readonly defaultTtlMs: number;
   private readonly store: Map<string, CacheEntry<T>>;
+  private hits = 0;
+  private misses = 0;
+  private evictions = 0;
 
   constructor(options: CacheOptions = {}) {
     this.maxCapacity = Math.max(1, options.maxCapacity ?? 500);
@@ -40,12 +43,18 @@ export class BoundedMarineCache<T = any> {
   public get(key: string): T | null {
     const entry = this.store.get(key);
     if (!entry) {
+      if (this.misses < Number.MAX_SAFE_INTEGER) {
+        this.misses++;
+      }
       return null;
     }
 
     const now = Date.now();
     if (now >= entry.expiresAt) {
       this.store.delete(key);
+      if (this.misses < Number.MAX_SAFE_INTEGER) {
+        this.misses++;
+      }
       return null;
     }
 
@@ -53,6 +62,9 @@ export class BoundedMarineCache<T = any> {
     this.store.delete(key);
     this.store.set(key, entry);
 
+    if (this.hits < Number.MAX_SAFE_INTEGER) {
+      this.hits++;
+    }
     return this.clone(entry.value);
   }
 
@@ -73,6 +85,9 @@ export class BoundedMarineCache<T = any> {
       const oldestKey = this.store.keys().next().value;
       if (oldestKey !== undefined) {
         this.store.delete(oldestKey);
+        if (this.evictions < Number.MAX_SAFE_INTEGER) {
+          this.evictions++;
+        }
       }
     }
 
@@ -104,10 +119,35 @@ export class BoundedMarineCache<T = any> {
   }
 
   /**
-   * Clears all entries from the cache.
+   * Clears all entries from the cache and resets hit/miss/eviction metrics.
    */
   public clear(): void {
     this.store.clear();
+    this.hits = 0;
+    this.misses = 0;
+    this.evictions = 0;
+  }
+
+  /**
+   * Returns a snapshot of cache metrics (hits, misses, size, evictions).
+   * Does NOT expose cache keys, coordinates, or data payload.
+   */
+  public getMetrics(): { hits: number; misses: number; size: number; evictions: number } {
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      size: this.store.size,
+      evictions: this.evictions,
+    };
+  }
+
+  /**
+   * Resets hit, miss, and eviction counters.
+   */
+  public resetMetrics(): void {
+    this.hits = 0;
+    this.misses = 0;
+    this.evictions = 0;
   }
 
   /**
