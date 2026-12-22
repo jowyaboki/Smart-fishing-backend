@@ -7,6 +7,7 @@ export default defineConfig({
     env: {
       NODE_ENV: 'test',
       DATABASE_PATH: ':memory:',
+      CORS_ORIGIN: 'http://localhost:3000',
     },
     coverage: {
       provider: 'v8',
