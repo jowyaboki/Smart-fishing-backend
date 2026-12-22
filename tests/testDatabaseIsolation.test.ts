@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -21,6 +21,7 @@ describe('Test SQLite Isolation Guardrail (SF-P2.13-T13-T2-R1)', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     closeDatabase();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
@@ -61,6 +62,11 @@ describe('Test SQLite Isolation Guardrail (SF-P2.13-T13-T2-R1)', () => {
 
   it('refuses any attempt to open the real smart_fishing.db path from tests', () => {
     const absoluteRealDbPath = path.resolve(process.cwd(), 'smart_fishing.db');
+    const normalizedSlashesPath = absoluteRealDbPath.replace(/\\/g, '/');
+    const uriPrefixedSlashesPath = normalizedSlashesPath.startsWith('/')
+      ? normalizedSlashesPath
+      : `/${normalizedSlashesPath}`;
+
     const forbiddenVariants = [
       'smart_fishing.db',
       './smart_fishing.db',
@@ -68,6 +74,9 @@ describe('Test SQLite Isolation Guardrail (SF-P2.13-T13-T2-R1)', () => {
       'file:smart_fishing.db',
       'file:./smart_fishing.db?mode=rwc',
       `file://${absoluteRealDbPath}`,
+      `file://${absoluteRealDbPath}?mode=rwc`,
+      `file://${uriPrefixedSlashesPath}?mode=rwc&cache=shared`,
+      `file://localhost${uriPrefixedSlashesPath}?mode=rwc`,
     ];
 
     for (const variant of forbiddenVariants) {
@@ -83,13 +92,69 @@ describe('Test SQLite Isolation Guardrail (SF-P2.13-T13-T2-R1)', () => {
     expect(() => setDatabaseForTesting(fakeRealDbHandle)).toThrow(TestDatabaseIsolationError);
   });
 
+  it('blocks Windows absolute paths, file:// URIs, relative file: URIs, query parameters, and / vs \\ separator variants', () => {
+    const windowsProjectRoot = 'H:\\sites\\Smart-fishing\\Smart-fishing-backend';
+    vi.spyOn(process, 'cwd').mockReturnValue(windowsProjectRoot);
+
+    const forbiddenWindowsVariants = [
+      'smart_fishing.db',
+      './smart_fishing.db',
+      '.\\smart_fishing.db',
+      'H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db',
+      'H:/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db',
+      'h:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db',
+      'file:smart_fishing.db',
+      'file:./smart_fishing.db',
+      'file:.\\smart_fishing.db',
+      'file:./smart_fishing.db?mode=rwc',
+      'file:.\\smart_fishing.db?mode=rwc&cache=shared',
+      'file:smart_fishing.db#section',
+      'file://H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db',
+      'file://H:/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db',
+      'file://H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db?mode=rwc',
+      'file:///H:/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db',
+      'file:///H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db?mode=rwc',
+      'file://localhost/H:/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db',
+      'file://localhost/H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db?mode=rwc',
+      'file:H:/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db',
+      'file:H:\\sites\\Smart-fishing\\Smart-fishing-backend\\smart_fishing.db?mode=rw',
+      'FILE:///h%3A/sites/Smart-fishing/Smart-fishing-backend/smart_fishing.db?mode=rwc',
+    ];
+
+    for (const variant of forbiddenWindowsVariants) {
+      expect(isForbiddenRealDatabasePath(variant)).toBe(true);
+      expect(() => assertDatabasePathAllowedInCurrentEnv(variant)).toThrow(
+        TestDatabaseIsolationError
+      );
+    }
+
+    // Allowed Windows/memory variants must remain permitted
+    const allowedWindowsVariants = [
+      ':memory:',
+      'file::memory:',
+      'file::memory:?cache=shared',
+      'C:\\Users\\Temp\\isolated-test.db',
+      'file:///C:/Users/Temp/isolated-test.db?mode=rwc',
+      'file://H:\\sites\\Smart-fishing\\Smart-fishing-backend\\isolated-other.db',
+    ];
+
+    for (const variant of allowedWindowsVariants) {
+      expect(isForbiddenRealDatabasePath(variant)).toBe(false);
+      expect(() => assertDatabasePathAllowedInCurrentEnv(variant)).not.toThrow();
+    }
+  });
+
   it('allows :memory: and isolated temporary file paths in tests', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-iso-guard-'));
     tempDirs.push(tempDir);
     const tempDbPath = path.join(tempDir, 'isolated-test.db');
+    const tempUriSlashes = tempDbPath.replace(/\\/g, '/');
+    const tempFileUri = `file://${tempUriSlashes.startsWith('/') ? tempUriSlashes : `/${tempUriSlashes}`}?mode=rwc`;
 
     expect(isForbiddenRealDatabasePath(':memory:')).toBe(false);
+    expect(isForbiddenRealDatabasePath('file::memory:?cache=shared')).toBe(false);
     expect(isForbiddenRealDatabasePath(tempDbPath)).toBe(false);
+    expect(isForbiddenRealDatabasePath(tempFileUri)).toBe(false);
     expect(() => assertDatabasePathAllowedInCurrentEnv(':memory:')).not.toThrow();
     expect(() => assertDatabasePathAllowedInCurrentEnv(tempDbPath)).not.toThrow();
 

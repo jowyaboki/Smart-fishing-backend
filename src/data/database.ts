@@ -27,21 +27,77 @@ function isTestExecutionEnvironment(): boolean {
   );
 }
 
+const WINDOWS_DRIVE_OR_UNC_REGEX = /^(?:[a-zA-Z]:[\\/]|\\\\)/;
+const WINDOWS_DRIVE_PREFIX_REGEX = /^[a-zA-Z]:[\\/]/;
+const LEADING_SLASH_WINDOWS_DRIVE_REGEX = /^[\\/][a-zA-Z]:[\\/]/;
+
 function extractSqlitePathFromUri(rawPath: string): string {
-  if (!rawPath.startsWith('file:')) {
+  if (!/^file:/i.test(rawPath)) {
     return rawPath;
   }
+
   const withoutScheme = rawPath.slice('file:'.length);
-  const queryIndex = withoutScheme.indexOf('?');
-  const pathPart = queryIndex === -1 ? withoutScheme : withoutScheme.slice(0, queryIndex);
-  if (pathPart === ':memory:' || pathPart === '') {
+  const delimiterIndex = withoutScheme.search(/[?#]/);
+  const rawUriPath = delimiterIndex === -1 ? withoutScheme : withoutScheme.slice(0, delimiterIndex);
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawUriPath);
+  } catch {
+    decodedPath = rawUriPath;
+  }
+
+  if (decodedPath === '' || decodedPath === ':memory:') {
     return ':memory:';
   }
-  try {
-    return decodeURIComponent(pathPart);
-  } catch {
-    return pathPart;
+
+  if (decodedPath.startsWith('//')) {
+    const afterDoubleSlash = decodedPath.slice(2);
+    if (afterDoubleSlash === '' || afterDoubleSlash === ':memory:') {
+      return ':memory:';
+    }
+
+    // Standard empty-authority URI: file:///path or UNC file:////server/share/path
+    if (afterDoubleSlash.startsWith('/')) {
+      if (afterDoubleSlash.startsWith('//')) {
+        return afterDoubleSlash;
+      }
+      return LEADING_SLASH_WINDOWS_DRIVE_REGEX.test(afterDoubleSlash)
+        ? afterDoubleSlash.slice(1)
+        : afterDoubleSlash;
+    }
+
+    // Explicit localhost authority: file://localhost/path
+    const localhostMatch = /^localhost([\\/].*)$/i.exec(afterDoubleSlash);
+    if (localhostMatch) {
+      const afterHost = localhostMatch[1];
+      return LEADING_SLASH_WINDOWS_DRIVE_REGEX.test(afterHost)
+        ? afterHost.slice(1)
+        : afterHost;
+    }
+
+    // Direct Windows absolute or UNC path concatenated after file:// (e.g. file://H:\...\smart_fishing.db)
+    if (WINDOWS_DRIVE_PREFIX_REGEX.test(afterDoubleSlash) || afterDoubleSlash.startsWith('\\\\')) {
+      return afterDoubleSlash;
+    }
+
+    // Preserve remaining //authority/path forms (e.g. UNC //server/share/...)
+    return decodedPath;
   }
+
+  if (LEADING_SLASH_WINDOWS_DRIVE_REGEX.test(decodedPath)) {
+    return decodedPath.slice(1);
+  }
+
+  return decodedPath;
+}
+
+function resolvePathForBaseDir(baseDir: string, targetPath: string): string {
+  const useWin32 = process.platform === 'win32' || WINDOWS_DRIVE_OR_UNC_REGEX.test(baseDir);
+  if (useWin32) {
+    return path.win32.resolve(baseDir, targetPath).toLowerCase();
+  }
+  return path.posix.resolve(baseDir, targetPath);
 }
 
 export function isForbiddenRealDatabasePath(rawPath: string): boolean {
@@ -54,13 +110,16 @@ export function isForbiddenRealDatabasePath(rawPath: string): boolean {
     return false;
   }
 
-  const resolvedTarget = path.resolve(normalizedTarget);
-  const forbiddenTargets = new Set<string>([
-    path.resolve(process.cwd(), DEFAULT_REAL_DATABASE_FILENAME),
-    path.resolve(PROJECT_ROOT_DIR, DEFAULT_REAL_DATABASE_FILENAME),
-  ]);
+  const baseDirs = [process.cwd(), PROJECT_ROOT_DIR];
+  for (const baseDir of baseDirs) {
+    const forbiddenTarget = resolvePathForBaseDir(baseDir, DEFAULT_REAL_DATABASE_FILENAME);
+    const resolvedCandidate = resolvePathForBaseDir(baseDir, normalizedTarget);
+    if (forbiddenTarget === resolvedCandidate) {
+      return true;
+    }
+  }
 
-  return forbiddenTargets.has(resolvedTarget);
+  return false;
 }
 
 export function assertDatabasePathAllowedInCurrentEnv(dbPath: string): void {
