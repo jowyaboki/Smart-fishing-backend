@@ -1030,4 +1030,180 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     db.prepare('UPDATE tide_validation_runs SET is_calibration_enabled = 1 WHERE id = ?').run('tampered-run-check');
     expect(repo.getValidationRun('tampered-run-check')?.isCalibrationEnabled).toBe(false);
   });
+
+  it('Scenario 21 (Atomicity): rejects disallowed V3 -> V1 rollback in preflight without mutating schema, triggers, or data', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+    const db = getDatabase(dbPath);
+
+    const expectedV3Columns = [
+      'provenance_type',
+      'physical_existence_status',
+      'operational_verification_status',
+      'datum_verification_status',
+      'is_reference_offset_verified',
+      'is_sensor_verified',
+      'physical_verification_proof',
+      'datum_benchmark_proof',
+    ];
+
+    const snapshotSchema = () => {
+      const cols = (
+        db.prepare('PRAGMA table_info("hydrographic_stations")').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const triggers = db
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'hydrographic_stations' ORDER BY name"
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      const stations = db
+        .prepare('SELECT * FROM hydrographic_stations ORDER BY id')
+        .all() as Array<Record<string, unknown>>;
+      return { version: getSchemaVersion(db), cols, triggers, stations };
+    };
+
+    const before = snapshotSchema();
+    expect(before.version).toBe(3);
+    for (const col of expectedV3Columns) {
+      expect(before.cols).toContain(col);
+    }
+    expect(before.triggers.map((t) => t.name)).toEqual([
+      'trg_hydrographic_stations_validate_insert',
+      'trg_hydrographic_stations_validate_update',
+    ]);
+    for (const trg of before.triggers) {
+      expect(trg.sql).toContain('provenance_type');
+    }
+
+    let caught: unknown;
+    try {
+      rollbackDatabaseMigrations(db, 1);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(DatabaseMigrationError);
+    expect((caught as DatabaseMigrationError).currentVersion).toBe(3);
+    expect((caught as DatabaseMigrationError).targetVersion).toBe(1);
+
+    const after = snapshotSchema();
+    expect(after.version).toBe(3);
+    for (const col of expectedV3Columns) {
+      expect(after.cols).toContain(col);
+    }
+    expect(after.triggers).toEqual(before.triggers);
+    expect(after.stations).toEqual(before.stations);
+    expect(after.cols).toEqual(before.cols);
+  });
+
+  it('Scenario 22 (Atomicity): rolls back all changes if an intermediate migration down() throws', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+
+    const testMigrations: SchemaMigration[] = [
+      {
+        version: 1,
+        name: 'create_items_v1',
+        up: (targetDb) => {
+          targetDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT NOT NULL)');
+          targetDb.prepare('INSERT INTO items (id, name) VALUES (?, ?)').run('i-1', 'alpha');
+        },
+        down: () => {
+          throw new Error('Cannot revert v1');
+        },
+        rollbackMode: 'NONE',
+      },
+      {
+        version: 2,
+        name: 'add_items_note_v2',
+        up: (targetDb) => {
+          targetDb.exec('ALTER TABLE items ADD COLUMN note TEXT');
+          targetDb.prepare('UPDATE items SET note = ? WHERE id = ?').run('initial-note', 'i-1');
+        },
+        down: () => {
+          throw new Error('Simulated failure in v2 down');
+        },
+        rollbackMode: 'FULL_DATA_AND_SCHEMA',
+      },
+      {
+        version: 3,
+        name: 'add_items_flag_v3',
+        up: (targetDb) => {
+          targetDb.exec('ALTER TABLE items ADD COLUMN flag INTEGER NOT NULL DEFAULT 1');
+          targetDb.exec('CREATE TABLE items_audit (id TEXT PRIMARY KEY)');
+        },
+        down: (targetDb) => {
+          targetDb.exec('DROP TABLE items_audit');
+          targetDb.exec('ALTER TABLE items DROP COLUMN flag');
+        },
+        rollbackMode: 'FULL_DATA_AND_SCHEMA',
+      },
+    ];
+
+    expect(runDatabaseMigrations(db, testMigrations).currentVersion).toBe(3);
+
+    const snapshot = () => ({
+      version: getSchemaVersion(db),
+      tables: (
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name),
+      cols: (db.prepare('PRAGMA table_info("items")').all() as Array<{ name: string }>).map((c) => c.name),
+      rows: db.prepare('SELECT * FROM items ORDER BY id').all(),
+    });
+
+    const before = snapshot();
+    expect(() => rollbackDatabaseMigrations(db, 1, testMigrations)).toThrow('Simulated failure in v2 down');
+
+    const after = snapshot();
+    expect(after).toEqual(before);
+    expect(after.version).toBe(3);
+    expect(after.tables).toEqual(['items', 'items_audit']);
+    expect(after.cols).toEqual(['id', 'name', 'note', 'flag']);
+  });
+
+  it('Scenario 23 (Atomicity): keeps V3 -> V2 SCHEMA_ONLY rollback functional while preserving rows and warning metadata', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+
+    const repo = new HydrographicRepository(db);
+    const beforeStations = db
+      .prepare('SELECT id, name, region, latitude, longitude, vertical_datum, reference_offset_meters, sensor_type, status, metadata FROM hydrographic_stations ORDER BY id')
+      .all();
+
+    repo.recordBatch({
+      batchId: 'batch-v3-to-v2',
+      stationId: 'casablanca-port',
+      totalRows: 1,
+      importedCount: 1,
+      duplicateCount: 0,
+      errorCount: 0,
+      status: 'SUCCESS',
+      startedAt: '2026-04-01T00:00:00.000Z',
+      completedAt: '2026-04-01T00:01:00.000Z',
+      errors: [],
+    });
+
+    const summary = rollbackDatabaseMigrations(db, 2);
+    expect(summary.previousVersion).toBe(3);
+    expect(summary.currentVersion).toBe(2);
+    expect(summary.revertedVersions).toEqual([3]);
+    expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
+    expect(summary.restoresData).toBe(false);
+    expect(summary.warnings).toHaveLength(1);
+    expect(summary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
+    expect(summary.warnings[0]).toMatch(/NOT restored/i);
+    expect(getSchemaVersion(db)).toBe(2);
+
+    const afterStations = db
+      .prepare('SELECT id, name, region, latitude, longitude, vertical_datum, reference_offset_meters, sensor_type, status, metadata FROM hydrographic_stations ORDER BY id')
+      .all();
+    expect(afterStations).toEqual(beforeStations);
+
+    expect(
+      db.prepare('SELECT id, imported_count FROM ingestion_batches WHERE id = ?').get('batch-v3-to-v2')
+    ).toEqual({ id: 'batch-v3-to-v2', imported_count: 1 });
+  });
 });

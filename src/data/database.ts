@@ -1266,22 +1266,51 @@ export function rollbackDatabaseMigrations(
     );
   }
 
-  const revertedVersions: number[] = [];
+  const rollbackPlan: Array<{ version: number; migration: SchemaMigration }> = [];
   const warnings: string[] = [];
   let restoresData = true;
   let effectiveMode: MigrationRollbackMode | 'NO_OP' = 'NO_OP';
 
+  // Preflight: validate the entire rollback path before mutating schema or data.
   for (let version = previousVersion; version > targetVersion; version--) {
     const migration = migrations.find((m) => m.version === version);
-    if (!migration || typeof migration.down !== 'function' || migration.rollbackMode === 'NONE') {
+    if (!migration) {
       throw new DatabaseMigrationError(
-        `Migration version ${version} does not support reversible rollback`,
-        getSchemaVersion(db),
+        `Migration version ${version} is missing and cannot be rolled back`,
+        previousVersion,
+        targetVersion
+      );
+    }
+    if (typeof migration.down !== 'function') {
+      throw new DatabaseMigrationError(
+        `Migration version ${version} does not provide a down rollback function`,
+        previousVersion,
         targetVersion
       );
     }
 
-    const migrationMode: MigrationRollbackMode = migration.rollbackMode ?? 'SCHEMA_ONLY';
+    const declaredMode = migration.rollbackMode;
+    if (
+      declaredMode !== undefined &&
+      declaredMode !== 'NONE' &&
+      declaredMode !== 'SCHEMA_ONLY' &&
+      declaredMode !== 'FULL_DATA_AND_SCHEMA'
+    ) {
+      throw new DatabaseMigrationError(
+        `Migration version ${version} declares an invalid rollbackMode`,
+        previousVersion,
+        targetVersion
+      );
+    }
+    if (declaredMode === 'NONE') {
+      throw new DatabaseMigrationError(
+        `Migration version ${version} does not support reversible rollback`,
+        previousVersion,
+        targetVersion
+      );
+    }
+
+    const migrationMode: MigrationRollbackMode = declaredMode ?? 'SCHEMA_ONLY';
     if (migrationMode !== 'FULL_DATA_AND_SCHEMA') {
       restoresData = false;
       effectiveMode = 'SCHEMA_ONLY';
@@ -1293,14 +1322,22 @@ export function rollbackDatabaseMigrations(
       effectiveMode = 'FULL_DATA_AND_SCHEMA';
     }
 
-    const executeAtomicRollback = db.transaction(() => {
-      migration.down!(db);
-      db.pragma(`user_version = ${version - 1}`);
+    rollbackPlan.push({ version, migration });
+  }
+
+  // Execute the validated rollback plan atomically in a single transaction.
+  if (rollbackPlan.length > 0) {
+    const executeAtomicRollbackPlan = db.transaction(() => {
+      for (const step of rollbackPlan) {
+        step.migration.down!(db);
+        db.pragma(`user_version = ${step.version - 1}`);
+      }
     });
 
-    executeAtomicRollback();
-    revertedVersions.push(version);
+    executeAtomicRollbackPlan();
   }
+
+  const revertedVersions = rollbackPlan.map((step) => step.version);
 
   return {
     previousVersion,
