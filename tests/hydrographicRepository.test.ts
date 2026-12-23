@@ -18,7 +18,7 @@ describe('HydrographicRepository Persistence & Transaction Tests', () => {
     closeDatabase();
   });
 
-  it('automatically seeds default Moroccan reference stations', () => {
+  it('automatically seeds default Moroccan reference stations as unverified theoretical references', () => {
     const stations = repo.getAllStations();
     expect(stations.length).toBe(5);
 
@@ -26,7 +26,19 @@ describe('HydrographicRepository Persistence & Transaction Tests', () => {
     expect(casablanca).not.toBeNull();
     expect(casablanca?.name).toContain('Casablanca Port');
     expect(casablanca?.verticalDatum).toBe('ZH');
-    expect(casablanca?.status).toBe('ACTIVE');
+    expect(casablanca?.status).toBe('INACTIVE');
+    expect(casablanca?.provenanceType).toBe('THEORETICAL_REFERENCE');
+    expect(casablanca?.sensorType).toBeUndefined();
+    expect(casablanca?.referenceOffsetMeters).toBeUndefined();
+    expect(casablanca?.verification).toMatchObject({
+      provenanceType: 'THEORETICAL_REFERENCE',
+      physicalExistenceStatus: 'UNVERIFIED',
+      operationalStatus: 'UNVERIFIED',
+      datumVerificationStatus: 'CONFIGURED',
+      isReferenceOffsetVerified: false,
+      isSensorVerified: false,
+      isEmpiricallyValidated: false,
+    });
   });
 
   it('persists observations in a transaction and enforces unique (station_id, timestamp_utc)', () => {

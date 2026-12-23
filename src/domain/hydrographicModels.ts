@@ -1,5 +1,12 @@
 import { DataProvenance, DataQualityTier, DataStatus } from './marineModels';
 
+import {
+  DatumVerificationBenchmarkProof,
+  DatumVerificationStatus,
+} from './tideValidationModels';
+import { isNonEmptyString, isPlainObject } from '../utils/persistedJson';
+import { parseValidCalendarUtcIsoMs } from '../utils/utcDate';
+
 /**
  * Supported Vertical Datums in Hydrographic Observations
  * LAT: Lowest Astronomical Tide (common international hydrographic standard)
@@ -34,7 +41,107 @@ export const SUPPORTED_OBSERVATION_UNITS: readonly ObservationUnit[] = [
 export type StationOperationalStatus = 'ACTIVE' | 'INACTIVE' | 'DECOMMISSIONED';
 
 /**
- * Hydrographic station representing a coastal tide gauge location
+ * Distinguishes theoretical reference stations from physical stations at varying verification tiers
+ */
+export type StationProvenanceType =
+  | 'THEORETICAL_REFERENCE'
+  | 'UNVERIFIED_PHYSICAL'
+  | 'VERIFIED_PHYSICAL'
+  | 'OPERATIONAL_PHYSICAL';
+
+export const SUPPORTED_STATION_PROVENANCE_TYPES: readonly StationProvenanceType[] = [
+  'THEORETICAL_REFERENCE',
+  'UNVERIFIED_PHYSICAL',
+  'VERIFIED_PHYSICAL',
+  'OPERATIONAL_PHYSICAL',
+] as const;
+
+/**
+ * Verification proof tier for physical existence or operational telemetry claims
+ */
+export type VerificationProofStatus =
+  | 'UNVERIFIED'
+  | 'SOURCE_DECLARED'
+  | 'INDEPENDENTLY_VERIFIED';
+
+export const SUPPORTED_VERIFICATION_PROOF_STATUSES: readonly VerificationProofStatus[] = [
+  'UNVERIFIED',
+  'SOURCE_DECLARED',
+  'INDEPENDENTLY_VERIFIED',
+] as const;
+
+/**
+ * Traceable inspection proof required to verify physical existence or operational telemetry
+ */
+export interface StationPhysicalVerificationProof {
+  inspectionId: string;
+  verificationAuthority: string;
+  verificationDateUtc: string;
+  verificationDocumentReference: string;
+  sensorSerialOrModel?: string;
+  telemetryEndpointOrProtocol?: string;
+}
+
+export function isValidPhysicalVerificationProof(
+  proof: unknown
+): proof is StationPhysicalVerificationProof {
+  if (!isPlainObject(proof)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(proof.inspectionId) ||
+    !isNonEmptyString(proof.verificationAuthority) ||
+    !isNonEmptyString(proof.verificationDocumentReference)
+  ) {
+    return false;
+  }
+  if (
+    typeof proof.verificationDateUtc !== 'string' ||
+    parseValidCalendarUtcIsoMs(proof.verificationDateUtc) === null
+  ) {
+    return false;
+  }
+  if (
+    proof.sensorSerialOrModel !== undefined &&
+    (typeof proof.sensorSerialOrModel !== 'string' || proof.sensorSerialOrModel.trim().length === 0)
+  ) {
+    return false;
+  }
+  if (
+    proof.telemetryEndpointOrProtocol !== undefined &&
+    (typeof proof.telemetryEndpointOrProtocol !== 'string' ||
+      proof.telemetryEndpointOrProtocol.trim().length === 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function hasOperationalTelemetryProof(proof: unknown): boolean {
+  return (
+    isValidPhysicalVerificationProof(proof) &&
+    isNonEmptyString(proof.sensorSerialOrModel) &&
+    isNonEmptyString(proof.telemetryEndpointOrProtocol)
+  );
+}
+
+/**
+ * Explicit verification breakdown for a hydrographic station
+ */
+export interface StationVerificationMetadata {
+  provenanceType: StationProvenanceType;
+  physicalExistenceStatus: VerificationProofStatus;
+  operationalStatus: VerificationProofStatus;
+  datumVerificationStatus: DatumVerificationStatus;
+  benchmarkProof?: DatumVerificationBenchmarkProof;
+  physicalProof?: StationPhysicalVerificationProof;
+  isReferenceOffsetVerified: boolean;
+  isSensorVerified: boolean;
+  isEmpiricallyValidated: boolean;
+}
+
+/**
+ * Hydrographic station representing a theoretical coastal reference or physical tide gauge location
  */
 export interface HydrographicStation {
   id: string;
@@ -43,9 +150,11 @@ export interface HydrographicStation {
   latitude: number;
   longitude: number;
   verticalDatum: VerticalDatum;
-  referenceOffsetMeters?: number; // Offset from MSL or national benchmark in meters
-  sensorType?: string; // e.g. 'Radar', 'Pressure Gauge', 'Acoustic', 'Stilling Well'
+  referenceOffsetMeters?: number; // Offset from MSL or national benchmark in meters (omitted when unverified)
+  sensorType?: string; // Physical gauge instrument type (omitted when unverified/theoretical)
   status: StationOperationalStatus;
+  provenanceType?: StationProvenanceType;
+  verification?: StationVerificationMetadata;
   metadata?: Record<string, unknown>;
   createdAt?: string;
   updatedAt?: string;
@@ -138,6 +247,9 @@ export interface HydrographicQualityReport {
   stationId: string;
   stationName: string;
   verticalDatum: VerticalDatum;
+  provenanceType?: StationProvenanceType;
+  datumVerificationStatus?: DatumVerificationStatus;
+  verification?: StationVerificationMetadata;
   totalObservations: number;
   firstObservationUtc: string | null;
   lastObservationUtc: string | null;
@@ -153,6 +265,7 @@ export interface HydrographicQualityReport {
     hasSufficientObservations: boolean; // >= 720
     hasSufficientTimeSpan: boolean; // >= 29.53 days
     isDatumValidated: boolean;
+    datumVerificationStatus?: DatumVerificationStatus;
     isCalibrationEnabled: false; // Strictly false: calibration remains disabled until validated
     reasons: string[];
   };

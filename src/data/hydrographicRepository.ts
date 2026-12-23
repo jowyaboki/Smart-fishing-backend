@@ -9,12 +9,22 @@ import {
   HydrographicQualityReport,
   CALIBRATION_REQUIREMENTS,
   SUPPORTED_VERTICAL_DATUMS,
+  StationOperationalStatus,
+  StationPhysicalVerificationProof,
+  StationProvenanceType,
+  StationVerificationMetadata,
+  SUPPORTED_STATION_PROVENANCE_TYPES,
+  SUPPORTED_VERIFICATION_PROOF_STATUSES,
+  VerificationProofStatus,
   VerticalDatum,
+  hasOperationalTelemetryProof,
+  isValidPhysicalVerificationProof,
 } from '../domain/hydrographicModels';
 import { DataProvenance, DataQualityTier } from '../domain/marineModels';
 import {
   DataSuitabilityClassification,
   DataSuitabilityResult,
+  DatumVerificationBenchmarkProof,
   DatumVerificationStatus,
   isValidBenchmarkProof,
   PeakValidationMetrics,
@@ -153,6 +163,268 @@ function parseStationMetadata(
     throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
   }
   return parsed;
+}
+
+function parseOptionalPersistedObject(
+  raw: string | null | undefined,
+  field: string,
+  recordId: string
+): Record<string, unknown> | undefined {
+  const entity = 'hydrographic_stations';
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  return parsed;
+}
+
+const MOROCCAN_THEORETICAL_REFERENCE_IDS = new Set(MOROCCAN_TIDE_STATIONS.map((st) => st.id));
+const FABRICATED_LEGACY_SENSOR_TYPES = new Set(['Tide Gauge Sensor / Radar Telemetry']);
+
+interface PersistedStationRow {
+  id: string;
+  name: string;
+  region: string;
+  latitude: number;
+  longitude: number;
+  vertical_datum: VerticalDatum;
+  reference_offset_meters: number | null;
+  sensor_type: string | null;
+  status: string;
+  provenance_type?: string | null;
+  physical_existence_status?: string | null;
+  operational_verification_status?: string | null;
+  datum_verification_status?: string | null;
+  is_reference_offset_verified?: number | null;
+  is_sensor_verified?: number | null;
+  physical_verification_proof?: string | null;
+  datum_benchmark_proof?: string | null;
+  metadata: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function sanitizeSensorType(rawSensorType: string | null | undefined): string | undefined {
+  if (typeof rawSensorType !== 'string') {
+    return undefined;
+  }
+  const trimmed = rawSensorType.trim();
+  if (trimmed.length === 0 || FABRICATED_LEGACY_SENSOR_TYPES.has(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function resolveStationVerificationState(input: {
+  id: string;
+  status: string;
+  referenceOffsetMeters: number | null | undefined;
+  sensorType: string | null | undefined;
+  metadata: Record<string, unknown> | undefined;
+  requestedProvenanceType?: unknown;
+  requestedPhysicalExistenceStatus?: unknown;
+  requestedOperationalStatus?: unknown;
+  requestedDatumVerificationStatus?: unknown;
+  candidatePhysicalProof?: unknown;
+  candidateBenchmarkProof?: unknown;
+}): {
+  status: StationOperationalStatus;
+  referenceOffsetMeters: number | undefined;
+  sensorType: string | undefined;
+  provenanceType: StationProvenanceType;
+  verification: StationVerificationMetadata;
+} {
+  const validProvenance =
+    typeof input.requestedProvenanceType === 'string' &&
+    SUPPORTED_STATION_PROVENANCE_TYPES.includes(
+      input.requestedProvenanceType as StationProvenanceType
+    )
+      ? (input.requestedProvenanceType as StationProvenanceType)
+      : undefined;
+
+  const validPhysicalStatus =
+    typeof input.requestedPhysicalExistenceStatus === 'string' &&
+    SUPPORTED_VERIFICATION_PROOF_STATUSES.includes(
+      input.requestedPhysicalExistenceStatus as VerificationProofStatus
+    )
+      ? (input.requestedPhysicalExistenceStatus as VerificationProofStatus)
+      : undefined;
+
+  const validOperationalStatus =
+    typeof input.requestedOperationalStatus === 'string' &&
+    SUPPORTED_VERIFICATION_PROOF_STATUSES.includes(
+      input.requestedOperationalStatus as VerificationProofStatus
+    )
+      ? (input.requestedOperationalStatus as VerificationProofStatus)
+      : undefined;
+
+  const validDatumStatus =
+    typeof input.requestedDatumVerificationStatus === 'string' &&
+    VALID_DATUM_VERIFICATION_STATUSES.includes(
+      input.requestedDatumVerificationStatus as DatumVerificationStatus
+    )
+      ? (input.requestedDatumVerificationStatus as DatumVerificationStatus)
+      : undefined;
+
+  const rawBenchmarkProof =
+    input.metadata?.datumBenchmarkProof ?? input.candidateBenchmarkProof;
+  const hasValidBenchmark = isValidBenchmarkProof(rawBenchmarkProof);
+  const benchmarkProof: DatumVerificationBenchmarkProof | undefined = hasValidBenchmark
+    ? rawBenchmarkProof
+    : undefined;
+
+  const rawPhysicalProof =
+    input.metadata?.physicalVerificationProof ?? input.candidatePhysicalProof;
+  const hasValidPhysical = isValidPhysicalVerificationProof(rawPhysicalProof);
+  const physicalProof: StationPhysicalVerificationProof | undefined = hasValidPhysical
+    ? rawPhysicalProof
+    : undefined;
+  const hasOperationalProof = hasOperationalTelemetryProof(physicalProof);
+
+  const cleanSensorType = sanitizeSensorType(input.sensorType);
+  const cleanOffsetMeters =
+    typeof input.referenceOffsetMeters === 'number' && Number.isFinite(input.referenceOffsetMeters)
+      ? input.referenceOffsetMeters
+      : undefined;
+
+  const isTheoreticalReference =
+    validProvenance === 'THEORETICAL_REFERENCE' ||
+    (validProvenance === undefined &&
+      MOROCCAN_THEORETICAL_REFERENCE_IDS.has(input.id) &&
+      !hasValidPhysical);
+
+  const datumVerificationStatus: DatumVerificationStatus = hasValidBenchmark
+    ? 'INDEPENDENTLY_VERIFIED'
+    : validDatumStatus === 'SOURCE_DECLARED'
+      ? 'SOURCE_DECLARED'
+      : 'CONFIGURED';
+
+  if (isTheoreticalReference) {
+    const resolvedStatus: StationOperationalStatus =
+      input.status === 'DECOMMISSIONED' ? 'DECOMMISSIONED' : 'INACTIVE';
+
+    return {
+      status: resolvedStatus,
+      referenceOffsetMeters: cleanOffsetMeters,
+      sensorType: undefined,
+      provenanceType: 'THEORETICAL_REFERENCE',
+      verification: {
+        provenanceType: 'THEORETICAL_REFERENCE',
+        physicalExistenceStatus: 'UNVERIFIED',
+        operationalStatus: 'UNVERIFIED',
+        datumVerificationStatus,
+        ...(benchmarkProof ? { benchmarkProof } : {}),
+        isReferenceOffsetVerified: false,
+        isSensorVerified: false,
+        isEmpiricallyValidated: false,
+      },
+    };
+  }
+
+  let provenanceType: StationProvenanceType = 'UNVERIFIED_PHYSICAL';
+  if (
+    hasOperationalProof &&
+    cleanSensorType !== undefined &&
+    input.status === 'ACTIVE' &&
+    validProvenance !== 'UNVERIFIED_PHYSICAL' &&
+    validProvenance !== 'VERIFIED_PHYSICAL'
+  ) {
+    provenanceType = 'OPERATIONAL_PHYSICAL';
+  } else if (hasValidPhysical && validProvenance !== 'UNVERIFIED_PHYSICAL') {
+    provenanceType = 'VERIFIED_PHYSICAL';
+  }
+
+  const resolvedStatus: StationOperationalStatus =
+    provenanceType === 'OPERATIONAL_PHYSICAL' && input.status === 'ACTIVE'
+      ? 'ACTIVE'
+      : input.status === 'DECOMMISSIONED'
+        ? 'DECOMMISSIONED'
+        : 'INACTIVE';
+
+  const physicalExistenceStatus: VerificationProofStatus = hasValidPhysical
+    ? 'INDEPENDENTLY_VERIFIED'
+    : validPhysicalStatus === 'SOURCE_DECLARED'
+      ? 'SOURCE_DECLARED'
+      : 'UNVERIFIED';
+
+  const operationalStatus: VerificationProofStatus =
+    provenanceType === 'OPERATIONAL_PHYSICAL'
+      ? 'INDEPENDENTLY_VERIFIED'
+      : validOperationalStatus === 'SOURCE_DECLARED' && cleanSensorType !== undefined
+        ? 'SOURCE_DECLARED'
+        : 'UNVERIFIED';
+
+  const isSensorVerified =
+    provenanceType === 'OPERATIONAL_PHYSICAL' && cleanSensorType !== undefined;
+
+  const isReferenceOffsetVerified =
+    hasValidBenchmark && cleanOffsetMeters !== undefined;
+
+  return {
+    status: resolvedStatus,
+    referenceOffsetMeters: cleanOffsetMeters,
+    sensorType: cleanSensorType,
+    provenanceType,
+    verification: {
+      provenanceType,
+      physicalExistenceStatus,
+      operationalStatus,
+      datumVerificationStatus,
+      ...(benchmarkProof ? { benchmarkProof } : {}),
+      ...(physicalProof ? { physicalProof } : {}),
+      isReferenceOffsetVerified,
+      isSensorVerified,
+      isEmpiricallyValidated: false,
+    },
+  };
+}
+
+function mapPersistedStationRow(row: PersistedStationRow): HydrographicStation {
+  const metadata = parseStationMetadata(row.metadata, row.id);
+  const storedPhysicalProof = parseOptionalPersistedObject(
+    row.physical_verification_proof,
+    'physical_verification_proof',
+    row.id
+  );
+  const storedBenchmarkProof = parseOptionalPersistedObject(
+    row.datum_benchmark_proof,
+    'datum_benchmark_proof',
+    row.id
+  );
+
+  const resolved = resolveStationVerificationState({
+    id: row.id,
+    status: row.status,
+    referenceOffsetMeters: row.reference_offset_meters,
+    sensorType: row.sensor_type,
+    metadata,
+    requestedProvenanceType: row.provenance_type,
+    requestedPhysicalExistenceStatus: row.physical_existence_status,
+    requestedOperationalStatus: row.operational_verification_status,
+    requestedDatumVerificationStatus: row.datum_verification_status,
+    candidatePhysicalProof: storedPhysicalProof,
+    candidateBenchmarkProof: storedBenchmarkProof,
+  });
+
+  return {
+    id: row.id,
+    name: row.name,
+    region: row.region as HydrographicStation['region'],
+    latitude: row.latitude,
+    longitude: row.longitude,
+    verticalDatum: row.vertical_datum,
+    referenceOffsetMeters: resolved.referenceOffsetMeters,
+    sensorType: resolved.sensorType,
+    status: resolved.status,
+    provenanceType: resolved.provenanceType,
+    verification: resolved.verification,
+    metadata,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 function parseObservationProvenance(raw: string, recordId: string): DataProvenance {
@@ -477,7 +749,9 @@ function parseValidationMetadata(raw: string, recordId: string): TideValidationR
 }
 
 /**
- * Seed definition for baseline Moroccan hydrographic reference stations
+ * Seed definition for baseline Moroccan theoretical coastal reference stations.
+ * These are uncalibrated theoretical references with no physical tide gauge sensor telemetry
+ * or independently verified vertical datum benchmark proof.
  */
 export const SEED_HYDROGRAPHIC_STATIONS: HydrographicStation[] = MOROCCAN_TIDE_STATIONS.map((st) => ({
   id: st.id,
@@ -485,10 +759,18 @@ export const SEED_HYDROGRAPHIC_STATIONS: HydrographicStation[] = MOROCCAN_TIDE_S
   region: st.region,
   latitude: st.latitude,
   longitude: st.longitude,
-  verticalDatum: 'ZH' as VerticalDatum, // Zéro Hydrographique (Standard Moroccan nautical reference)
-  referenceOffsetMeters: 0.0,
-  sensorType: 'Tide Gauge Sensor / Radar Telemetry',
-  status: 'ACTIVE',
+  verticalDatum: 'ZH' as VerticalDatum, // Declared nautical reference datum (unverified against physical benchmark)
+  status: 'INACTIVE',
+  provenanceType: 'THEORETICAL_REFERENCE',
+  verification: {
+    provenanceType: 'THEORETICAL_REFERENCE',
+    physicalExistenceStatus: 'UNVERIFIED',
+    operationalStatus: 'UNVERIFIED',
+    datumVerificationStatus: 'CONFIGURED',
+    isReferenceOffsetVerified: false,
+    isSensorVerified: false,
+    isEmpiricallyValidated: false,
+  },
   metadata: {
     meanLevelMeters: st.meanLevelMeters,
     springRangeMeters: st.springRangeMeters,
@@ -506,7 +788,7 @@ export class HydrographicRepository {
   }
 
   /**
-   * Seeds reference stations if hydrographic_stations table is empty
+   * Seeds theoretical reference stations if hydrographic_stations table is empty
    */
   public seedDefaultStations(): void {
     const countRow = this.db.prepare('SELECT COUNT(*) as count FROM hydrographic_stations').get() as {
@@ -517,13 +799,29 @@ export class HydrographicRepository {
       const insert = this.db.prepare(`
         INSERT INTO hydrographic_stations (
           id, name, region, latitude, longitude, vertical_datum,
-          reference_offset_meters, sensor_type, status, metadata,
+          reference_offset_meters, sensor_type, status,
+          provenance_type, physical_existence_status, operational_verification_status,
+          datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+          physical_verification_proof, datum_benchmark_proof, metadata,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       `);
 
       const insertMany = this.db.transaction((stations: HydrographicStation[]) => {
         for (const st of stations) {
+          const resolved = resolveStationVerificationState({
+            id: st.id,
+            status: st.status,
+            referenceOffsetMeters: st.referenceOffsetMeters,
+            sensorType: st.sensorType,
+            metadata: st.metadata,
+            requestedProvenanceType: st.provenanceType ?? st.verification?.provenanceType,
+            requestedPhysicalExistenceStatus: st.verification?.physicalExistenceStatus,
+            requestedOperationalStatus: st.verification?.operationalStatus,
+            requestedDatumVerificationStatus: st.verification?.datumVerificationStatus,
+            candidatePhysicalProof: st.verification?.physicalProof,
+            candidateBenchmarkProof: st.verification?.benchmarkProof,
+          });
           insert.run(
             st.id,
             st.name,
@@ -531,9 +829,21 @@ export class HydrographicRepository {
             st.latitude,
             st.longitude,
             st.verticalDatum,
-            st.referenceOffsetMeters ?? 0.0,
-            st.sensorType ?? null,
-            st.status,
+            resolved.referenceOffsetMeters ?? null,
+            resolved.sensorType ?? null,
+            resolved.status,
+            resolved.provenanceType,
+            resolved.verification.physicalExistenceStatus,
+            resolved.verification.operationalStatus,
+            resolved.verification.datumVerificationStatus,
+            resolved.verification.isReferenceOffsetVerified ? 1 : 0,
+            resolved.verification.isSensorVerified ? 1 : 0,
+            resolved.verification.physicalProof
+              ? JSON.stringify(resolved.verification.physicalProof)
+              : null,
+            resolved.verification.benchmarkProof
+              ? JSON.stringify(resolved.verification.benchmarkProof)
+              : null,
             st.metadata ? JSON.stringify(st.metadata) : null
           );
         }
@@ -548,85 +858,52 @@ export class HydrographicRepository {
    */
   public getStation(stationId: string): HydrographicStation | null {
     const row = this.db.prepare('SELECT * FROM hydrographic_stations WHERE id = ?').get(stationId) as
-      | {
-          id: string;
-          name: string;
-          region: string;
-          latitude: number;
-          longitude: number;
-          vertical_datum: VerticalDatum;
-          reference_offset_meters: number;
-          sensor_type: string | null;
-          status: string;
-          metadata: string | null;
-          created_at: string;
-          updated_at: string;
-        }
+      | PersistedStationRow
       | undefined;
 
     if (!row) return null;
 
-    return {
-      id: row.id,
-      name: row.name,
-      region: row.region as HydrographicStation['region'],
-      latitude: row.latitude,
-      longitude: row.longitude,
-      verticalDatum: row.vertical_datum,
-      referenceOffsetMeters: row.reference_offset_meters,
-      sensorType: row.sensor_type || undefined,
-      status: row.status as HydrographicStation['status'],
-      metadata: parseStationMetadata(row.metadata, row.id),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+    return mapPersistedStationRow(row);
   }
 
   /**
    * Lists all hydrographic stations
    */
   public getAllStations(): HydrographicStation[] {
-    const rows = this.db.prepare('SELECT * FROM hydrographic_stations ORDER BY name ASC').all() as Array<{
-      id: string;
-      name: string;
-      region: string;
-      latitude: number;
-      longitude: number;
-      vertical_datum: VerticalDatum;
-      reference_offset_meters: number;
-      sensor_type: string | null;
-      status: string;
-      metadata: string | null;
-      created_at: string;
-      updated_at: string;
-    }>;
+    const rows = this.db
+      .prepare('SELECT * FROM hydrographic_stations ORDER BY name ASC')
+      .all() as PersistedStationRow[];
 
-    return rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      region: row.region as HydrographicStation['region'],
-      latitude: row.latitude,
-      longitude: row.longitude,
-      verticalDatum: row.vertical_datum,
-      referenceOffsetMeters: row.reference_offset_meters,
-      sensorType: row.sensor_type || undefined,
-      status: row.status as HydrographicStation['status'],
-      metadata: parseStationMetadata(row.metadata, row.id),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+    return rows.map((row) => mapPersistedStationRow(row));
   }
 
   /**
-   * Saves or updates a station
+   * Saves or updates a station while enforcing traceable verification invariants
    */
   public saveStation(station: HydrographicStation): void {
+    const resolved = resolveStationVerificationState({
+      id: station.id,
+      status: station.status,
+      referenceOffsetMeters: station.referenceOffsetMeters,
+      sensorType: station.sensorType,
+      metadata: station.metadata,
+      requestedProvenanceType: station.provenanceType ?? station.verification?.provenanceType,
+      requestedPhysicalExistenceStatus: station.verification?.physicalExistenceStatus,
+      requestedOperationalStatus: station.verification?.operationalStatus,
+      requestedDatumVerificationStatus: station.verification?.datumVerificationStatus,
+      candidatePhysicalProof: station.verification?.physicalProof,
+      candidateBenchmarkProof: station.verification?.benchmarkProof,
+    });
+
     const stmt = this.db.prepare(`
       INSERT INTO hydrographic_stations (
         id, name, region, latitude, longitude, vertical_datum,
-        reference_offset_meters, sensor_type, status, metadata,
+        reference_offset_meters, sensor_type, status,
+        provenance_type, physical_existence_status, operational_verification_status,
+        datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+        physical_verification_proof, datum_benchmark_proof, metadata,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         region = excluded.region,
@@ -636,6 +913,14 @@ export class HydrographicRepository {
         reference_offset_meters = excluded.reference_offset_meters,
         sensor_type = excluded.sensor_type,
         status = excluded.status,
+        provenance_type = excluded.provenance_type,
+        physical_existence_status = excluded.physical_existence_status,
+        operational_verification_status = excluded.operational_verification_status,
+        datum_verification_status = excluded.datum_verification_status,
+        is_reference_offset_verified = excluded.is_reference_offset_verified,
+        is_sensor_verified = excluded.is_sensor_verified,
+        physical_verification_proof = excluded.physical_verification_proof,
+        datum_benchmark_proof = excluded.datum_benchmark_proof,
         metadata = excluded.metadata,
         updated_at = CURRENT_TIMESTAMP
     `);
@@ -647,9 +932,21 @@ export class HydrographicRepository {
       station.latitude,
       station.longitude,
       station.verticalDatum,
-      station.referenceOffsetMeters ?? 0.0,
-      station.sensorType ?? null,
-      station.status,
+      resolved.referenceOffsetMeters ?? null,
+      resolved.sensorType ?? null,
+      resolved.status,
+      resolved.provenanceType,
+      resolved.verification.physicalExistenceStatus,
+      resolved.verification.operationalStatus,
+      resolved.verification.datumVerificationStatus,
+      resolved.verification.isReferenceOffsetVerified ? 1 : 0,
+      resolved.verification.isSensorVerified ? 1 : 0,
+      resolved.verification.physicalProof
+        ? JSON.stringify(resolved.verification.physicalProof)
+        : null,
+      resolved.verification.benchmarkProof
+        ? JSON.stringify(resolved.verification.benchmarkProof)
+        : null,
       station.metadata ? JSON.stringify(station.metadata) : null
     );
   }
@@ -1167,7 +1464,13 @@ export class HydrographicRepository {
 
     const hasSufficientObservations = total >= CALIBRATION_REQUIREMENTS.MIN_OBSERVATIONS;
     const hasSufficientTimeSpan = spanDays >= CALIBRATION_REQUIREMENTS.MIN_SPAN_DAYS;
-    const isDatumValidated = Boolean(station.verticalDatum);
+    const hasValidProof = isValidBenchmarkProof(
+      station.verification?.benchmarkProof ?? station.metadata?.datumBenchmarkProof
+    );
+    const isDatumValidated = hasValidProof;
+    const datumVerificationStatus: DatumVerificationStatus = hasValidProof
+      ? 'INDEPENDENTLY_VERIFIED'
+      : station.verification?.datumVerificationStatus ?? 'CONFIGURED';
 
     const reasons: string[] = [];
     if (!hasSufficientObservations) {
@@ -1192,6 +1495,9 @@ export class HydrographicRepository {
       stationId: station.id,
       stationName: station.name,
       verticalDatum: station.verticalDatum,
+      provenanceType: station.provenanceType,
+      datumVerificationStatus,
+      verification: station.verification,
       totalObservations: total,
       firstObservationUtc: firstObsUtc,
       lastObservationUtc: lastObsUtc,
@@ -1212,6 +1518,7 @@ export class HydrographicRepository {
         hasSufficientObservations,
         hasSufficientTimeSpan,
         isDatumValidated,
+        datumVerificationStatus,
         isCalibrationEnabled: false, // Strictly false per guidelines
         reasons,
       },

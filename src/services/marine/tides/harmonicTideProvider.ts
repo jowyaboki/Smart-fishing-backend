@@ -13,8 +13,8 @@ import { findNearestTideStation } from './moroccanTideStations';
 import { SimulatedTideProvider } from '../providers/simulatedTideProvider';
 
 /**
- * Astronomical and harmonic constituent tidal prediction provider calibrated
- * for Moroccan coastal reference stations.
+ * Astronomical and harmonic constituent tidal prediction provider using static,
+ * uncalibrated theoretical reference parameters for Moroccan coastal reference ports.
  */
 export class MoroccanHarmonicTideProvider implements ITidePredictionProvider {
   public readonly providerId = 'moroccan-harmonic-engine';
@@ -159,10 +159,12 @@ export class MoroccanHarmonicTideProvider implements ITidePredictionProvider {
         coordinates: { latitude, longitude },
         units: { ...DEFAULT_MARINE_UNITS },
         isSimulatedFallback: false,
-        confidenceScore: 0.85,
-        disclaimer: `Astronomical harmonic tide forecast calculated from gravitational semi-diurnal harmonics calibrated to Moroccan reference port '${station.name}' (~${distanceKm}km). Theoretical astronomical calculation; does not include meteorological storm surges, barometric anomalies, or real-time tide gauge telemetry.`,
+        confidenceScore: 0.45,
+        parameterOrigin: station.parameterOrigin,
+        isEmpiricallyCalibrated: false,
+        disclaimer: `Theoretical astronomical tide estimate calculated from uncalibrated static reference harmonics for Moroccan reference station '${station.name}' (~${distanceKm}km). Does not reflect verified live tide gauge telemetry, empirical calibration, meteorological storm surges, or barometric anomalies.`,
       },
-      disclaimer: `Theoretical astronomical calculation calibrated to '${station.name}'. Not for navigation.`,
+      disclaimer: `Uncalibrated theoretical astronomical calculation referencing '${station.name}'. Not verified by physical telemetry and not for navigation.`,
     };
   }
 

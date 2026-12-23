@@ -2,6 +2,8 @@ import path from 'path';
 import Database, { Database as DatabaseType } from 'better-sqlite3';
 import { config } from '../config';
 import { SEED_KNOTS, SEED_SPECIES } from './seedData';
+import { isValidBenchmarkProof } from '../domain/tideValidationModels';
+import { isPlainObject } from '../utils/persistedJson';
 
 const PROJECT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 const DEFAULT_REAL_DATABASE_FILENAME = 'smart_fishing.db';
@@ -136,12 +138,13 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 export interface SchemaMigration {
   version: number;
   name: string;
   up: (db: DatabaseType) => void;
+  down?: (db: DatabaseType) => void;
 }
 
 export interface MigrationRunSummary {
@@ -149,6 +152,12 @@ export interface MigrationRunSummary {
   currentVersion: number;
   appliedVersions: number[];
   adoptedLegacySchema: boolean;
+}
+
+export interface MigrationRollbackSummary {
+  previousVersion: number;
+  currentVersion: number;
+  revertedVersions: number[];
 }
 
 export class DatabaseMigrationError extends Error {
@@ -674,6 +683,292 @@ function createSchemaInvariantTriggersV2(db: DatabaseType): void {
   `);
 }
 
+function createHydrographicStationInvariantTriggersV2(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_update;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_insert
+    BEFORE INSERT ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_update
+    BEFORE UPDATE ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+      END;
+    END;
+  `);
+}
+
+function createHydrographicStationInvariantTriggersV3(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_update;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_insert
+    BEFORE INSERT ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+        WHEN NEW.provenance_type NOT IN ('THEORETICAL_REFERENCE', 'UNVERIFIED_PHYSICAL', 'VERIFIED_PHYSICAL', 'OPERATIONAL_PHYSICAL')
+          THEN RAISE(ABORT, 'hydrographic_stations.provenance_type is invalid')
+        WHEN NEW.physical_existence_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.physical_existence_status is invalid')
+        WHEN NEW.operational_verification_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.operational_verification_status is invalid')
+        WHEN NEW.datum_verification_status NOT IN ('CONFIGURED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.datum_verification_status is invalid')
+        WHEN NEW.is_reference_offset_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_reference_offset_verified must be 0 or 1')
+        WHEN NEW.is_sensor_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_sensor_verified must be 0 or 1')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.status = 'ACTIVE'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot be ACTIVE')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_sensor_verified = 1
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark sensor as verified')
+        WHEN NEW.is_sensor_verified = 1 AND (NEW.sensor_type IS NULL OR length(trim(NEW.sensor_type)) = 0)
+          THEN RAISE(ABORT, 'Verified sensor requires non-empty sensor_type')
+        WHEN NEW.is_reference_offset_verified = 1 AND NEW.datum_verification_status != 'INDEPENDENTLY_VERIFIED'
+          THEN RAISE(ABORT, 'Verified reference offset requires INDEPENDENTLY_VERIFIED datum')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_stations_validate_update
+    BEFORE UPDATE ON hydrographic_stations
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+        WHEN NEW.provenance_type NOT IN ('THEORETICAL_REFERENCE', 'UNVERIFIED_PHYSICAL', 'VERIFIED_PHYSICAL', 'OPERATIONAL_PHYSICAL')
+          THEN RAISE(ABORT, 'hydrographic_stations.provenance_type is invalid')
+        WHEN NEW.physical_existence_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.physical_existence_status is invalid')
+        WHEN NEW.operational_verification_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.operational_verification_status is invalid')
+        WHEN NEW.datum_verification_status NOT IN ('CONFIGURED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.datum_verification_status is invalid')
+        WHEN NEW.is_reference_offset_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_reference_offset_verified must be 0 or 1')
+        WHEN NEW.is_sensor_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_sensor_verified must be 0 or 1')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.status = 'ACTIVE'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot be ACTIVE')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_sensor_verified = 1
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark sensor as verified')
+        WHEN NEW.is_sensor_verified = 1 AND (NEW.sensor_type IS NULL OR length(trim(NEW.sensor_type)) = 0)
+          THEN RAISE(ABORT, 'Verified sensor requires non-empty sensor_type')
+        WHEN NEW.is_reference_offset_verified = 1 AND NEW.datum_verification_status != 'INDEPENDENTLY_VERIFIED'
+          THEN RAISE(ABORT, 'Verified reference offset requires INDEPENDENTLY_VERIFIED datum')
+      END;
+    END;
+  `);
+}
+
+const LEGACY_THEORETICAL_REFERENCE_STATION_IDS = new Set([
+  'tanger-med',
+  'casablanca-port',
+  'essaouira-bay',
+  'agadir-port',
+  'dakhla-bay',
+]);
+
+const LEGACY_FABRICATED_SENSOR_TYPE = 'Tide Gauge Sensor / Radar Telemetry';
+
+const HYDROGRAPHIC_STATION_V3_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: 'provenance_type', ddl: "provenance_type TEXT NOT NULL DEFAULT 'UNVERIFIED_PHYSICAL'" },
+  { name: 'physical_existence_status', ddl: "physical_existence_status TEXT NOT NULL DEFAULT 'UNVERIFIED'" },
+  { name: 'operational_verification_status', ddl: "operational_verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'" },
+  { name: 'datum_verification_status', ddl: "datum_verification_status TEXT NOT NULL DEFAULT 'CONFIGURED'" },
+  { name: 'is_reference_offset_verified', ddl: 'is_reference_offset_verified INTEGER NOT NULL DEFAULT 0' },
+  { name: 'is_sensor_verified', ddl: 'is_sensor_verified INTEGER NOT NULL DEFAULT 0' },
+  { name: 'physical_verification_proof', ddl: 'physical_verification_proof TEXT' },
+  { name: 'datum_benchmark_proof', ddl: 'datum_benchmark_proof TEXT' },
+];
+
+function applyHydrographicIntegrityMigrationV3(db: DatabaseType): void {
+  const existingCols = getTableColumnNames(db, 'hydrographic_stations');
+  for (const col of HYDROGRAPHIC_STATION_V3_COLUMNS) {
+    if (!existingCols.has(col.name)) {
+      db.exec(`ALTER TABLE hydrographic_stations ADD COLUMN ${col.ddl};`);
+    }
+  }
+
+  // Drop old V2 triggers before updating rows to ensure clean transition
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_update;
+  `);
+
+  const rows = db
+    .prepare(
+      'SELECT id, reference_offset_meters, sensor_type, status, metadata FROM hydrographic_stations'
+    )
+    .all() as Array<{
+    id: string;
+    reference_offset_meters: number | null;
+    sensor_type: string | null;
+    status: string;
+    metadata: string | null;
+  }>;
+
+  const updateSeededStmt = db.prepare(`
+    UPDATE hydrographic_stations
+    SET
+      provenance_type = ?,
+      physical_existence_status = ?,
+      operational_verification_status = ?,
+      datum_verification_status = ?,
+      is_reference_offset_verified = ?,
+      is_sensor_verified = ?,
+      datum_benchmark_proof = ?,
+      reference_offset_meters = ?,
+      sensor_type = ?,
+      status = ?
+    WHERE id = ?
+  `);
+
+  for (const row of rows) {
+    let parsedMeta: unknown = undefined;
+    if (typeof row.metadata === 'string' && row.metadata.trim().length > 0) {
+      try {
+        parsedMeta = JSON.parse(row.metadata);
+      } catch {
+        // Leave corrupt JSON untouched so repository corruption detection handles it explicitly
+        parsedMeta = undefined;
+      }
+    }
+
+    const rawProof = isPlainObject(parsedMeta) ? parsedMeta.datumBenchmarkProof : undefined;
+    const hasValidProof = isValidBenchmarkProof(rawProof);
+    const serializedBenchmarkProof = hasValidProof ? JSON.stringify(rawProof) : null;
+    const datumVerificationStatus = hasValidProof ? 'INDEPENDENTLY_VERIFIED' : 'CONFIGURED';
+    const isSeededReference = LEGACY_THEORETICAL_REFERENCE_STATION_IDS.has(row.id);
+
+    const nextSensorType =
+      row.sensor_type === LEGACY_FABRICATED_SENSOR_TYPE || isSeededReference
+        ? null
+        : row.sensor_type;
+    const nextStatus =
+      row.status === 'DECOMMISSIONED' ? 'DECOMMISSIONED' : 'INACTIVE';
+
+    if (isSeededReference) {
+      const nextOffset =
+        !hasValidProof && row.reference_offset_meters === 0
+          ? null
+          : row.reference_offset_meters;
+      updateSeededStmt.run(
+        'THEORETICAL_REFERENCE',
+        'UNVERIFIED',
+        'UNVERIFIED',
+        datumVerificationStatus,
+        0,
+        0,
+        serializedBenchmarkProof,
+        nextOffset,
+        nextSensorType,
+        nextStatus,
+        row.id
+      );
+    } else {
+      const isOffsetVerified =
+        hasValidProof &&
+        typeof row.reference_offset_meters === 'number' &&
+        Number.isFinite(row.reference_offset_meters)
+          ? 1
+          : 0;
+      updateSeededStmt.run(
+        'UNVERIFIED_PHYSICAL',
+        'UNVERIFIED',
+        'UNVERIFIED',
+        datumVerificationStatus,
+        isOffsetVerified,
+        0,
+        serializedBenchmarkProof,
+        row.reference_offset_meters,
+        nextSensorType,
+        nextStatus,
+        row.id
+      );
+    }
+  }
+
+  createHydrographicStationInvariantTriggersV3(db);
+}
+
+function rollbackHydrographicIntegrityMigrationV3(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
+    DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_update;
+  `);
+
+  const existingCols = getTableColumnNames(db, 'hydrographic_stations');
+  for (let i = HYDROGRAPHIC_STATION_V3_COLUMNS.length - 1; i >= 0; i--) {
+    const colName = HYDROGRAPHIC_STATION_V3_COLUMNS[i].name;
+    if (existingCols.has(colName)) {
+      db.exec(`ALTER TABLE hydrographic_stations DROP COLUMN "${colName}";`);
+    }
+  }
+
+  createHydrographicStationInvariantTriggersV2(db);
+}
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
     version: 1,
@@ -684,6 +979,12 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     version: 2,
     name: 'schema_invariant_triggers',
     up: createSchemaInvariantTriggersV2,
+  },
+  {
+    version: 3,
+    name: 'hydrographic_station_provenance_integrity',
+    up: applyHydrographicIntegrityMigrationV3,
+    down: rollbackHydrographicIntegrityMigrationV3,
   },
 ];
 
@@ -815,6 +1116,47 @@ export function runDatabaseMigrations(
     currentVersion: getSchemaVersion(db),
     appliedVersions,
     adoptedLegacySchema,
+  };
+}
+
+export function rollbackDatabaseMigrations(
+  db: DatabaseType,
+  targetVersion: number,
+  migrations: readonly SchemaMigration[] = SCHEMA_MIGRATIONS
+): MigrationRollbackSummary {
+  const previousVersion = getSchemaVersion(db);
+  if (!Number.isSafeInteger(targetVersion) || targetVersion < 0 || targetVersion > previousVersion) {
+    throw new UnsupportedSchemaVersionError(
+      `Invalid rollback targetVersion=${targetVersion} from current version=${previousVersion}`,
+      previousVersion,
+      targetVersion
+    );
+  }
+
+  const revertedVersions: number[] = [];
+  for (let version = previousVersion; version > targetVersion; version--) {
+    const migration = migrations.find((m) => m.version === version);
+    if (!migration || typeof migration.down !== 'function') {
+      throw new DatabaseMigrationError(
+        `Migration version ${version} does not support reversible rollback`,
+        getSchemaVersion(db),
+        targetVersion
+      );
+    }
+
+    const executeAtomicRollback = db.transaction(() => {
+      migration.down!(db);
+      db.pragma(`user_version = ${version - 1}`);
+    });
+
+    executeAtomicRollback();
+    revertedVersions.push(version);
+  }
+
+  return {
+    previousVersion,
+    currentVersion: getSchemaVersion(db),
+    revertedVersions,
   };
 }
 

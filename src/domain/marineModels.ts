@@ -61,6 +61,8 @@ export interface DataProvenance {
   units: Record<string, string>;
   isSimulatedFallback: boolean;
   confidenceScore: number; // 0.0 - 1.0
+  parameterOrigin?: 'STATIC_THEORETICAL_REFERENCE' | 'EMPIRICALLY_CALIBRATED' | 'SIMULATED_MODEL';
+  isEmpiricallyCalibrated?: boolean;
   isStale?: boolean;
   disclaimer?: string;
 }

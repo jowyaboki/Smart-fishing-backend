@@ -203,9 +203,9 @@ export class EmpiricalValidationEngine {
 
     const seenTimestampMs = new Set<number>();
 
-    // Determine datum verification proof from station metadata
+    // Determine datum verification proof from station verification metadata or metadata
     const stationMeta = (station.metadata || {}) as Record<string, unknown>;
-    const rawProof = stationMeta.datumBenchmarkProof;
+    const rawProof = station.verification?.benchmarkProof ?? stationMeta.datumBenchmarkProof;
     const hasValidProof = isValidBenchmarkProof(rawProof);
     const benchmarkProof: DatumVerificationBenchmarkProof | undefined = hasValidProof
       ? (rawProof as DatumVerificationBenchmarkProof)

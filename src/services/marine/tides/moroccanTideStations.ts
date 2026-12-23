@@ -1,7 +1,10 @@
 /**
- * Calibrated Moroccan coastal reference tidal stations
- * Based on hydrographic survey constituents along Morocco's coastline.
+ * Static uncalibrated theoretical reference tidal stations for the Moroccan coastline.
+ * Harmonic constants are literature/reference approximations and have NOT been empirically calibrated
+ * against verified physical tide gauge telemetry or certified hydrographic benchmarks.
  */
+
+export type TideParameterOrigin = 'STATIC_THEORETICAL_REFERENCE';
 
 export interface MoroccanTideStation {
   id: string;
@@ -9,16 +12,20 @@ export interface MoroccanTideStation {
   region: 'Mediterranean' | 'Atlantic North' | 'Atlantic Central' | 'Atlantic South' | 'Sahara';
   latitude: number;
   longitude: number;
-  /** Mean tide level in meters above chart datum */
+  /** Static theoretical mean tide level in meters relative to reference datum */
   meanLevelMeters: number;
-  /** Semi-diurnal amplitude in meters (half of tidal range) */
+  /** Static theoretical semi-diurnal amplitude in meters (half of tidal range) */
   meanAmplitudeMeters: number;
-  /** Spring tidal range in meters */
+  /** Static theoretical spring tidal range in meters */
   springRangeMeters: number;
-  /** Neap tidal range in meters */
+  /** Static theoretical neap tidal range in meters */
   neapRangeMeters: number;
-  /** High water lunitidal interval in decimal hours */
+  /** Static theoretical high water lunitidal interval in decimal hours */
   lunitidalIntervalHours: number;
+  /** Explicit origin classification of static harmonic constants */
+  parameterOrigin: TideParameterOrigin;
+  /** Strictly false until empirical field calibration is completed and certified */
+  isEmpiricallyCalibrated: false;
 }
 
 export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
@@ -33,6 +40,8 @@ export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
     springRangeMeters: 1.35,
     neapRangeMeters: 0.70,
     lunitidalIntervalHours: 1.25,
+    parameterOrigin: 'STATIC_THEORETICAL_REFERENCE',
+    isEmpiricallyCalibrated: false,
   },
   {
     id: 'casablanca-port',
@@ -45,6 +54,8 @@ export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
     springRangeMeters: 3.70,
     neapRangeMeters: 1.60,
     lunitidalIntervalHours: 2.10,
+    parameterOrigin: 'STATIC_THEORETICAL_REFERENCE',
+    isEmpiricallyCalibrated: false,
   },
   {
     id: 'essaouira-bay',
@@ -57,6 +68,8 @@ export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
     springRangeMeters: 3.40,
     neapRangeMeters: 1.50,
     lunitidalIntervalHours: 2.30,
+    parameterOrigin: 'STATIC_THEORETICAL_REFERENCE',
+    isEmpiricallyCalibrated: false,
   },
   {
     id: 'agadir-port',
@@ -69,6 +82,8 @@ export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
     springRangeMeters: 3.20,
     neapRangeMeters: 1.40,
     lunitidalIntervalHours: 2.45,
+    parameterOrigin: 'STATIC_THEORETICAL_REFERENCE',
+    isEmpiricallyCalibrated: false,
   },
   {
     id: 'dakhla-bay',
@@ -81,6 +96,8 @@ export const MOROCCAN_TIDE_STATIONS: MoroccanTideStation[] = [
     springRangeMeters: 2.70,
     neapRangeMeters: 1.20,
     lunitidalIntervalHours: 2.80,
+    parameterOrigin: 'STATIC_THEORETICAL_REFERENCE',
+    isEmpiricallyCalibrated: false,
   },
 ];
 
@@ -108,7 +125,7 @@ export interface NearestStationResult {
 }
 
 /**
- * Finds the nearest Moroccan reference tide station to the given coordinates
+ * Finds the nearest Moroccan theoretical reference tide station to the given coordinates
  */
 export function findNearestTideStation(latitude: number, longitude: number): NearestStationResult {
   let nearest = MOROCCAN_TIDE_STATIONS[0];
@@ -122,7 +139,7 @@ export function findNearestTideStation(latitude: number, longitude: number): Nea
     }
   }
 
-  // Moroccan coastal coverage radius is considered within 250 km of our calibrated reference ports
+  // Moroccan coastal coverage radius is considered within 250 km of static theoretical reference ports
   const isWithinMoroccanWaters = minDistance <= 250;
 
   return {

@@ -9,7 +9,7 @@ import { MarineService } from '../src/services/marineService';
 describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
   const provider = new MoroccanHarmonicTideProvider();
 
-  describe('Station Calibration & Geodesic Distance', () => {
+  describe('Reference Station Matching & Geodesic Distance', () => {
     it('accurately calculates Haversine distance between coastal coordinates', () => {
       // Distance between Casablanca (33.60, -7.60) and Mohammedia (33.71, -7.38) is ~24 km
       const dist = calculateDistanceKm(33.60, -7.60, 33.71, -7.38);
@@ -17,7 +17,7 @@ describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
       expect(dist).toBeLessThan(30);
     });
 
-    it('matches coordinates to nearest calibrated reference stations', () => {
+    it('matches coordinates to nearest static theoretical reference stations', () => {
       // Dar Bouazza (33.52, -7.81) -> should match Casablanca
       const casaMatch = findNearestTideStation(33.52, -7.81);
       expect(casaMatch.station.id).toBe('casablanca-port');
@@ -66,7 +66,11 @@ describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
       expect(res.provenance.status).toBe('forecast');
       expect(res.provenance.stationId).toBe('casablanca-port');
       expect(res.provenance.isSimulatedFallback).toBe(false);
-      expect(res.provenance.confidenceScore).toBe(0.85);
+      expect(res.provenance.confidenceScore).toBe(0.45);
+      expect(res.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
+      expect(res.provenance.isEmpiricallyCalibrated).toBe(false);
+      expect(res.disclaimer).not.toMatch(/\bcalibrated\b/i);
+      expect(res.provenance.disclaimer).not.toMatch(/\bcalibrated\b/i);
 
       // Check tide range: high tide > 2.5m, low tide < 1.2m
       const highEvents = res.tideEvents.filter((e) => e.type === 'High');

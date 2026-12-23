@@ -9,6 +9,7 @@ import {
   setDatabaseForTesting,
   getSchemaVersion,
   runDatabaseMigrations,
+  rollbackDatabaseMigrations,
   SCHEMA_MIGRATIONS,
   SchemaMigration,
   CURRENT_SCHEMA_VERSION,
@@ -346,7 +347,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     expect(summary.previousVersion).toBe(0);
     expect(summary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect(summary.adoptedLegacySchema).toBe(true);
-    expect(summary.appliedVersions).toEqual([1, 2]);
+    expect(summary.appliedVersions).toEqual(SCHEMA_MIGRATIONS.map((m) => m.version));
     expect(partialDb.prepare('SELECT email FROM users WHERE id = ?').get('early-1')).toEqual({
       email: 'early@example.com',
     });
@@ -357,7 +358,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     openRawDbs.push(db);
 
     const firstRun = runDatabaseMigrations(db);
-    expect(firstRun.appliedVersions).toEqual([1, 2]);
+    expect(firstRun.appliedVersions).toEqual(SCHEMA_MIGRATIONS.map((m) => m.version));
     expect(firstRun.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
 
     const secondRun = runDatabaseMigrations(db);
@@ -429,13 +430,14 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     const db = new Database(':memory:');
     openRawDbs.push(db);
     runDatabaseMigrations(db);
-    expect(getSchemaVersion(db)).toBe(2);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
 
+    const nextVersion = CURRENT_SCHEMA_VERSION + 1;
     let shouldFail = true;
-    const migrationsWithV3: SchemaMigration[] = [
+    const migrationsWithNext: SchemaMigration[] = [
       ...SCHEMA_MIGRATIONS,
       {
-        version: 3,
+        version: nextVersion,
         name: 'add_station_notes_table',
         up: (conn) => {
           conn.exec('CREATE TABLE station_notes (id TEXT PRIMARY KEY, note TEXT NOT NULL);');
@@ -448,8 +450,8 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     ];
 
     // Scenario 7 & 8: failure mid-migration rolls back both table creation and user_version
-    expect(() => runDatabaseMigrations(db, migrationsWithV3)).toThrow('Simulated mid-migration failure');
-    expect(getSchemaVersion(db)).toBe(2);
+    expect(() => runDatabaseMigrations(db, migrationsWithNext)).toThrow('Simulated mid-migration failure');
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
     const tableAfterFailure = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'station_notes'")
       .get();
@@ -457,11 +459,11 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
 
     // Scenario 6 & 9: fixing failure and retrying commits both changes and updates user_version cleanly
     shouldFail = false;
-    const retrySummary = runDatabaseMigrations(db, migrationsWithV3);
-    expect(retrySummary.previousVersion).toBe(2);
-    expect(retrySummary.currentVersion).toBe(3);
-    expect(retrySummary.appliedVersions).toEqual([3]);
-    expect(getSchemaVersion(db)).toBe(3);
+    const retrySummary = runDatabaseMigrations(db, migrationsWithNext);
+    expect(retrySummary.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(retrySummary.currentVersion).toBe(nextVersion);
+    expect(retrySummary.appliedVersions).toEqual([nextVersion]);
+    expect(getSchemaVersion(db)).toBe(nextVersion);
     expect(db.prepare('SELECT note FROM station_notes WHERE id = ?').get('n1')).toEqual({
       note: 'Partial write',
     });
@@ -471,32 +473,34 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     const db = new Database(':memory:');
     openRawDbs.push(db);
 
+    const vA = CURRENT_SCHEMA_VERSION + 1;
+    const vB = CURRENT_SCHEMA_VERSION + 2;
     const executionOrder: number[] = [];
     const multiMigrations: SchemaMigration[] = [
       ...SCHEMA_MIGRATIONS,
       {
-        version: 3,
-        name: 'm3',
+        version: vA,
+        name: 'm_next_1',
         up: (conn) => {
-          executionOrder.push(3);
-          conn.exec('CREATE TABLE m3_log (step INTEGER NOT NULL); INSERT INTO m3_log VALUES (3);');
+          executionOrder.push(vA);
+          conn.exec(`CREATE TABLE m3_log (step INTEGER NOT NULL); INSERT INTO m3_log VALUES (${vA});`);
         },
       },
       {
-        version: 4,
-        name: 'm4',
+        version: vB,
+        name: 'm_next_2',
         up: (conn) => {
-          executionOrder.push(4);
-          conn.exec('INSERT INTO m3_log VALUES (4);');
+          executionOrder.push(vB);
+          conn.exec(`INSERT INTO m3_log VALUES (${vB});`);
         },
       },
     ];
 
     const summary = runDatabaseMigrations(db, multiMigrations);
-    expect(summary.appliedVersions).toEqual([1, 2, 3, 4]);
-    expect(executionOrder).toEqual([3, 4]);
-    expect(getSchemaVersion(db)).toBe(4);
-    expect(db.prepare('SELECT step FROM m3_log').all()).toEqual([{ step: 3 }, { step: 4 }]);
+    expect(summary.appliedVersions).toEqual([...SCHEMA_MIGRATIONS.map((m) => m.version), vA, vB]);
+    expect(executionOrder).toEqual([vA, vB]);
+    expect(getSchemaVersion(db)).toBe(vB);
+    expect(db.prepare('SELECT step FROM m3_log').all()).toEqual([{ step: vA }, { step: vB }]);
 
     // Rejects gapped / out-of-order migration list
     const badSequence: SchemaMigration[] = [

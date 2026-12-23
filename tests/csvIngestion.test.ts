@@ -182,7 +182,11 @@ invalid-date,2.5,casablanca-port
       expect(report.observationSpanDays).toBeGreaterThan(29.53);
       expect(report.calibrationReadiness.hasSufficientObservations).toBe(true);
       expect(report.calibrationReadiness.hasSufficientTimeSpan).toBe(true);
-      expect(report.calibrationReadiness.isDatumValidated).toBe(true);
+      expect(report.calibrationReadiness.isDatumValidated).toBe(false);
+      expect(report.calibrationReadiness.datumVerificationStatus).toBe('CONFIGURED');
+      expect(report.calibrationReadiness.reasons).toContain(
+        'Vertical datum is not validated against station benchmark'
+      );
 
       // CRITICAL: Calibration MUST remain strictly false
       expect(report.calibrationReadiness.isCalibrationEnabled).toBe(false);
