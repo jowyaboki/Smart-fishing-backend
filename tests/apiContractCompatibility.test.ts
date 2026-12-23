@@ -111,9 +111,11 @@ function expectDataProvenanceShape(provenance: Record<string, unknown>): void {
   expect(typeof coords.longitude).toBe('number');
   expect(provenance.units).toBeTypeOf('object');
   expect(typeof provenance.isSimulatedFallback).toBe('boolean');
-  expect(typeof provenance.confidenceScore).toBe('number');
-  expect(provenance.confidenceScore as number).toBeGreaterThanOrEqual(0);
-  expect(provenance.confidenceScore as number).toBeLessThanOrEqual(1);
+  if (provenance.confidenceScore !== undefined) {
+    expect(typeof provenance.confidenceScore).toBe('number');
+    expect(provenance.confidenceScore as number).toBeGreaterThanOrEqual(0);
+    expect(provenance.confidenceScore as number).toBeLessThanOrEqual(1);
+  }
 }
 
 function expectFishSpeciesShape(species: Record<string, unknown>): void {
@@ -478,6 +480,10 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       expect(Array.isArray(tidesRes.body.solunar.majorPeriods)).toBe(true);
       expect(Array.isArray(tidesRes.body.solunar.minorPeriods)).toBe(true);
       expectDataProvenanceShape(tidesRes.body.provenance);
+      expect(tidesRes.body.provenance.confidenceScore).toBeUndefined();
+      expect('confidenceScore' in tidesRes.body.provenance).toBe(false);
+      expect(tidesRes.body.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
+      expect(tidesRes.body.provenance.isEmpiricallyCalibrated).toBe(false);
 
       // 9. POST /api/v1/fishing/score (real contract vs T3/T5 divergence)
       const scoreRes = await request(app).post('/api/v1/fishing/score').send({

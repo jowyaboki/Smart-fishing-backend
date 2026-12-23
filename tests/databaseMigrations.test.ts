@@ -228,7 +228,7 @@ function seedMinimalParentRows(db: DatabaseType): void {
 
   db.prepare(
     'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run('st-parent', 'Station Parent', 'Tanger-Tetouan', 35.78, -5.81, 'ZH', 'ACTIVE');
+  ).run('st-parent', 'Station Parent', 'Tanger-Tetouan', 35.78, -5.81, 'ZH', 'INACTIVE');
 
   db.prepare(
     'INSERT INTO ingestion_batches (id, station_id, total_rows, imported_count, duplicate_count, error_count, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -641,7 +641,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
         .prepare(
           'INSERT INTO hydrographic_stations (id, name, region, latitude, longitude, vertical_datum, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
         )
-        .run('st-bad-datum', 'Bad Datum', 'Rabat', 34, -6.8, 'UNKNOWN', 'ACTIVE')
+        .run('st-bad-datum', 'Bad Datum', 'Rabat', 34, -6.8, 'UNKNOWN', 'INACTIVE')
     );
     expectTriggerOrConstraintFailure(() =>
       db

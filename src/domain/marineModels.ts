@@ -60,7 +60,7 @@ export interface DataProvenance {
   };
   units: Record<string, string>;
   isSimulatedFallback: boolean;
-  confidenceScore: number; // 0.0 - 1.0
+  confidenceScore?: number; // 0.0 - 1.0; omitted when no verified scientific/statistical scoring methodology exists
   parameterOrigin?: 'STATIC_THEORETICAL_REFERENCE' | 'EMPIRICALLY_CALIBRATED' | 'SIMULATED_MODEL';
   isEmpiricallyCalibrated?: boolean;
   isStale?: boolean;

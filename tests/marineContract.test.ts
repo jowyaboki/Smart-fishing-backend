@@ -183,6 +183,10 @@ describe('Android API Marine Contract Regression Suite', () => {
       // 6. additive metadata
       if (res.body.provenance) {
         expect(typeof res.body.provenance.quality).toBe('string');
+        expect(res.body.provenance.confidenceScore).toBeUndefined();
+        expect('confidenceScore' in res.body.provenance).toBe(false);
+        expect(res.body.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
+        expect(res.body.provenance.isEmpiricallyCalibrated).toBe(false);
       }
     });
 

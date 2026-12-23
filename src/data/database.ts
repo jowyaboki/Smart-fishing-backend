@@ -140,11 +140,20 @@ let dbInstance: DatabaseType | null = null;
 export const INITIAL_SCHEMA_VERSION = 1;
 export const CURRENT_SCHEMA_VERSION = 3;
 
+export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
+
 export interface SchemaMigration {
   version: number;
   name: string;
   up: (db: DatabaseType) => void;
   down?: (db: DatabaseType) => void;
+  /**
+   * Explicitly declares whether `down` restores schema only (leaving reconciled data intact)
+   * or restores both schema and data. Defaults to 'SCHEMA_ONLY' when omitted.
+   */
+  rollbackMode?: MigrationRollbackMode;
+  /** Explicit disclosure of irreversible data changes when `down` is executed. */
+  rollbackWarning?: string;
 }
 
 export interface MigrationRunSummary {
@@ -158,6 +167,12 @@ export interface MigrationRollbackSummary {
   previousVersion: number;
   currentVersion: number;
   revertedVersions: number[];
+  /** True only when every reverted migration declared FULL_DATA_AND_SCHEMA restoration. */
+  restoresData: boolean;
+  /** Effective rollback mode across reverted migrations. */
+  rollbackMode: MigrationRollbackMode | 'NO_OP';
+  /** Explicit warnings disclosing schema-only or irreversible data transformations. */
+  warnings: string[];
 }
 
 export class DatabaseMigrationError extends Error {
@@ -732,6 +747,172 @@ function createHydrographicStationInvariantTriggersV2(db: DatabaseType): void {
   `);
 }
 
+function buildUtcIsoSqlCheck(jsonTextExpr: string): string {
+  return `(
+    typeof(${jsonTextExpr}) = 'text'
+    AND (
+      ${jsonTextExpr} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z'
+      OR ${jsonTextExpr} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
+    )
+    AND coalesce(strftime('%Y-%m-%dT%H:%M:%S', substr(${jsonTextExpr}, 1, 19)) = substr(${jsonTextExpr}, 1, 19), 0) = 1
+  )`;
+}
+
+function buildNonEmptyJsonTextSqlCheck(colExpr: string, jsonPath: string): string {
+  return `(
+    json_type(${colExpr}, '${jsonPath}') = 'text'
+    AND length(trim(json_extract(${colExpr}, '${jsonPath}'))) > 0
+  )`;
+}
+
+function buildOptionalNonEmptyJsonTextSqlCheck(colExpr: string, jsonPath: string): string {
+  return `(
+    json_type(${colExpr}, '${jsonPath}') IS NULL
+    OR (
+      json_type(${colExpr}, '${jsonPath}') = 'text'
+      AND length(trim(json_extract(${colExpr}, '${jsonPath}'))) > 0
+    )
+  )`;
+}
+
+function buildValidPhysicalProofSqlCheck(colExpr: string): string {
+  const dateExpr = `json_extract(${colExpr}, '$.verificationDateUtc')`;
+  return `(CASE WHEN ${colExpr} IS NOT NULL AND json_valid(${colExpr}) = 1 THEN (
+    json_type(${colExpr}) = 'object'
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.inspectionId')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.verificationAuthority')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.verificationDocumentReference')}
+    AND json_type(${colExpr}, '$.verificationDateUtc') = 'text'
+    AND ${buildUtcIsoSqlCheck(dateExpr)}
+    AND ${buildOptionalNonEmptyJsonTextSqlCheck(colExpr, '$.sensorSerialOrModel')}
+    AND ${buildOptionalNonEmptyJsonTextSqlCheck(colExpr, '$.telemetryEndpointOrProtocol')}
+  ) ELSE 0 END)`;
+}
+
+function buildValidOperationalProofSqlCheck(colExpr: string): string {
+  return `(CASE WHEN ${colExpr} IS NOT NULL AND json_valid(${colExpr}) = 1 THEN (
+    ${buildValidPhysicalProofSqlCheck(colExpr)}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.sensorSerialOrModel')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.telemetryEndpointOrProtocol')}
+  ) ELSE 0 END)`;
+}
+
+function buildValidBenchmarkProofSqlCheck(colExpr: string): string {
+  const dateExpr = `json_extract(${colExpr}, '$.verificationDateUtc')`;
+  return `(CASE WHEN ${colExpr} IS NOT NULL AND json_valid(${colExpr}) = 1 THEN (
+    json_type(${colExpr}) = 'object'
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.benchmarkCertificateId')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.surveyReference')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.verificationAuthority')}
+    AND ${buildNonEmptyJsonTextSqlCheck(colExpr, '$.verificationDocumentReference')}
+    AND json_type(${colExpr}, '$.verificationDateUtc') = 'text'
+    AND ${buildUtcIsoSqlCheck(dateExpr)}
+  ) ELSE 0 END)`;
+}
+
+const THEORETICAL_REF_IDS_SQL_LIST =
+  "'tanger-med', 'casablanca-port', 'essaouira-bay', 'agadir-port', 'dakhla-bay'";
+
+function buildHydrographicStationV3ValidationCases(isUpdate: boolean): string {
+  const validPhysicalProof = buildValidPhysicalProofSqlCheck('NEW.physical_verification_proof');
+  const validOperationalProof = buildValidOperationalProofSqlCheck('NEW.physical_verification_proof');
+  const validBenchmarkProof = buildValidBenchmarkProofSqlCheck('NEW.datum_benchmark_proof');
+  const immutableTheoreticalGuard = isUpdate
+    ? `WHEN OLD.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.provenance_type != 'THEORETICAL_REFERENCE'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE station cannot be promoted to physical provenance')`
+    : '';
+
+  return `
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
+        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
+        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
+        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
+          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
+        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
+          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
+        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
+          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
+        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
+          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
+        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
+          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
+        WHEN NEW.provenance_type NOT IN ('THEORETICAL_REFERENCE', 'UNVERIFIED_PHYSICAL', 'VERIFIED_PHYSICAL', 'OPERATIONAL_PHYSICAL')
+          THEN RAISE(ABORT, 'hydrographic_stations.provenance_type is invalid')
+        WHEN NEW.physical_existence_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.physical_existence_status is invalid')
+        WHEN NEW.operational_verification_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.operational_verification_status is invalid')
+        WHEN NEW.datum_verification_status NOT IN ('CONFIGURED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
+          THEN RAISE(ABORT, 'hydrographic_stations.datum_verification_status is invalid')
+        WHEN NEW.is_reference_offset_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_reference_offset_verified must be 0 or 1')
+        WHEN NEW.is_sensor_verified NOT IN (0, 1)
+          THEN RAISE(ABORT, 'hydrographic_stations.is_sensor_verified must be 0 or 1')
+        WHEN NEW.sensor_type IS NOT NULL AND trim(NEW.sensor_type) = 'Tide Gauge Sensor / Radar Telemetry'
+          THEN RAISE(ABORT, 'Legacy fabricated sensor_type is forbidden')
+        WHEN NEW.id IN (${THEORETICAL_REF_IDS_SQL_LIST}) AND NEW.provenance_type != 'THEORETICAL_REFERENCE'
+          THEN RAISE(ABORT, 'Reference theoretical station must remain THEORETICAL_REFERENCE')
+        ${immutableTheoreticalGuard}
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.status = 'ACTIVE'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot be ACTIVE')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.physical_existence_status != 'UNVERIFIED'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations must keep physical_existence_status UNVERIFIED')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.operational_verification_status != 'UNVERIFIED'
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations must keep operational_verification_status UNVERIFIED')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_sensor_verified = 1
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark sensor as verified')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_reference_offset_verified = 1
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark reference offset as verified')
+        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.sensor_type IS NOT NULL
+          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot claim a physical sensor_type')
+        WHEN NEW.physical_existence_status = 'INDEPENDENTLY_VERIFIED' AND coalesce(${validPhysicalProof}, 0) != 1
+          THEN RAISE(ABORT, 'INDEPENDENTLY_VERIFIED physical existence requires valid physical_verification_proof')
+        WHEN NEW.provenance_type = 'VERIFIED_PHYSICAL' AND (
+          NEW.physical_existence_status != 'INDEPENDENTLY_VERIFIED'
+          OR coalesce(${validPhysicalProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'VERIFIED_PHYSICAL station requires INDEPENDENTLY_VERIFIED status and valid physical_verification_proof')
+        WHEN NEW.provenance_type = 'OPERATIONAL_PHYSICAL' AND (
+          NEW.status != 'ACTIVE'
+          OR NEW.physical_existence_status != 'INDEPENDENTLY_VERIFIED'
+          OR NEW.operational_verification_status != 'INDEPENDENTLY_VERIFIED'
+          OR NEW.is_sensor_verified != 1
+          OR NEW.sensor_type IS NULL
+          OR length(trim(NEW.sensor_type)) = 0
+          OR coalesce(${validOperationalProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'OPERATIONAL_PHYSICAL station requires ACTIVE status, verified flags, sensor_type, and valid operational telemetry proof')
+        WHEN NEW.status = 'ACTIVE' AND (
+          NEW.provenance_type != 'OPERATIONAL_PHYSICAL'
+          OR NEW.sensor_type IS NULL
+          OR length(trim(NEW.sensor_type)) = 0
+          OR coalesce(${validOperationalProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'ACTIVE station requires OPERATIONAL_PHYSICAL provenance, sensor_type, and valid operational telemetry proof')
+        WHEN NEW.operational_verification_status = 'INDEPENDENTLY_VERIFIED' AND (
+          NEW.sensor_type IS NULL
+          OR length(trim(NEW.sensor_type)) = 0
+          OR coalesce(${validOperationalProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'INDEPENDENTLY_VERIFIED operational status requires sensor_type and valid operational telemetry proof')
+        WHEN NEW.is_sensor_verified = 1 AND (
+          NEW.provenance_type != 'OPERATIONAL_PHYSICAL'
+          OR NEW.sensor_type IS NULL
+          OR length(trim(NEW.sensor_type)) = 0
+          OR coalesce(${validOperationalProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'Verified sensor requires OPERATIONAL_PHYSICAL provenance, non-empty sensor_type, and valid operational telemetry proof')
+        WHEN NEW.datum_verification_status = 'INDEPENDENTLY_VERIFIED' AND coalesce(${validBenchmarkProof}, 0) != 1
+          THEN RAISE(ABORT, 'INDEPENDENTLY_VERIFIED datum requires valid datum_benchmark_proof')
+        WHEN NEW.is_reference_offset_verified = 1 AND (
+          NEW.datum_verification_status != 'INDEPENDENTLY_VERIFIED'
+          OR NEW.reference_offset_meters IS NULL
+          OR coalesce(${validBenchmarkProof}, 0) != 1
+        )
+          THEN RAISE(ABORT, 'Verified reference offset requires non-null offset, INDEPENDENTLY_VERIFIED datum, and valid datum_benchmark_proof')
+  `;
+}
+
 function createHydrographicStationInvariantTriggersV3(db: DatabaseType): void {
   db.exec(`
     DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
@@ -742,39 +923,7 @@ function createHydrographicStationInvariantTriggersV3(db: DatabaseType): void {
     FOR EACH ROW
     BEGIN
       SELECT CASE
-        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
-        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
-        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
-        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
-          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
-        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
-          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
-        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
-          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
-        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
-          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
-        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
-          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
-        WHEN NEW.provenance_type NOT IN ('THEORETICAL_REFERENCE', 'UNVERIFIED_PHYSICAL', 'VERIFIED_PHYSICAL', 'OPERATIONAL_PHYSICAL')
-          THEN RAISE(ABORT, 'hydrographic_stations.provenance_type is invalid')
-        WHEN NEW.physical_existence_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.physical_existence_status is invalid')
-        WHEN NEW.operational_verification_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.operational_verification_status is invalid')
-        WHEN NEW.datum_verification_status NOT IN ('CONFIGURED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.datum_verification_status is invalid')
-        WHEN NEW.is_reference_offset_verified NOT IN (0, 1)
-          THEN RAISE(ABORT, 'hydrographic_stations.is_reference_offset_verified must be 0 or 1')
-        WHEN NEW.is_sensor_verified NOT IN (0, 1)
-          THEN RAISE(ABORT, 'hydrographic_stations.is_sensor_verified must be 0 or 1')
-        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.status = 'ACTIVE'
-          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot be ACTIVE')
-        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_sensor_verified = 1
-          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark sensor as verified')
-        WHEN NEW.is_sensor_verified = 1 AND (NEW.sensor_type IS NULL OR length(trim(NEW.sensor_type)) = 0)
-          THEN RAISE(ABORT, 'Verified sensor requires non-empty sensor_type')
-        WHEN NEW.is_reference_offset_verified = 1 AND NEW.datum_verification_status != 'INDEPENDENTLY_VERIFIED'
-          THEN RAISE(ABORT, 'Verified reference offset requires INDEPENDENTLY_VERIFIED datum')
+        ${buildHydrographicStationV3ValidationCases(false)}
       END;
     END;
 
@@ -783,39 +932,7 @@ function createHydrographicStationInvariantTriggersV3(db: DatabaseType): void {
     FOR EACH ROW
     BEGIN
       SELECT CASE
-        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.id must not be empty')
-        WHEN length(trim(NEW.name)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.name must not be empty')
-        WHEN length(trim(NEW.region)) = 0 THEN RAISE(ABORT, 'hydrographic_stations.region must not be empty')
-        WHEN typeof(NEW.latitude) NOT IN ('integer', 'real') OR NEW.latitude < -90 OR NEW.latitude > 90
-          THEN RAISE(ABORT, 'hydrographic_stations.latitude must be a finite number in [-90, 90]')
-        WHEN typeof(NEW.longitude) NOT IN ('integer', 'real') OR NEW.longitude < -180 OR NEW.longitude > 180
-          THEN RAISE(ABORT, 'hydrographic_stations.longitude must be a finite number in [-180, 180]')
-        WHEN NEW.vertical_datum NOT IN ('LAT', 'CD', 'MSL', 'ZH')
-          THEN RAISE(ABORT, 'hydrographic_stations.vertical_datum must be LAT, CD, MSL, or ZH')
-        WHEN NEW.reference_offset_meters IS NOT NULL AND (typeof(NEW.reference_offset_meters) NOT IN ('integer', 'real') OR abs(NEW.reference_offset_meters) >= 1e308)
-          THEN RAISE(ABORT, 'hydrographic_stations.reference_offset_meters must be finite')
-        WHEN NEW.status NOT IN ('ACTIVE', 'INACTIVE', 'DECOMMISSIONED')
-          THEN RAISE(ABORT, 'hydrographic_stations.status must be ACTIVE, INACTIVE, or DECOMMISSIONED')
-        WHEN NEW.provenance_type NOT IN ('THEORETICAL_REFERENCE', 'UNVERIFIED_PHYSICAL', 'VERIFIED_PHYSICAL', 'OPERATIONAL_PHYSICAL')
-          THEN RAISE(ABORT, 'hydrographic_stations.provenance_type is invalid')
-        WHEN NEW.physical_existence_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.physical_existence_status is invalid')
-        WHEN NEW.operational_verification_status NOT IN ('UNVERIFIED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.operational_verification_status is invalid')
-        WHEN NEW.datum_verification_status NOT IN ('CONFIGURED', 'SOURCE_DECLARED', 'INDEPENDENTLY_VERIFIED')
-          THEN RAISE(ABORT, 'hydrographic_stations.datum_verification_status is invalid')
-        WHEN NEW.is_reference_offset_verified NOT IN (0, 1)
-          THEN RAISE(ABORT, 'hydrographic_stations.is_reference_offset_verified must be 0 or 1')
-        WHEN NEW.is_sensor_verified NOT IN (0, 1)
-          THEN RAISE(ABORT, 'hydrographic_stations.is_sensor_verified must be 0 or 1')
-        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.status = 'ACTIVE'
-          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot be ACTIVE')
-        WHEN NEW.provenance_type = 'THEORETICAL_REFERENCE' AND NEW.is_sensor_verified = 1
-          THEN RAISE(ABORT, 'THEORETICAL_REFERENCE stations cannot mark sensor as verified')
-        WHEN NEW.is_sensor_verified = 1 AND (NEW.sensor_type IS NULL OR length(trim(NEW.sensor_type)) = 0)
-          THEN RAISE(ABORT, 'Verified sensor requires non-empty sensor_type')
-        WHEN NEW.is_reference_offset_verified = 1 AND NEW.datum_verification_status != 'INDEPENDENTLY_VERIFIED'
-          THEN RAISE(ABORT, 'Verified reference offset requires INDEPENDENTLY_VERIFIED datum')
+        ${buildHydrographicStationV3ValidationCases(true)}
       END;
     END;
   `);
@@ -952,6 +1069,14 @@ function applyHydrographicIntegrityMigrationV3(db: DatabaseType): void {
   createHydrographicStationInvariantTriggersV3(db);
 }
 
+/**
+ * Schema-only rollback for Migration V3.
+ * Drops the 8 V3 provenance/verification columns and restores V2 triggers.
+ * Intentionally does NOT restore removed unverified legacy claims (ACTIVE status without
+ * operational proof, fabricated 'Tide Gauge Sensor / Radar Telemetry' sensor_type, or
+ * unverified 0.0 reference_offset_meters). All stations, observations, ingestion batches,
+ * validation runs, and valid datumBenchmarkProof metadata entries are preserved.
+ */
 function rollbackHydrographicIntegrityMigrationV3(db: DatabaseType): void {
   db.exec(`
     DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
@@ -974,17 +1099,25 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     version: 1,
     name: 'baseline_schema',
     up: createBaselineSchemaV1,
+    rollbackMode: 'NONE',
   },
   {
     version: 2,
     name: 'schema_invariant_triggers',
     up: createSchemaInvariantTriggersV2,
+    rollbackMode: 'NONE',
   },
   {
     version: 3,
     name: 'hydrographic_station_provenance_integrity',
     up: applyHydrographicIntegrityMigrationV3,
     down: rollbackHydrographicIntegrityMigrationV3,
+    rollbackMode: 'SCHEMA_ONLY',
+    rollbackWarning:
+      'Migration V3 rollback is SCHEMA_ONLY and NOT a full data restoration. V3 columns are dropped and V2 triggers are restored, ' +
+      'while reconciled data transformations remain in place: unverified legacy ACTIVE status, fabricated ' +
+      '"Tide Gauge Sensor / Radar Telemetry" sensor_type, and unverified 0.0 reference_offset_meters are intentionally NOT restored. ' +
+      'All stations, observations, ingestion batches, validation runs, and valid datumBenchmarkProof metadata are preserved.',
   },
 ];
 
@@ -1134,14 +1267,30 @@ export function rollbackDatabaseMigrations(
   }
 
   const revertedVersions: number[] = [];
+  const warnings: string[] = [];
+  let restoresData = true;
+  let effectiveMode: MigrationRollbackMode | 'NO_OP' = 'NO_OP';
+
   for (let version = previousVersion; version > targetVersion; version--) {
     const migration = migrations.find((m) => m.version === version);
-    if (!migration || typeof migration.down !== 'function') {
+    if (!migration || typeof migration.down !== 'function' || migration.rollbackMode === 'NONE') {
       throw new DatabaseMigrationError(
         `Migration version ${version} does not support reversible rollback`,
         getSchemaVersion(db),
         targetVersion
       );
+    }
+
+    const migrationMode: MigrationRollbackMode = migration.rollbackMode ?? 'SCHEMA_ONLY';
+    if (migrationMode !== 'FULL_DATA_AND_SCHEMA') {
+      restoresData = false;
+      effectiveMode = 'SCHEMA_ONLY';
+      warnings.push(
+        migration.rollbackWarning ??
+          `Migration version ${version} (${migration.name}) performed a schema-only rollback and did not restore transformed data.`
+      );
+    } else if (effectiveMode === 'NO_OP') {
+      effectiveMode = 'FULL_DATA_AND_SCHEMA';
     }
 
     const executeAtomicRollback = db.transaction(() => {
@@ -1157,6 +1306,9 @@ export function rollbackDatabaseMigrations(
     previousVersion,
     currentVersion: getSchemaVersion(db),
     revertedVersions,
+    restoresData,
+    rollbackMode: effectiveMode,
+    warnings,
   };
 }
 

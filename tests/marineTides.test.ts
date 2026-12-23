@@ -66,7 +66,8 @@ describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
       expect(res.provenance.status).toBe('forecast');
       expect(res.provenance.stationId).toBe('casablanca-port');
       expect(res.provenance.isSimulatedFallback).toBe(false);
-      expect(res.provenance.confidenceScore).toBe(0.45);
+      expect(res.provenance.confidenceScore).toBeUndefined();
+      expect('confidenceScore' in res.provenance).toBe(false);
       expect(res.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
       expect(res.provenance.isEmpiricallyCalibrated).toBe(false);
       expect(res.disclaimer).not.toMatch(/\bcalibrated\b/i);
@@ -100,6 +101,32 @@ describe('Moroccan Harmonic Tide Engine Unit & Scientific Validation', () => {
       expect(highEvents[0].heightMeters).toBeGreaterThan(1.1);
       expect(lowEvents[0].heightMeters).toBeLessThan(0.9);
       expect(lowEvents[0].heightMeters).toBeGreaterThan(0.2);
+      expect(res.provenance.confidenceScore).toBeUndefined();
+      expect('confidenceScore' in res.provenance).toBe(false);
+    });
+
+    it('never assigns an arbitrary confidenceScore for any Moroccan theoretical reference station', async () => {
+      const stationCoords = [
+        { id: 'tanger-med', lat: 35.89, lon: -5.5 },
+        { id: 'casablanca-port', lat: 33.6, lon: -7.6 },
+        { id: 'essaouira-bay', lat: 31.51, lon: -9.77 },
+        { id: 'agadir-port', lat: 30.42, lon: -9.63 },
+        { id: 'dakhla-bay', lat: 23.71, lon: -15.94 },
+      ];
+
+      for (const target of stationCoords) {
+        const res = await provider.getTidePrediction({
+          latitude: target.lat,
+          longitude: target.lon,
+          targetDate: new Date('2026-11-08T12:00:00Z'),
+        });
+        expect(res.provenance.stationId).toBe(target.id);
+        expect(res.provenance.confidenceScore).toBeUndefined();
+        expect('confidenceScore' in res.provenance).toBe(false);
+        expect(res.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
+        expect(res.provenance.isEmpiricallyCalibrated).toBe(false);
+        expect(res.provenance.disclaimer).toMatch(/No scientific confidence score is assigned/i);
+      }
     });
   });
 

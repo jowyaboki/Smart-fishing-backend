@@ -159,10 +159,9 @@ export class MoroccanHarmonicTideProvider implements ITidePredictionProvider {
         coordinates: { latitude, longitude },
         units: { ...DEFAULT_MARINE_UNITS },
         isSimulatedFallback: false,
-        confidenceScore: 0.45,
         parameterOrigin: station.parameterOrigin,
         isEmpiricallyCalibrated: false,
-        disclaimer: `Theoretical astronomical tide estimate calculated from uncalibrated static reference harmonics for Moroccan reference station '${station.name}' (~${distanceKm}km). Does not reflect verified live tide gauge telemetry, empirical calibration, meteorological storm surges, or barometric anomalies.`,
+        disclaimer: `Theoretical astronomical tide estimate calculated from uncalibrated static reference harmonics for Moroccan reference station '${station.name}' (~${distanceKm}km). No scientific confidence score is assigned because these parameters lack verified live tide gauge telemetry, empirical calibration, meteorological storm surges, and barometric anomalies.`,
       },
       disclaimer: `Uncalibrated theoretical astronomical calculation referencing '${station.name}'. Not verified by physical telemetry and not for navigation.`,
     };

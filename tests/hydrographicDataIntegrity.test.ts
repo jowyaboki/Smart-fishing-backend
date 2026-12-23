@@ -4,6 +4,7 @@ import request from 'supertest';
 import { createApp } from '../src/app';
 import {
   CURRENT_SCHEMA_VERSION,
+  DatabaseMigrationError,
   SCHEMA_MIGRATIONS,
   closeDatabase,
   getSchemaVersion,
@@ -269,42 +270,218 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     expect(repo.getValidationRun('legacy-val-1')?.status).toBe('NOT_VERIFIED');
   });
 
-  it('3. supports reversible V3 rollback to V2 and clean re-upgrade without losing rows', () => {
+  it('3. marks V3 rollback as SCHEMA_ONLY, preserves rows without restoring unverified legacy claims, rejects V2 rollback, and re-upgrades cleanly', () => {
     const db = new Database(':memory:');
     openDbs.push(db);
-    setDatabaseForTesting(db);
 
-    const repo = new HydrographicRepository(db);
-    repo.recordBatch({
-      batchId: 'batch-reversible',
-      stationId: 'tanger-med',
-      totalRows: 1,
-      importedCount: 1,
-      duplicateCount: 0,
-      errorCount: 0,
-      status: 'SUCCESS',
-      startedAt: '2026-02-01T00:00:00.000Z',
-      completedAt: '2026-02-01T00:01:00.000Z',
-      errors: [],
-    });
+    // Build populated V2 database containing legacy unverified claims
+    const v1ToV2 = SCHEMA_MIGRATIONS.filter((m) => m.version <= 2);
+    expect(runDatabaseMigrations(db, v1ToV2).currentVersion).toBe(2);
 
+    const insertV2 = db.prepare(`
+      INSERT INTO hydrographic_stations (
+        id, name, region, latitude, longitude, vertical_datum,
+        reference_offset_meters, sensor_type, status, metadata
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const st of MOROCCAN_TIDE_STATIONS) {
+      insertV2.run(
+        st.id,
+        st.name,
+        st.region,
+        st.latitude,
+        st.longitude,
+        'ZH',
+        0.0,
+        'Tide Gauge Sensor / Radar Telemetry',
+        'ACTIVE',
+        JSON.stringify({
+          meanLevelMeters: st.meanLevelMeters,
+          springRangeMeters: st.springRangeMeters,
+          neapRangeMeters: st.neapRangeMeters,
+          lunitidalIntervalHours: st.lunitidalIntervalHours,
+        })
+      );
+    }
+
+    insertV2.run(
+      'custom-v2-station',
+      'Custom V2 Station',
+      'Atlantic North',
+      34.03,
+      -6.83,
+      'ZH',
+      0.42,
+      'Acoustic Gauge',
+      'ACTIVE',
+      JSON.stringify({ datumBenchmarkProof: VALID_BENCHMARK_PROOF })
+    );
+
+    db.prepare(`
+      INSERT INTO ingestion_batches (id, station_id, total_rows, imported_count, duplicate_count, error_count, status, started_at, completed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'batch-reversible',
+      'tanger-med',
+      1,
+      1,
+      0,
+      0,
+      'SUCCESS',
+      '2026-02-01T00:00:00.000Z',
+      '2026-02-01T00:01:00.000Z'
+    );
+
+    db.prepare(`
+      INSERT INTO hydrographic_observations (
+        id, station_id, timestamp_utc, water_level_meters, vertical_datum,
+        raw_value, raw_unit, quality_tier, data_status, provenance, import_batch_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'obs-reversible',
+      'tanger-med',
+      '2026-02-01T00:00:00.000Z',
+      1.35,
+      'ZH',
+      1.35,
+      'm',
+      'observed',
+      'observation',
+      JSON.stringify({
+        provider: 'Archive Test',
+        retrievedAt: '2026-02-01T00:05:00.000Z',
+        quality: 'observed',
+        status: 'observation',
+        coordinates: { latitude: 35.89, longitude: -5.5 },
+        units: { waterLevel: 'm', rawUnit: 'm' },
+        isSimulatedFallback: false,
+        confidenceScore: 1.0,
+      }),
+      'batch-reversible'
+    );
+
+    db.prepare(`
+      INSERT INTO tide_validation_runs (
+        id, station_id, station_name, period_start_utc, period_end_utc,
+        executed_at_utc, status, suitability, excluded_count, is_calibration_enabled, metadata
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'val-reversible',
+      'tanger-med',
+      'Tanger Med / Strait of Gibraltar',
+      '2026-02-01T00:00:00.000Z',
+      '2026-02-01T01:00:00.000Z',
+      '2026-02-01T02:00:00.000Z',
+      'NOT_VERIFIED',
+      JSON.stringify({
+        classification: 'UNSUITABLE',
+        observationCount: 1,
+        timeSpanDays: 0,
+        expectedHourlySlots: 2,
+        coveredHourlySlots: 1,
+        missingHourlySlots: 1,
+        dataCompletenessPercentage: 50,
+        coverageCheck: false,
+        datumCheck: true,
+        datumVerificationStatus: 'CONFIGURED',
+        provenanceCheck: true,
+        reasons: ['Insufficient observations'],
+      }),
+      0,
+      0,
+      JSON.stringify({
+        engineVersion: '2.4.5',
+        predictionProviderId: 'moroccan-harmonic-engine',
+        verticalDatum: 'ZH',
+        datumVerificationStatus: 'CONFIGURED',
+        predictionResolutionMinutes: 10,
+        notes: 'Historical run',
+      })
+    );
+
+    // Upgrade V2 -> V3
+    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3]);
+
+    // Rollback V3 -> V2 (explicitly schema-only)
     const rollbackSummary = rollbackDatabaseMigrations(db, 2);
-    expect(rollbackSummary).toEqual({
-      previousVersion: 3,
-      currentVersion: 2,
-      revertedVersions: [3],
-    });
+    expect(rollbackSummary.previousVersion).toBe(3);
+    expect(rollbackSummary.currentVersion).toBe(2);
+    expect(rollbackSummary.revertedVersions).toEqual([3]);
+    expect(rollbackSummary.restoresData).toBe(false);
+    expect(rollbackSummary.rollbackMode).toBe('SCHEMA_ONLY');
+    expect(rollbackSummary.warnings.length).toBe(1);
+    expect(rollbackSummary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
+    expect(rollbackSummary.warnings[0]).toMatch(/NOT restored/i);
     expect(getSchemaVersion(db)).toBe(2);
 
+    // V3 columns are dropped
     const colsV2 = db
       .prepare('PRAGMA table_info("hydrographic_stations")')
       .all() as Array<{ name: string }>;
-    expect(colsV2.map((c) => c.name)).not.toContain('provenance_type');
-    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(5);
-    expect(db.prepare('SELECT id FROM ingestion_batches WHERE id = ?').get('batch-reversible')).toEqual({
-      id: 'batch-reversible',
+    const colNamesV2 = colsV2.map((c) => c.name);
+    for (const droppedCol of [
+      'provenance_type',
+      'physical_existence_status',
+      'operational_verification_status',
+      'datum_verification_status',
+      'is_reference_offset_verified',
+      'is_sensor_verified',
+      'physical_verification_proof',
+      'datum_benchmark_proof',
+    ]) {
+      expect(colNamesV2).not.toContain(droppedCol);
+    }
+
+    // V2 triggers are restored (no provenance_type checks in trigger SQL)
+    const triggerSqlRows = db
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'hydrographic_stations'"
+      )
+      .all() as Array<{ name: string; sql: string }>;
+    expect(triggerSqlRows.length).toBe(2);
+    for (const trg of triggerSqlRows) {
+      expect(trg.sql).not.toContain('provenance_type');
+    }
+
+    // All rows are preserved
+    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(6);
+    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_observations').get() as { c: number }).c).toBe(1);
+    expect((db.prepare('SELECT COUNT(*) as c FROM ingestion_batches').get() as { c: number }).c).toBe(1);
+    expect((db.prepare('SELECT COUNT(*) as c FROM tide_validation_runs').get() as { c: number }).c).toBe(1);
+
+    // Legacy unverified claims are intentionally NOT restored on seeded reference stations
+    const casaAfterRollback = db
+      .prepare('SELECT status, sensor_type, reference_offset_meters FROM hydrographic_stations WHERE id = ?')
+      .get('casablanca-port') as {
+      status: string;
+      sensor_type: string | null;
+      reference_offset_meters: number | null;
+    };
+    expect(casaAfterRollback).toEqual({
+      status: 'INACTIVE',
+      sensor_type: null,
+      reference_offset_meters: null,
     });
 
+    // Custom station data and benchmark proof metadata are preserved (status stays INACTIVE after V3 reconciliation)
+    const customAfterRollback = db
+      .prepare('SELECT status, sensor_type, reference_offset_meters, metadata FROM hydrographic_stations WHERE id = ?')
+      .get('custom-v2-station') as {
+      status: string;
+      sensor_type: string | null;
+      reference_offset_meters: number | null;
+      metadata: string;
+    };
+    expect(customAfterRollback.status).toBe('INACTIVE');
+    expect(customAfterRollback.sensor_type).toBe('Acoustic Gauge');
+    expect(customAfterRollback.reference_offset_meters).toBe(0.42);
+    expect(JSON.parse(customAfterRollback.metadata).datumBenchmarkProof).toEqual(VALID_BENCHMARK_PROOF);
+
+    // Rolling back past V2 (rollbackMode: 'NONE') is explicitly rejected
+    expect(() => rollbackDatabaseMigrations(db, 1)).toThrow(DatabaseMigrationError);
+
+    // Clean re-upgrade V2 -> V3 preserves everything and re-enables V3 verification fields
     const reUpgradeSummary = runDatabaseMigrations(db);
     expect(reUpgradeSummary.previousVersion).toBe(2);
     expect(reUpgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
@@ -312,7 +489,12 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
 
     const repoAfter = new HydrographicRepository(db);
     expect(repoAfter.getStation('tanger-med')?.provenanceType).toBe('THEORETICAL_REFERENCE');
+    expect(repoAfter.getStation('custom-v2-station')?.verification?.datumVerificationStatus).toBe(
+      'INDEPENDENTLY_VERIFIED'
+    );
     expect(repoAfter.getBatch('batch-reversible')?.importedCount).toBe(1);
+    expect(repoAfter.getObservations({ stationId: 'tanger-med' })).toHaveLength(1);
+    expect(repoAfter.getValidationRun('val-reversible')?.status).toBe('NOT_VERIFIED');
   });
 
   it('4. clearly distinguishes theoretical reference, unverified physical, verified physical existence, and operational physical stations', () => {
@@ -461,33 +643,229 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     expect(qualityWithoutProof.calibrationReadiness.isDatumValidated).toBe(false);
     expect(qualityWithoutProof.calibrationReadiness.datumVerificationStatus).toBe('CONFIGURED');
 
-    // Direct SQLite triggers prevent marking a THEORETICAL_REFERENCE as ACTIVE or sensor-verified
-    let triggerErr: unknown;
-    try {
-      db.prepare("UPDATE hydrographic_stations SET status = 'ACTIVE' WHERE id = 'casablanca-port'").run();
-    } catch (err) {
-      triggerErr = err;
-    }
-    expect(getSqliteErrorCode(triggerErr)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+    // Direct SQLite triggers prevent marking a THEORETICAL_REFERENCE as ACTIVE or promoting it even WITH valid proofs
+    const expectTriggerBlock = (fn: () => void) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(getSqliteErrorCode(caught)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+    };
 
-    // Direct SQLite tampering on UNVERIFIED_PHYSICAL columns cannot fool repository reads
-    db.prepare(`
+    expectTriggerBlock(() => {
+      db.prepare("UPDATE hydrographic_stations SET status = 'ACTIVE' WHERE id = 'casablanca-port'").run();
+    });
+
+    expectTriggerBlock(() => {
+      db.prepare(`
+        UPDATE hydrographic_stations
+        SET provenance_type = 'OPERATIONAL_PHYSICAL',
+            physical_existence_status = 'INDEPENDENTLY_VERIFIED',
+            operational_verification_status = 'INDEPENDENTLY_VERIFIED',
+            datum_verification_status = 'INDEPENDENTLY_VERIFIED',
+            is_sensor_verified = 1,
+            is_reference_offset_verified = 1,
+            reference_offset_meters = 0.0,
+            sensor_type = 'OTT RLS Radar Gauge',
+            status = 'ACTIVE',
+            physical_verification_proof = ?,
+            datum_benchmark_proof = ?
+        WHERE id = 'casablanca-port'
+      `).run(JSON.stringify(VALID_OPERATIONAL_TELEMETRY_PROOF), JSON.stringify(VALID_BENCHMARK_PROOF));
+    });
+
+    // Repository save also refuses to promote a theoretical reference station even with valid proofs
+    repo.saveStation({
+      id: 'casablanca-port',
+      name: 'Casablanca Port / Central Atlantic',
+      region: 'Atlantic Central',
+      latitude: 33.6,
+      longitude: -7.6,
+      verticalDatum: 'ZH',
+      referenceOffsetMeters: 0.12,
+      sensorType: 'OTT RLS Radar Gauge',
+      status: 'ACTIVE',
+      provenanceType: 'OPERATIONAL_PHYSICAL',
+      verification: {
+        provenanceType: 'OPERATIONAL_PHYSICAL',
+        physicalExistenceStatus: 'INDEPENDENTLY_VERIFIED',
+        operationalStatus: 'INDEPENDENTLY_VERIFIED',
+        datumVerificationStatus: 'INDEPENDENTLY_VERIFIED',
+        physicalProof: VALID_OPERATIONAL_TELEMETRY_PROOF,
+        benchmarkProof: VALID_BENCHMARK_PROOF,
+        isReferenceOffsetVerified: true,
+        isSensorVerified: true,
+        isEmpiricallyValidated: false,
+      },
+    });
+    const casaAfterRepoPromote = repo.getStation('casablanca-port');
+    expect(casaAfterRepoPromote?.provenanceType).toBe('THEORETICAL_REFERENCE');
+    expect(casaAfterRepoPromote?.status).toBe('INACTIVE');
+    expect(casaAfterRepoPromote?.sensorType).toBeUndefined();
+
+    // Direct SQLite full fraudulent UPDATE & INSERT promotions are blocked for missing/invalid/inconsistent proofs
+    const invalidProofCases: Array<{
+      label: string;
+      physicalProof: string | null;
+      benchmarkProof: string | null;
+      sensorType?: string;
+    }> = [
+      { label: 'null proofs', physicalProof: null, benchmarkProof: null },
+      { label: 'malformed json', physicalProof: 'not-json', benchmarkProof: 'not-json' },
+      { label: 'json array', physicalProof: '[]', benchmarkProof: '[]' },
+      { label: 'empty json object', physicalProof: '{}', benchmarkProof: '{}' },
+      {
+        label: 'physical inspection proof without telemetry fields',
+        physicalProof: JSON.stringify(VALID_PHYSICAL_INSPECTION_PROOF),
+        benchmarkProof: JSON.stringify(VALID_BENCHMARK_PROOF),
+      },
+      {
+        label: 'impossible calendar date in proof',
+        physicalProof: JSON.stringify({
+          ...VALID_OPERATIONAL_TELEMETRY_PROOF,
+          verificationDateUtc: '2026-02-30T00:00:00Z',
+        }),
+        benchmarkProof: JSON.stringify(VALID_BENCHMARK_PROOF),
+      },
+      {
+        label: 'benchmark proof missing surveyReference',
+        physicalProof: JSON.stringify(VALID_OPERATIONAL_TELEMETRY_PROOF),
+        benchmarkProof: JSON.stringify({
+          ...VALID_BENCHMARK_PROOF,
+          surveyReference: '   ',
+        }),
+      },
+      {
+        label: 'legacy fabricated sensor_type',
+        physicalProof: JSON.stringify(VALID_OPERATIONAL_TELEMETRY_PROOF),
+        benchmarkProof: JSON.stringify(VALID_BENCHMARK_PROOF),
+        sensorType: 'Tide Gauge Sensor / Radar Telemetry',
+      },
+    ];
+
+    const fullUpdateStmt = db.prepare(`
       UPDATE hydrographic_stations
       SET provenance_type = 'OPERATIONAL_PHYSICAL',
           physical_existence_status = 'INDEPENDENTLY_VERIFIED',
           operational_verification_status = 'INDEPENDENTLY_VERIFIED',
           datum_verification_status = 'INDEPENDENTLY_VERIFIED',
+          is_sensor_verified = 1,
           is_reference_offset_verified = 1,
-          status = 'ACTIVE'
+          reference_offset_meters = 0.0,
+          sensor_type = ?,
+          status = 'ACTIVE',
+          physical_verification_proof = ?,
+          datum_benchmark_proof = ?
       WHERE id = 'spoof-station'
-    `).run();
+    `);
 
-    const readAfterSqlTamper = repo.getStation('spoof-station');
-    expect(readAfterSqlTamper?.provenanceType).toBe('UNVERIFIED_PHYSICAL');
-    expect(readAfterSqlTamper?.status).toBe('INACTIVE');
-    expect(readAfterSqlTamper?.verification?.datumVerificationStatus).toBe('CONFIGURED');
-    expect(readAfterSqlTamper?.verification?.isReferenceOffsetVerified).toBe(false);
-    expect(readAfterSqlTamper?.verification?.isSensorVerified).toBe(false);
+    const fullInsertStmt = db.prepare(`
+      INSERT INTO hydrographic_stations (
+        id, name, region, latitude, longitude, vertical_datum,
+        reference_offset_meters, sensor_type, status,
+        provenance_type, physical_existence_status, operational_verification_status,
+        datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+        physical_verification_proof, datum_benchmark_proof
+      ) VALUES (?, ?, ?, ?, ?, 'ZH', 0.0, ?, 'ACTIVE', 'OPERATIONAL_PHYSICAL', 'INDEPENDENTLY_VERIFIED', 'INDEPENDENTLY_VERIFIED', 'INDEPENDENTLY_VERIFIED', 1, 1, ?, ?)
+    `);
+
+    invalidProofCases.forEach((tc, idx) => {
+      const sensor = tc.sensorType ?? 'OTT RLS Radar';
+      expectTriggerBlock(() => {
+        fullUpdateStmt.run(sensor, tc.physicalProof, tc.benchmarkProof);
+      });
+      expectTriggerBlock(() => {
+        fullInsertStmt.run(
+          `fraud-insert-${idx}`,
+          `Fraud ${tc.label}`,
+          'Atlantic Central',
+          33.5,
+          -7.5,
+          sensor,
+          tc.physicalProof,
+          tc.benchmarkProof
+        );
+      });
+    });
+
+    // Confirm spoof-station remained untouched after rejected updates
+    const afterRejectedTamper = repo.getStation('spoof-station');
+    expect(afterRejectedTamper?.provenanceType).toBe('UNVERIFIED_PHYSICAL');
+    expect(afterRejectedTamper?.status).toBe('INACTIVE');
+    expect(afterRejectedTamper?.verification?.datumVerificationStatus).toBe('CONFIGURED');
+    expect(afterRejectedTamper?.verification?.isReferenceOffsetVerified).toBe(false);
+    expect(afterRejectedTamper?.verification?.isSensorVerified).toBe(false);
+
+    // Unseeded DB still blocks inserting a theoretical reference ID as OPERATIONAL_PHYSICAL even with valid proofs
+    const bareDb = new Database(':memory:');
+    openDbs.push(bareDb);
+    runDatabaseMigrations(bareDb);
+    expectTriggerBlock(() => {
+      bareDb
+        .prepare(`
+          INSERT INTO hydrographic_stations (
+            id, name, region, latitude, longitude, vertical_datum,
+            reference_offset_meters, sensor_type, status,
+            provenance_type, physical_existence_status, operational_verification_status,
+            datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+            physical_verification_proof, datum_benchmark_proof
+          ) VALUES ('tanger-med', 'Tanger Fake', 'North', 35.89, -5.5, 'ZH', 0.1, 'OTT RLS Radar', 'ACTIVE',
+            'OPERATIONAL_PHYSICAL', 'INDEPENDENTLY_VERIFIED', 'INDEPENDENTLY_VERIFIED',
+            'INDEPENDENTLY_VERIFIED', 1, 1, ?, ?)
+        `)
+        .run(JSON.stringify(VALID_OPERATIONAL_TELEMETRY_PROOF), JSON.stringify(VALID_BENCHMARK_PROOF));
+    });
+
+    // Defense-in-depth: even if SQLite triggers were bypassed/dropped, repository reads never trust unverified claims
+    bareDb.exec(`
+      DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_insert;
+      DROP TRIGGER IF EXISTS trg_hydrographic_stations_validate_update;
+    `);
+    bareDb
+      .prepare(`
+        INSERT INTO hydrographic_stations (
+          id, name, region, latitude, longitude, vertical_datum,
+          reference_offset_meters, sensor_type, status,
+          provenance_type, physical_existence_status, operational_verification_status,
+          datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+          physical_verification_proof, datum_benchmark_proof
+        ) VALUES ('bypassed-row', 'Bypassed Station', 'Atlantic', 33.1, -8.1, 'ZH', 0.0, 'Tide Gauge Sensor / Radar Telemetry', 'ACTIVE',
+          'OPERATIONAL_PHYSICAL', 'INDEPENDENTLY_VERIFIED', 'INDEPENDENTLY_VERIFIED',
+          'INDEPENDENTLY_VERIFIED', 1, 1, '{}', '{}')
+      `)
+      .run();
+    const bareRepo = new HydrographicRepository(bareDb);
+    const downgradedRead = bareRepo.getStation('bypassed-row');
+    expect(downgradedRead?.provenanceType).toBe('UNVERIFIED_PHYSICAL');
+    expect(downgradedRead?.status).toBe('INACTIVE');
+    expect(downgradedRead?.sensorType).toBeUndefined();
+    expect(downgradedRead?.verification).toEqual({
+      provenanceType: 'UNVERIFIED_PHYSICAL',
+      physicalExistenceStatus: 'UNVERIFIED',
+      operationalStatus: 'UNVERIFIED',
+      datumVerificationStatus: 'CONFIGURED',
+      isReferenceOffsetVerified: false,
+      isSensorVerified: false,
+      isEmpiricallyValidated: false,
+    });
+
+    // Malformed proof JSON on a triggerless row fails closed rather than trusting forged flags
+    bareDb
+      .prepare(`
+        INSERT INTO hydrographic_stations (
+          id, name, region, latitude, longitude, vertical_datum,
+          reference_offset_meters, sensor_type, status,
+          provenance_type, physical_existence_status, operational_verification_status,
+          datum_verification_status, is_reference_offset_verified, is_sensor_verified,
+          physical_verification_proof, datum_benchmark_proof
+        ) VALUES ('bypassed-corrupt', 'Bypassed Corrupt', 'Atlantic', 33.2, -8.2, 'ZH', 0.0, 'OTT RLS Radar', 'ACTIVE',
+          'OPERATIONAL_PHYSICAL', 'INDEPENDENTLY_VERIFIED', 'INDEPENDENTLY_VERIFIED',
+          'INDEPENDENTLY_VERIFIED', 1, 1, 'not-json', '{}')
+      `)
+      .run();
+    expect(() => bareRepo.getStation('bypassed-corrupt')).toThrow(/Corrupted persisted JSON/i);
 
     // Valid benchmark proof grants datum validation only after attachment
     repo.saveStation({
@@ -557,7 +935,8 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     expect(tidesRes.status).toBe(200);
     expect(tidesRes.body.provenance.parameterOrigin).toBe('STATIC_THEORETICAL_REFERENCE');
     expect(tidesRes.body.provenance.isEmpiricallyCalibrated).toBe(false);
-    expect(tidesRes.body.provenance.confidenceScore).toBeLessThan(0.5);
+    expect(tidesRes.body.provenance.confidenceScore).toBeUndefined();
+    expect('confidenceScore' in tidesRes.body.provenance).toBe(false);
     expect(tidesRes.body.disclaimer).not.toMatch(/\bcalibrated\b/i);
     expect(tidesRes.body.provenance.disclaimer).not.toMatch(/\bcalibrated\b/i);
   });

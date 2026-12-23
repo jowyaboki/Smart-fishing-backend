@@ -292,9 +292,7 @@ function resolveStationVerificationState(input: {
 
   const isTheoreticalReference =
     validProvenance === 'THEORETICAL_REFERENCE' ||
-    (validProvenance === undefined &&
-      MOROCCAN_THEORETICAL_REFERENCE_IDS.has(input.id) &&
-      !hasValidPhysical);
+    MOROCCAN_THEORETICAL_REFERENCE_IDS.has(input.id);
 
   const datumVerificationStatus: DatumVerificationStatus = hasValidBenchmark
     ? 'INDEPENDENTLY_VERIFIED'

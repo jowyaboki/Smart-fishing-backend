@@ -73,8 +73,7 @@
         "status",
         "coordinates",
         "units",
-        "isSimulatedFallback",
-        "confidenceScore"
+        "isSimulatedFallback"
       ],
       "properties": {
         "provider": {
@@ -127,7 +126,8 @@
         "confidenceScore": {
           "type": "number",
           "minimum": 0,
-          "maximum": 1
+          "maximum": 1,
+          "description": "Optionnel : omis lorsqu'aucune méthodologie scientifique ou statistique vérifiable ne justifie un score (ex. moteur harmonique théorique non calibré)"
         },
         "isStale": {
           "type": "boolean"
