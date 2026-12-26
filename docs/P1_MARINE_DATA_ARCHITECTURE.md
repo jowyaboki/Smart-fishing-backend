@@ -98,9 +98,9 @@ export type DataQualityTier =
 | Tier | Semantics & Source | Application in Smart Fishing Morocco | Strict Rules & Prohibitions |
 | :--- | :--- | :--- | :--- |
 | **`observed`** | Direct physical measurement from coastal telemetry, radar, buoys, or tide gauges. | Real-time coastal weather stations or physical tide gauge records. | **Never assign** to mathematical tide projections or weather model forecasts. Requires physical sensor timestamp and station ID. |
-| **`astronomical_forecast`** | Gravitational predictions derived from known harmonic tidal constituents (M2, S2, N2, K1, etc.) for defined reference ports. | Harmonic tide predictions for calibrated Moroccan coastal ports (e.g., Casablanca, Tanger Med, Agadir, Dakhla). | **Must not** be labeled as `observed`. Reflects pure gravitational tide without storm surge or barometric pressure anomalies. |
+| **`astronomical_forecast`** | Gravitational predictions derived from known harmonic tidal constituents (M2, S2, N2, K1, etc.) for defined reference ports. | Harmonic tide predictions for static theoretical Moroccan coastal reference ports (e.g., Casablanca, Tanger Med, Agadir, Dakhla). These parameters are not empirically calibrated. | **Must not** be labeled as `observed`. Reflects pure gravitational tide without storm surge or barometric pressure anomalies. |
 | **`numerical_forecast`** | Atmospheric and hydrodynamic simulation models computed via numerical weather prediction (NWP) engines. | Open-Meteo marine wave models (ECMWF, GFS, ICON-EU) and atmospheric forecasts. | Assigned when external API succeeds and yields model calculations for offshore/coastal grids. |
-| **`estimated`** | Spatial/temporal interpolation or secondary proxy calculations derived from nearby primary stations. | Tide calculations for a coastal point interpolated between two known reference ports, or stale cached data served during brief network degradation. | Must indicate the reference station distance or stale revalidation status in metadata. |
+| **`estimated`** | Spatial/temporal interpolation or secondary proxy calculations derived from nearby primary stations. | Tide calculations for a coastal point interpolated between two known reference ports. The current implementation uses the nearest 250 km station rather than interpolation. Stale-cache degradation is not implemented; unavailability falls back to simulated data. | Must indicate the reference station distance or simulated fallback status in metadata. |
 | **`simulated`** | Synthetic, algorithmic, or empirical fallback approximations generated when all authoritative providers and caches are unavailable. | Sine-wave fallback wave generators or generic semi-diurnal empirical formulas. | **MANDATORY DISCLAIMER:** Must include human-readable disclaimer and `isSimulatedFallback: true`. Must **never** be presented without explicit fallback markings. |
 
 ---
@@ -138,7 +138,7 @@ export interface DataProvenance {
   /** Explicit safety flag: true if synthetic fallback was used */
   isSimulatedFallback: boolean;
   /** Confidence score between 0.0 (unreliable synthetic) and 1.0 (verified high-res) */
-  confidenceScore: number;
+  confidenceScore?: number; // 0.0 - 1.0; optional and omitted when no verified scientific/statistical scoring methodology exists
   /** True if data is served from an expired cache entry during upstream outage */
   isStale?: boolean;
   /** Human-readable disclaimer or limitation notice */
@@ -271,7 +271,7 @@ export interface ITidePredictionProvider {
 
 #### Implemented Adapters:
 1. **`MoroccanHarmonicTideAdapter`**:
-   - Implements harmonic constituent tide predictions calibrated for major Moroccan coastal reference ports:
+   - Implements harmonic constituent tide predictions from static theoretical parameters for major Moroccan coastal reference ports (not empirically calibrated):
      - **Tanger / Mediterranean** (Micro-tidal: 0.8m - 1.4m range)
      - **Casablanca / Mohammedia** (Semi-diurnal meso-tidal: 1.2m - 3.8m range)
      - **Safi / Essaouira** (Semi-diurnal meso-tidal: 1.1m - 3.6m range)
@@ -279,9 +279,9 @@ export interface ITidePredictionProvider {
      - **Dakhla / Western Sahara** (Semi-diurnal meso-tidal: 0.9m - 2.8m range)
    - Assigns the nearest port station based on haversine distance.
    - Computes tide heights, high/low inflection points, and current flow direction (`Rising`, `High`, `Falling`, `Low`).
-   - Sets `quality: 'astronomical_forecast'`, `stationId: port.id`, `confidenceScore: 0.85`.
+   - Sets `quality: 'astronomical_forecast'`, `stationId: port.id`, `isEmpiricallyCalibrated: false`, `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'`; it does not set `confidenceScore`.
 2. **`SimulatedTideAdapter`**:
-   - Fallback when coordinates are outside calibrated zones.
+   - Fallback when coordinates are outside the 250 km coverage of any theoretical reference station.
    - Sets `quality: 'simulated'`, `isSimulatedFallback: true`, `confidenceScore: 0.30`.
    - Explicit disclaimer explaining that predictions are synthetic approximations.
 
@@ -307,36 +307,29 @@ To prevent cascading timeouts, thread starvation, and thundering-herd issues whe
 - **Failure Threshold:** 3 consecutive errors (timeouts, HTTP 5xx, network socket reset).
 - **Reset Timeout (Cooldown):** 30,000 ms (30 seconds).
 - **Execution Timeout:** 3,500 ms per HTTP attempt via `AbortSignal.timeout(3500)`.
-- **Fast-Fail in `OPEN` State:** When the circuit is OPEN, requests immediately bypass the external network and fall back to the stale cache or simulated adapter in < 1 ms.
+- **Fast-Fail in `OPEN` State:** When the circuit is OPEN, requests immediately bypass the external network and fall back to the simulated adapter in < 1 ms. Current code does not serve stale cache entries.
 - **Probe in `HALF-OPEN` State:** After cooldown, a single trial request is permitted through to the upstream provider. If successful, the circuit resets to `CLOSED`. If it fails, the circuit resets to `OPEN` for another 30 seconds.
 
-### 6.2 Freshness-Aware Dual-Tier Caching
+### 6.2 Bounded Caching and TTL Rules
 
 To solve the memory-leak and cache-poisoning risks identified in the audit:
 
 1. **Bounded Storage:**
-   - In-memory LRU map capped at 1,000 entries (protects Node.js heap memory).
+   - In-memory LRU map capped at 500 entries (protects Node.js heap memory).
 2. **Distinct TTL Rules by Quality Tier:**
-   - **Numerical Forecast (`numerical_forecast`):** Fresh TTL = 30 minutes; Stale TTL = 6 hours.
-   - **Astronomical Tides (`astronomical_forecast`):** Fresh TTL = 12 hours; Stale TTL = 48 hours.
+   - **Numerical Forecast (`numerical_forecast`):** Fresh TTL = 30 minutes. No stale tier is implemented.
+   - **Astronomical Tides (`astronomical_forecast`):** Fresh TTL = 12 hours. No stale tier is implemented.
    - **Simulated Fallback (`simulated`):** Maximum TTL = **60 seconds**.
-     *Crucial safety rule:* Fallbacks expire quickly so that the system restores real data immediately once the upstream provider recovers.
-3. **Stale-While-Revalidate Policy:**
-   - If the circuit breaker is OPEN or a live fetch fails, but an existing stale cache entry exists (< Stale TTL), the system returns the stale data with:
-     ```typescript
-     provenance.isStale = true;
-     provenance.confidenceScore = Math.max(0.4, provenance.confidenceScore * 0.7);
-     ```
-   - Returning stale real-world forecast data is **far safer and more accurate** than returning synthetic sine waves!
+3. **Stale-While-Revalidate Status:**
+   - Current code does not implement stale-while-revalidate or serve expired cache entries. Expired entries are not used; live failure falls through to the next provider or simulated fallback.
+   - `provenance.isStale` is an optional schema field, but the current marine providers/cache do not set it.
+   - Returning simulated fallback data is the implemented safety behavior when live data is unavailable.
 
 ---
 
 ## 7. Geolocation & Marine Domain Boundary Validation
 
-Landlocked inland queries (e.g., Marrakech, Ouarzazate) should not return ocean swell data.
-The domain layer integrates a Moroccan coastal bounding box check:
-- Validates latitude between `21.0` and `36.0` N, longitude between `-17.5` and `-1.0` W.
-- Rejects coordinates located far inland (> 60 km from the coastline) with HTTP 400 (`"Provided coordinates are inland; marine forecasts are only available for coastal waters."`), preventing wasted calls to marine APIs.
+Landlocked inland queries (e.g., Marrakech, Ouarzazate) are not rejected by a marine-specific coastal distance rule. Current tide/forecast providers select a station/forecast model by haversine distance and have no coastal-bbox inland rejection. `isMoroccanCoastalRegion` exists in the tidal domain but is not wired into marine request handling. Practical behavior is a 250 km nearest-station fallback for tides and an Open-Meteo forecast attempt for valid coordinates; no HTTP 400 inland-coast error is produced by the implemented marine routes.
 
 ---
 

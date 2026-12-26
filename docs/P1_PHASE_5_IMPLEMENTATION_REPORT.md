@@ -7,15 +7,17 @@
 **Repository:** `jowyaboki/Smart-fishing-backend`
 **Engineer:** Senior Marine Data Engineer & Scientific Computing Specialist
 
+> **T0 correction (2026-12-26):** This report's "calibrated" and `confidenceScore = 0.85/0.30` wording is contradicted by the current code. The harmonic engine uses static theoretical reference parameters, exposes `isEmpiricallyCalibrated: false`, and omits `confidenceScore`; only the simulated tide fallback exposes `0.30`. This section has been corrected to describe current behavior, not to change the historical implementation status.
+
 ---
 
 ### A. Executive Summary and Implementation Status
 - **Status:** **PASS** (100% of Phase 5 objectives fulfilled, verified, and passing).
 - **Scope Completed:**
-  - Implemented calibrated Moroccan Coastal Tidal Reference Stations (`src/services/marine/tides/moroccanTideStations.ts`) for Tanger Med (Mediterranean micro-tidal), Casablanca Port (Central Atlantic meso-tidal), Essaouira Bay (South-Central Atlantic), Agadir Port (Souss Coast), and Dakhla Peninsula (Sahara Atlantic).
-  - Built `MoroccanHarmonicTideProvider` (`src/services/marine/tides/harmonicTideProvider.ts`) utilizing lunar ephemeris and semi-diurnal harmonic calculations (~12.42h period) with spring/neap modulation and station-calibrated lunitidal intervals.
+  - Implemented static theoretical Moroccan Coastal Tidal Reference Stations (`src/services/marine/tides/moroccanTideStations.ts`) for Tanger Med (Mediterranean micro-tidal), Casablanca Port (Central Atlantic meso-tidal), Essaouira Bay (South-Central Atlantic), Agadir Port (Souss Coast), and Dakhla Peninsula (Sahara Atlantic).
+  - Built `MoroccanHarmonicTideProvider` (`src/services/marine/tides/harmonicTideProvider.ts`) utilizing lunar ephemeris and semi-diurnal harmonic calculations (~12.42h period) with spring/neap modulation and static theoretical lunitidal intervals.
   - Generated strictly alternating Low/High event sequences with chronologically ordered ISO 8601 UTC timestamps, eliminating duplicate, out-of-order, or impossible events.
-  - Ensured unambiguous quality classification: calibrated stations produce `quality: 'astronomical_forecast'` (`status: 'forecast'`), while coordinates outside Moroccan coastal coverage (> 250 km) automatically delegate to `SimulatedTideProvider` (`quality: 'simulated'`, `isSimulatedFallback: true`).
+  - Ensured unambiguous quality classification: theoretical reference stations produce `quality: 'astronomical_forecast'` (`status: 'forecast'`), while coordinates outside Moroccan coastal coverage (> 250 km) automatically delegate to `SimulatedTideProvider` (`quality: 'simulated'`, `isSimulatedFallback: true`).
   - Integrated into `MarineService` with 12-hour caching for astronomical forecasts (`CACHE_TTL_POLICIES.TIDES_MS`) and complete isolation from external weather circuit breakers.
   - Maintained 100% backward compatibility for all native Android contracts (`GET /api/v1/marine/tides`, `GET /api/v1/marine/forecast`, `POST /api/v1/fishing/score`).
   - Expanded test suite from 94 to 102 automated tests across 12 test files (100% pass rate).
@@ -25,7 +27,7 @@
 ### B. Phase 5 Roadmap Requirements
 From `docs/P1_IMPLEMENTATION_ROADMAP.md` and `docs/P1_MARINE_DATA_ARCHITECTURE.md`:
 - **Harmonic Tide Engine:** Astronomical semi-diurnal calculations replacing naive sine approximations.
-- **Calibrated Reference Ports:** Tanger, Casablanca, Essaouira, Agadir, Dakhla.
+- **Theoretical Reference Ports:** Tanger, Casablanca, Essaouira, Agadir, Dakhla.
 - **Spatial Coverage & Fallback:** Haversine distance matching with automatic fallback for non-covered coordinates.
 - **Event Validation:** Strictly increasing timestamps and alternating Low/High types.
 - **Truth in Provenance:** Explicit `astronomical_forecast` vs. `simulated` tiers with station metadata.
@@ -36,7 +38,7 @@ From `docs/P1_IMPLEMENTATION_ROADMAP.md` and `docs/P1_MARINE_DATA_ARCHITECTURE.m
 ### C. Baseline Validation Results
 - **Pre-Phase 5 Baseline:** 94 tests passing across 11 test files.
 - `src/services/marine/providers/simulatedTideProvider.ts` was previously used directly, generating generic static tide heights (0.65m / 2.85m) irrespective of whether coordinates were in the Mediterranean or Atlantic.
-- Phase 5 establishes calibrated astronomical calculations reflecting real regional variations.
+- Phase 5 establishes deterministic astronomical calculations from static theoretical parameters reflecting regional variation.
 
 ---
 
@@ -72,12 +74,14 @@ From `docs/P1_IMPLEMENTATION_ROADMAP.md` and `docs/P1_MARINE_DATA_ARCHITECTURE.m
 ---
 
 ### H. Data Quality and Provenance
-- Calibrated forecasts:
+- Theoretical reference forecasts:
   - `provenance.quality = 'astronomical_forecast'`
   - `provenance.status = 'forecast'`
   - `provenance.stationId = station.id`
   - `provenance.stationName = station.name`
-  - `provenance.confidenceScore = 0.85`
+  - `provenance.isEmpiricallyCalibrated = false`
+  - `provenance.parameterOrigin = 'STATIC_THEORETICAL_REFERENCE'`
+  - `provenance.confidenceScore` is absent (the code does not expose one)
   - `provenance.isSimulatedFallback = false`
 - Out-of-coverage fallback:
   - `provenance.quality = 'simulated'`
@@ -98,7 +102,7 @@ From `docs/P1_IMPLEMENTATION_ROADMAP.md` and `docs/P1_MARINE_DATA_ARCHITECTURE.m
 
 | File Path | Type | Purpose | Main Changes |
 | :--- | :--- | :--- | :--- |
-| `src/services/marine/tides/moroccanTideStations.ts` | Created | Station calibration | Reference stations (Tanger, Casablanca, Essaouira, Agadir, Dakhla) and Haversine distance matching. |
+| `src/services/marine/tides/moroccanTideStations.ts` | Created | Station reference | Static theoretical reference stations (Tanger, Casablanca, Essaouira, Agadir, Dakhla) and Haversine distance matching. |
 | `src/services/marine/tides/harmonicTideProvider.ts` | Created | Harmonic astronomical engine | Semi-diurnal cycle math, spring/neap modulation, event chronological ordering, solunar calculation. |
 | `src/services/marineService.ts` | Modified | Service orchestrator | Configured `MoroccanHarmonicTideProvider` as default; 12h caching. |
 | `tests/marineTides.test.ts` | Created | Scientific test suite | 8 tests verifying station selection, micro- vs meso-tidal ranges, timestamp ordering, fallback behavior, and end-to-end service integration. |
@@ -144,12 +148,12 @@ From `docs/P1_IMPLEMENTATION_ROADMAP.md` and `docs/P1_MARINE_DATA_ARCHITECTURE.m
 
 | Area | Acceptance Criterion | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| **Prediction Model** | Calibrated astronomical semi-diurnal calculations | PASS | Implemented in `harmonicTideProvider.ts`. |
-| **Station Calibration** | Tanger, Casablanca, Essaouira, Agadir, Dakhla | PASS | Calibrated in `moroccanTideStations.ts`. |
+| **Prediction Model** | Static theoretical astronomical semi-diurnal calculations | PASS | Implemented in `harmonicTideProvider.ts`; not empirically calibrated. |
+| **Station Reference** | Tanger, Casablanca, Essaouira, Agadir, Dakhla | PASS | Static theoretical parameters in `moroccanTideStations.ts`. |
 | **Micro vs Meso-tidal**| Mediterranean ~1m vs Atlantic 2.5m - 3.8m | PASS | Validated in `tests/marineTides.test.ts`. |
 | **Chronology** | Strictly increasing timestamps, alternating types | PASS | Validated in `tests/marineTides.test.ts`. |
 | **Coverage & Fallback**| Out-of-coverage coordinates fall back to simulated | PASS | Validated in `tests/marineTides.test.ts`. |
-| **Quality Tier** | `astronomical_forecast` for calibrated stations | PASS | Verified in provenance metadata. |
+| **Quality Tier** | `astronomical_forecast` for theoretical reference stations | PASS | Verified in provenance metadata (`isEmpiricallyCalibrated: false`). |
 | **Android Contracts** | Unchanged public response schemas | PASS | Verified in `tests/marineContract.test.ts`. |
 | **Validation Gates** | All 102 tests pass, zero lint or build errors | PASS | `npm test`, `npm run lint`, `npm run build`. |
 
@@ -170,4 +174,4 @@ If any regression occurs:
 ---
 
 ### P. Phase 6 Readiness Assessment
-With robust astronomical harmonic tide calculations, calibrated reference stations, bounded caching, request deduplication, and circuit breakers in place, the system is fully prepared for Phase 6 (Final Testing & Observability).
+With robust static theoretical astronomical harmonic tide calculations, static reference stations, bounded caching, request deduplication, and circuit breakers in place, the system is fully prepared for Phase 6 (Final Testing & Observability).

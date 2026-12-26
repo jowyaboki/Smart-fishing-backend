@@ -13,7 +13,7 @@
 
 - **Overall Status:** **APPROVED WITH DOCUMENTED LIMITATIONS**
 - **Audit Conclusion:** The marine data architecture implemented across Phases 1 through 5 is structurally sound, resilient, highly performant, memory-safe, and 100% backward-compatible with the native Android client. All software resilience and architectural goals have been met with rigorous automated test coverage.
-- **Scientific Limitation Notice:** Tide predictions are generated via astronomical semi-diurnal harmonic calculations ($M_2/S_2$ cycles and calibrated lunitidal intervals) based on published hydrographic reference parameters for 5 Moroccan coastal reference ports. **These are theoretical astronomical calculations, not empirical real-time observations or hydrographically certified navigation tables.** No live telemetry tide gauge network exists in the repository. The engine is scientifically approximate and suitable for recreational angling planning, but must not be used for primary navigation or cliff edge safety.
+- **Scientific Limitation Notice:** Tide predictions are generated via astronomical semi-diurnal harmonic calculations ($M_2/S_2$ cycles and static theoretical lunitidal intervals) based on published hydrographic reference parameters for 5 Moroccan coastal reference ports. **These are theoretical astronomical calculations, not empirical real-time observations or hydrographically certified navigation tables, and they are not empirically calibrated.** No live telemetry tide gauge network exists in the repository. The engine is scientifically approximate and suitable for recreational angling planning, but must not be used for primary navigation or cliff edge safety.
 - **Findings Summary:**
   - **P0 Deficiencies:** 0
   - **P1 Deficiencies:** 0 (Resolved: default provider ID alignment in `getTidesCacheKey` and explicit scientific disclaimer clarification in `MoroccanHarmonicTideProvider`).
@@ -54,7 +54,7 @@
 | **Circuit Breaker** | Architecture §6.1 | `src/services/marine/resilience/circuitBreaker.ts` | `tests/marineCircuitBreaker.test.ts` | CLOSED -> OPEN (3 failures), 30s cooldown, HALF_OPEN probe | **PASS** |
 | **Failure Classifier** | Roadmap Phase 4 | `src/services/marine/resilience/failureClassifier.ts` | `tests/marineCircuitBreaker.test.ts` | 429/5xx/timeout trip circuit; 400 validation does not trip | **PASS** |
 | **Provider Isolation** | Architecture §6.1 | `src/services/marineService.ts` | `tests/marineResilienceIntegration.test.ts` | Open-Meteo outage does not affect tide engine or fallbacks | **PASS** |
-| **Moroccan Reference Ports**| Architecture §5.2 | `src/services/marine/tides/moroccanTideStations.ts`| `tests/marineTides.test.ts` | Tanger, Casablanca, Essaouira, Agadir, Dakhla calibrated | **PASS** |
+| **Moroccan Reference Ports**| Architecture §5.2 | `src/services/marine/tides/moroccanTideStations.ts`| `tests/marineTides.test.ts` | Tanger, Casablanca, Essaouira, Agadir, Dakhla static theoretical reference | **PASS** |
 | **Harmonic Tide Engine** | Roadmap Phase 5 | `src/services/marine/tides/harmonicTideProvider.ts` | `tests/marineTides.test.ts` | Semi-diurnal (~12.42h), spring/neap synodic lunar modulation | **PASS** |
 | **Chronological Sequence** | Roadmap Phase 5 | `src/services/marine/tides/harmonicTideProvider.ts` | `tests/marineTides.test.ts` | Strictly increasing timestamps, alternating High/Low | **PASS** |
 | **Haversine Coverage** | Architecture §5.2 | `src/services/marine/tides/moroccanTideStations.ts`| `tests/marineTides.test.ts` | 250 km radius check; fallback for non-covered coordinates | **PASS** |
@@ -74,7 +74,7 @@
 
 ### E. Data Quality and Provenance Review
 
-- **Strict Tier Propagation:** All responses carry an explicit `DataProvenance` structure containing `provider`, `retrievedAt`, `sourceGeneratedAt`, `forecastHorizonHours`, `quality`, `status`, `coordinates`, `units`, `isSimulatedFallback`, and `confidenceScore`.
+- **Strict Tier Propagation:** All responses carry an explicit `DataProvenance` structure containing `provider`, `retrievedAt`, `sourceGeneratedAt`, `forecastHorizonHours`, `quality`, `status`, `coordinates`, `units`, `isSimulatedFallback`, and optional `confidenceScore`. Theoretical harmonic tides omit `confidenceScore`; simulated tide uses `0.30`; Open-Meteo forecast uses a dynamic completeness-based score.
 - **Anti-Upgrading Verification:** The ranking order `observed (1) -> astronomical_forecast (2) -> numerical_forecast (3) -> estimated (4) -> simulated (5)` is verified. Combining multi-source data defaults to the lowest tier (`combineQualityTiers`).
 - **Measurement Integrity:** Missing data in upstream payloads throws typed `MarineProviderError` rather than fabricating synthetic zeros. Valid physical zeros (0.0m wave, 0 km/h wind) are preserved.
 - **Truth in Fallback:** When the external forecast provider is unavailable or circuit-tripped, `SimulatedMarineProvider` supplies fallback data explicitly tagged with `quality: 'simulated'`, `isSimulatedFallback: true`, and an unambiguous disclaimer.
@@ -108,7 +108,7 @@
 #### 8.1 Mathematical Model
 - **Semi-diurnal Period:** $\approx 12.4206$ hours ($M_2$ dominant semi-diurnal lunar component).
 - **Synodic Lunar Month:** $\approx 29.530588$ days, referenced to epoch `2000-01-06T18:14:00Z`.
-- **Spring/Neap Modulation:** Modulated using cosine phase function $f(\phi) = \frac{1 + \cos(4\pi \phi)}{2}$, scaling between calibrated neap and spring ranges.
+- **Spring/Neap Modulation:** Modulated using cosine phase function $f(\phi) = \frac{1 + \cos(4\pi \phi)}{2}$, scaling between theoretical neap and spring ranges.
 - **Lunitidal Delay:** Applied per station relative to daily lunar lag ($0.84$ hours/day).
 
 #### 8.2 Reference Stations Audit
@@ -122,8 +122,8 @@
 
 #### 8.3 Scientific Honesty & Limitations
 - **Determinism vs. Accuracy:** The engine is mathematically deterministic and physically reasonable for coastal tide regimes in Morocco. However, **no empirical tide gauge telemetry or hydrographic calibration coefficients ($M_2, S_2, K_1, O_1$ harmonic constituent phase angles) are bundled in the repository**.
-- **Confidence Rating:** Provenance confidence is set to `0.85`, representing high mathematical model consistency. The response carries an explicit disclaimer:
-  *"Astronomical harmonic tide forecast calculated from gravitational semi-diurnal harmonics calibrated to Moroccan reference port... Theoretical astronomical calculation; does not include meteorological storm surges, barometric anomalies, or real-time tide gauge telemetry."*
+- **Confidence Rating:** Theoretical harmonic tides do not expose `confidenceScore`; provenance states `isEmpiricallyCalibrated: false` and `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'`. The simulated tide fallback exposes `confidenceScore: 0.30`. The response disclaimer explicitly states the estimate is uncalibrated, lacks tide gauge telemetry, and assigns no scientific confidence score.
+  *"Theoretical astronomical tide estimate calculated from uncalibrated static reference harmonics... No scientific confidence score is assigned because these parameters lack verified live tide gauge telemetry, empirical calibration, meteorological storm surges, and barometric anomalies."*
 - **Event Integrity:** Verified 4 events per day, strictly alternating `Low -> High -> Low -> High` with strictly increasing UTC ISO 8601 timestamps. Date boundaries and midnight rollover operate cleanly without invalid hours.
 
 ---
@@ -231,7 +231,7 @@ If a critical issue occurs in production:
 | Provenance & quality preserved | **PASS** | 5 quality tiers enforced end-to-end; no silent upgrading. |
 | Bounded cache & memory safety | **PASS** | Max 500 entries, LRU eviction, structured cloning, in-flight cleanup. |
 | Circuit breaker resilience | **PASS** | CLOSED/OPEN/HALF_OPEN transitions and fast fallback verified. |
-| Scientific tidal validation | **PASS** | Calibrated reference ports, semi-diurnal cycles, honest disclaimers. |
+| Scientific tidal validation | **PASS** | Static theoretical reference ports, semi-diurnal cycles, honest disclaimers. |
 | Android API compatibility | **PASS** | 100% backward compatibility on forecast, tides, and fishing score. |
 | Security hardening intact | **PASS** | HS256 JWT, CORS mobile support, rate limiting, and 500 error sanitization. |
 | Test suite execution | **PASS** | 104/104 tests passed across 12 suites. |

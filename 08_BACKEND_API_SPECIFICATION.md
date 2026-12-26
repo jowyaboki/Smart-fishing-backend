@@ -5,7 +5,7 @@
 - `GET /api/v1/marine/tides`
 
 ## Fishing
-- `GET /api/v1/fishing/score`
+- `POST /api/v1/fishing/score`
 - `POST /api/v1/journal/sessions`
 
 ## AI

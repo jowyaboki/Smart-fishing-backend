@@ -8,6 +8,8 @@
 - Zero new external runtime dependencies (native Node 20+ and TypeScript standard patterns).
 - Test-driven validation with hermetic mocks before touching live traffic.
 
+> **T0 correction (2026-12-26):** This is a planning blueprint, not a current-behavior report. The roadmap's "calibrated stations" and `confidenceScore: 0.85` are not implemented by the current code. `MoroccanHarmonicTideProvider` uses static theoretical reference parameters, sets `isEmpiricallyCalibrated: false`, and omits `confidenceScore`; `SimulatedTideProvider` uses `0.30`. Phase 3's stale-while-revalidate and Phase 4/5's 60 km inland rejection are also not implemented; current tide fallback is a 250 km nearest-station simulated fallback, and marine routes do not reject inland coordinates by distance. Treat these requirements as aspirational or historical, not current behavior.
+
 ---
 
 ## 1. Roadmap Overview & Phasing Strategy
@@ -117,10 +119,10 @@ The implementation is partitioned into six sequentially decoupled phases. Each p
   2. Implement `MarineCache` class:
      - Bounded in-memory store (max 500 keys, LRU eviction) to eliminate Node.js heap leak risks.
      - Tiered TTL support:
-       - Numerical forecast: 30 minutes fresh, 6 hours stale.
-       - Astronomical tides: 12 hours fresh, 48 hours stale.
+       - Numerical forecast: 30 minutes fresh; no stale tier.
+       - Astronomical tides: 12 hours fresh; no stale tier.
        - Simulated fallback: **60 seconds maximum**.
-     - Support Stale-While-Revalidate: retrieve stale data tagged with `isStale: true` when upstream fails.
+      - Optional future work: support Stale-While-Revalidate by retrieving stale data tagged with `isStale: true` when upstream fails. Current code does not implement this; expired cache entries are not served.
 - **Dependencies:** Phase 1.
 - **Acceptance Criteria:**
   - Unit tests verify circuit transitions from CLOSED -> OPEN after 3 failures.
@@ -140,7 +142,7 @@ The implementation is partitioned into six sequentially decoupled phases. Each p
   - Create: `src/services/marine/tides/simulatedTideProvider.ts`
   - Create: `src/services/marine/tides/solunarCalculator.ts`
 - **Detailed Tasks:**
-  1. Define calibrated Moroccan reference tidal stations (`moroccanTideStations.ts`):
+  1. Define static theoretical Moroccan reference tidal stations (`moroccanTideStations.ts`):
      - Casablanca (Atlantic Central)
      - Tanger Med (Strait of Gibraltar)
      - Essaouira (Atlantic South-Central)
@@ -148,12 +150,12 @@ The implementation is partitioned into six sequentially decoupled phases. Each p
      - Dakhla (Sahara Atlantic)
   2. Implement `HarmonicTideProvider` implementing `ITidePredictionProvider`:
      - Select nearest reference port by haversine distance.
-     - Compute astronomical semi-diurnal tidal curves based on lunar hour angle and calibrated local lunitidal intervals.
+     - Compute astronomical semi-diurnal tidal curves based on lunar hour angle and static theoretical lunitidal intervals.
      - Generate realistic 4 daily tide events (Low/High/Low/High) with local amplitude variations.
-     - Tag output with `quality: 'astronomical_forecast'`, `stationId`, and `confidenceScore: 0.85`.
+     - Tag output with `quality: 'astronomical_forecast'`, `stationId`, `isEmpiricallyCalibrated: false`, `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'`; do not add `confidenceScore` for theoretical tides.
   3. Extract and refine `SolunarCalculator`:
      - Astronomical lunar phase, illumination percentage, and solunar fishing ratings.
-  4. Implement `SimulatedTideProvider` for uncalibrated coordinates:
+  4. Implement `SimulatedTideProvider` for coordinates outside theoretical station coverage:
      - Tag with `quality: 'simulated'`, `isSimulatedFallback: true`, and warning disclaimer.
 - **Dependencies:** Phase 1.
 - **Acceptance Criteria:**
@@ -173,10 +175,10 @@ The implementation is partitioned into six sequentially decoupled phases. Each p
 - **Detailed Tasks:**
   1. Refactor `MarineService` to delegate to:
      - `OpenMeteoProvider` wrapped by `CircuitBreaker`.
-     - `MarineCache` with Stale-While-Revalidate and fallback cascade.
+     - `MarineCache` with tier TTLs and fallback cascade; stale-while-revalidate is not implemented in current code.
      - `HarmonicTideProvider` and `SolunarCalculator`.
   2. Implement coastal bounding-box check:
-     - Detect coordinates deep inland (> 60 km from coast).
+     - Detect coordinates deep inland (> 60 km from coast): **not implemented** in current code; no coastal bbox or inland-distance rejection.
      - Return appropriate validation error or clear coastal indication.
   3. Ensure all return signatures match `MarineForecastResponse` and `TidePredictionResponse`.
   4. Ensure existing query schema in `marineRoutes.ts` (`forecastQuerySchema`, `tidesQuerySchema`) remains completely compatible.
@@ -232,5 +234,5 @@ The implementation is partitioned into six sequentially decoupled phases. Each p
 | :--- | :--- | :--- | :--- |
 | **Android Contract Regression** | Client app crashes on response parsing if field names change. | Additive-only schema design. Contract validation tests mirroring Android DTO types. | Revert `src/services/marineService.ts` to legacy static response mapper. |
 | **Circuit Breaker False Positives** | Circuit trips on minor network blips and serves fallback prematurely. | Minimum 3 consecutive failures required. Independent timeouts (3500ms) with retry. | Increase failure threshold or disable circuit via feature flag. |
-| **Memory Leak in Cache** | Bounded cache grows uncontrollably under high unique coordinate load. | Strict LRU eviction capped at 1,000 entries. Periodic pruning of expired keys. | Flush cache map or reduce max entries. |
+| **Memory Leak in Cache** | Bounded cache grows uncontrollably under high unique coordinate load. | Strict LRU eviction capped at 500 entries. Flush cache map or reduce max entries. | Flush cache map or reduce max entries. |
 | **Performance Overhead of Harmonic Math** | High CPU utilization calculating trigonometric constituents. | Pre-calculated daily tidal event tables cached for 12 hours per spot. | Serve pre-computed station lookup tables. |
