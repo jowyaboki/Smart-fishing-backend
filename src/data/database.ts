@@ -751,10 +751,7 @@ function createHydrographicStationInvariantTriggersV2(db: DatabaseType): void {
 function buildUtcIsoSqlCheck(jsonTextExpr: string): string {
   return `(
     typeof(${jsonTextExpr}) = 'text'
-    AND (
-      ${jsonTextExpr} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z'
-      OR ${jsonTextExpr} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
-    )
+    AND ${jsonTextExpr} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
     AND coalesce(strftime('%Y-%m-%dT%H:%M:%S', substr(${jsonTextExpr}, 1, 19)) = substr(${jsonTextExpr}, 1, 19), 0) = 1
   )`;
 }
@@ -1285,23 +1282,19 @@ function applyJournalTimestampMigrationV5(db: DatabaseType): void {
   const buildJournalTrigger = (tableName: string, operation: 'INSERT' | 'UPDATE'): string => {
     const statements = JOURNAL_TIMESTAMP_TARGETS.filter((t) => t.tableName === tableName).map((target) => {
       const nullableGuard = target.nullable ? `NEW.${target.column} IS NULL OR ` : '';
-      const ambiguityGuard =
-        operation === 'UPDATE'
-          ? `
-        OR EXISTS (
-          SELECT 1
-          FROM journal_timestamp_ambiguities a
-          WHERE a.table_name = '${tableName}'
-            AND a.row_id = NEW.id
-            AND a.field = '${target.column}'
-            AND a.original_value = OLD.${target.column}
-        )`
-          : '';
+      const isUpdate = operation === 'UPDATE';
+      const unchangedGuard = isUpdate ? `NEW.${target.column} = OLD.${target.column} OR ` : '';
+      const resolveAmbiguity = isUpdate
+        ? `
+      DELETE FROM journal_timestamp_ambiguities
+      WHERE table_name = '${tableName}' AND row_id = NEW.id AND field = '${target.column}'
+        AND ${buildUtcIsoSqlCheck(`NEW.${target.column}`)};`
+        : '';
       return `
       SELECT CASE
-        WHEN NOT (${nullableGuard}${buildUtcIsoSqlCheck(`NEW.${target.column}`)}${ambiguityGuard})
+        WHEN NOT (${nullableGuard}${unchangedGuard}${buildUtcIsoSqlCheck(`NEW.${target.column}`)})
         THEN RAISE(ABORT, '${tableName}.${target.column} must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
-      END;`;
+      END;${resolveAmbiguity}`;
     });
 
     const triggerName = `trg_${tableName}_utc_timestamps_${operation.toLowerCase()}`;

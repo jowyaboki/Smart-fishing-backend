@@ -1207,3 +1207,215 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     ).toEqual({ id: 'batch-v3-to-v2', imported_count: 1 });
   });
 });
+
+describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
+  function createAmbiguousV5Db(): DatabaseType {
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 4)); // V4 state with naive timestamps
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+    ).run('u-amb', 'amb@example.com', 'hash', 'Amb', '2026-01-01T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, end_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      's-amb',
+      'u-amb',
+      'Old Session',
+      'Spot',
+      33.5,
+      -7.6,
+      '2026-12-18T14:00:00',
+      null,
+      '2026-01-01T00:00:00.000Z'
+    );
+    db.prepare(
+      `INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run('c-amb', 's-amb', 'u-amb', 'Sargo', '2026-12-18T14:00:00', '2026-01-01T00:00:00.000Z');
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // apply V5: ambiguous values quarantined
+    expect(getSchemaVersion(db)).toBe(5);
+    return db;
+  }
+
+  it('keeps ambiguous historical values and records them in journal_timestamp_ambiguities after V5', () => {
+    const db = createAmbiguousV5Db();
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-amb').start_time).toBe(
+      '2026-12-18T14:00:00'
+    );
+    expect(db.prepare(`SELECT caught_at FROM catch_records WHERE id = ?`).get('c-amb').caught_at).toBe(
+      '2026-12-18T14:00:00'
+    );
+    const ambiguities = db.prepare(`SELECT * FROM journal_timestamp_ambiguities`).all() as any[];
+    expect(ambiguities).toHaveLength(2);
+    expect(
+      ambiguities.find((a) => a.table_name === 'fishing_sessions' && a.field === 'start_time')
+    ).toMatchObject({ reason: 'not_absolute_instant' });
+  });
+
+  it('allows non-temporal field update on ambiguous historical session', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET title = ? WHERE id = ?`).run('Renamed', 's-amb')
+    ).not.toThrow();
+    expect(db.prepare(`SELECT title FROM fishing_sessions WHERE id = ?`).get('s-amb').title).toBe('Renamed');
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-amb').start_time).toBe(
+      '2026-12-18T14:00:00'
+    );
+    const nSession = db
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('fishing_sessions', 's-amb', 'start_time') as { n: number };
+    expect(nSession.n).toBe(1);
+  });
+
+  it('allows non-temporal field update on ambiguous historical catch', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db.prepare(`UPDATE catch_records SET species_name = ? WHERE id = ?`).run('Renamed', 'c-amb')
+    ).not.toThrow();
+    expect(db.prepare(`SELECT caught_at FROM catch_records WHERE id = ?`).get('c-amb').caught_at).toBe(
+      '2026-12-18T14:00:00'
+    );
+    const nCatch = db
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('catch_records', 'c-amb', 'caught_at') as { n: number };
+    expect(nCatch.n).toBe(1);
+  });
+
+  it('rejects changing an ambiguous timestamp to an invalid value and conserves the audit entry', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run('not-a-date', 's-amb')
+    ).toThrow();
+    expect(() =>
+      db.prepare(`UPDATE catch_records SET caught_at = ? WHERE id = ?`).run('2026-02-30T06:00:00.000Z', 'c-amb')
+    ).toThrow();
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-amb').start_time).toBe(
+      '2026-12-18T14:00:00'
+    );
+    const nAll = db
+      .prepare('SELECT COUNT(*) as n FROM journal_timestamp_ambiguities')
+      .get() as { n: number };
+    expect(nAll.n).toBe(2);
+  });
+
+  it('accepts changing an ambiguous timestamp to valid UTC-Z and resolves its audit entry', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(
+        '2026-12-18T14:00:00.000Z',
+        's-amb'
+      )
+    ).not.toThrow();
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-amb').start_time).toBe(
+      '2026-12-18T14:00:00.000Z'
+    );
+    const nResolved = db
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('fishing_sessions', 's-amb', 'start_time') as { n: number };
+    expect(nResolved.n).toBe(0);
+    const nCatchRemaining = db
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('catch_records', 'c-amb', 'caught_at') as { n: number };
+    expect(nCatchRemaining.n).toBe(1);
+  });
+
+  it('rejects direct SQLite INSERT without millisecond precision (UTC strict guard)', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run('s-new', 'u-amb', 'New', 'Sp', 33.5, -7.6, '2026-12-18T14:00:00Z', '2026-01-01T00:00:00.000Z')
+    ).toThrow();
+  });
+
+  it('rejects direct SQLite UPDATE without millisecond precision (UTC strict guard)', () => {
+    const db = createAmbiguousV5Db();
+    db.prepare(
+      `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      's-valid',
+      'u-amb',
+      'Valid',
+      'Sp',
+      33.5,
+      -7.6,
+      '2026-12-18T14:00:00.000Z',
+      '2026-01-01T00:00:00.000Z'
+    );
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run('2026-12-18T14:00:00Z', 's-valid')
+    ).toThrow();
+  });
+
+  it('accepts direct SQLite INSERT and UPDATE with valid millisecond precision', () => {
+    const db = createAmbiguousV5Db();
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run('s-new', 'u-amb', 'New', 'Sp', 33.5, -7.6, '2026-12-18T14:00:00.000Z', '2026-01-01T00:00:00.000Z')
+    ).not.toThrow();
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(
+        '2026-12-18T15:00:00.000Z',
+        's-new'
+      )
+    ).not.toThrow();
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-new').start_time).toBe(
+      '2026-12-18T15:00:00.000Z'
+    );
+  });
+
+  it('preserves UTC strict guards and ambiguity entries after close/reopen', () => {
+    const { dir, dbPath } = createTempDbPath();
+    const db = new Database(dbPath);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 4)); // V4
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+    ).run('u-amb', 'amb@example.com', 'hash', 'Amb', '2026-01-01T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, end_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      's-amb',
+      'u-amb',
+      'Old',
+      'Sp',
+      33.5,
+      -7.6,
+      '2026-12-18T14:00:00',
+      null,
+      '2026-01-01T00:00:00.000Z'
+    );
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // V5
+    db.close();
+
+    const reopened = new Database(dbPath);
+    reopened.pragma('foreign_keys = ON');
+    expect(getSchemaVersion(reopened)).toBe(5);
+    const nPersist = reopened
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('fishing_sessions', 's-amb', 'start_time') as { n: number };
+    expect(nPersist.n).toBe(1);
+    expect(() =>
+      reopened.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run('not-a-date', 's-amb')
+    ).toThrow();
+    expect(() =>
+      reopened.prepare(`UPDATE fishing_sessions SET title = ? WHERE id = ?`).run('Renamed', 's-amb')
+    ).not.toThrow();
+    reopened.close();
+  });
+});

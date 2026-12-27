@@ -1111,7 +1111,7 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
         benchmarkCertificateId: 'BM-CERT-ANP-2026-0042',
         surveyReference: 'SURV-ATLANTIC-SHOM-2026',
         verificationAuthority: 'Agence Nationale des Ports (ANP)',
-        verificationDateUtc: '2026-05-15T00:00:00Z',
+        verificationDateUtc: '2026-05-15T00:00:00.000Z',
         verificationDocumentReference: 'DOC-ANP-HYDRO-ZH-042',
       };
 
@@ -1211,7 +1211,7 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
         benchmarkCertificateId: 'BM-CERT-ANP-2026-0042',
         surveyReference: 'SURV-ATLANTIC-SHOM-2026',
         verificationAuthority: 'ANP',
-        verificationDateUtc: '2026-05-15T00:00:00Z',
+        verificationDateUtc: '2026-05-15T00:00:00.000Z',
         verificationDocumentReference: 'DOC-ANP-HYDRO-ZH-042',
       };
 
@@ -1269,7 +1269,7 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
         benchmarkCertificateId: 'BM-CERT-ANP-2026-0042',
         surveyReference: 'SURV-ATLANTIC-SHOM-2026',
         verificationAuthority: 'ANP',
-        verificationDateUtc: '2026-05-15T00:00:00Z',
+        verificationDateUtc: '2026-05-15T00:00:00.000Z',
         verificationDocumentReference: 'DOC-ANP-HYDRO-ZH-042',
       };
 

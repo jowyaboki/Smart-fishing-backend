@@ -562,7 +562,7 @@ describe('SF-P2.13-T13-T3-1 — Caractérisation, optimisation bornée et équiv
         benchmarkCertificateId: 'BM-CERT-T31-01',
         surveyReference: 'SURV-T31',
         verificationAuthority: 'ANP',
-        verificationDateUtc: '2026-05-15T00:00:00Z',
+        verificationDateUtc: '2026-05-15T00:00:00.000Z',
         verificationDocumentReference: 'DOC-T31',
       };
       const station = repo.getStation('casablanca-port')!;
