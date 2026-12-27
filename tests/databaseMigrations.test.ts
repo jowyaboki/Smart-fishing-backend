@@ -1063,7 +1063,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     };
 
     const before = snapshotSchema();
-    expect(before.version).toBe(4);
+    expect(before.version).toBe(5);
     for (const col of expectedV3Columns) {
       expect(before.cols).toContain(col);
     }
@@ -1083,11 +1083,11 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     }
 
     expect(caught).toBeInstanceOf(DatabaseMigrationError);
-    expect((caught as DatabaseMigrationError).currentVersion).toBe(4);
+    expect((caught as DatabaseMigrationError).currentVersion).toBe(5);
     expect((caught as DatabaseMigrationError).targetVersion).toBe(1);
 
     const after = snapshotSchema();
-    expect(after.version).toBe(4);
+    expect(after.version).toBe(5);
     for (const col of expectedV3Columns) {
       expect(after.cols).toContain(col);
     }
@@ -1187,9 +1187,9 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     });
 
     const summary = rollbackDatabaseMigrations(db, 2);
-    expect(summary.previousVersion).toBe(4);
+    expect(summary.previousVersion).toBe(5);
     expect(summary.currentVersion).toBe(2);
-    expect(summary.revertedVersions).toEqual([4, 3]);
+    expect(summary.revertedVersions).toEqual([5, 4, 3]);
     expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
     expect(summary.restoresData).toBe(false);
     expect(summary.warnings).toHaveLength(2);

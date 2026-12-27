@@ -4,6 +4,7 @@ import { config } from '../config';
 import { SEED_KNOTS, SEED_SPECIES } from './seedData';
 import { isValidBenchmarkProof } from '../domain/tideValidationModels';
 import { isPlainObject } from '../utils/persistedJson';
+import { nowUtcIso, parseInstantUtc, isStorageUtcIso } from '../utils/temporal';
 
 const PROJECT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 const DEFAULT_REAL_DATABASE_FILENAME = 'smart_fishing.db';
@@ -138,7 +139,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -1138,6 +1139,231 @@ function rollbackAuthLifecycleMigrationV4(db: DatabaseType): void {
   `);
 }
 
+interface JournalTimestampTarget {
+  tableName: 'fishing_sessions' | 'catch_records';
+  column: 'start_time' | 'end_time' | 'caught_at' | 'created_at';
+  nullable: boolean;
+}
+
+interface MetadataTimestampTarget {
+  tableName: 'hydrographic_stations' | 'ingestion_batches' | 'hydrographic_observations' | 'tide_validation_runs';
+  column: 'created_at' | 'updated_at';
+}
+
+const JOURNAL_TIMESTAMP_TARGETS: readonly JournalTimestampTarget[] = [
+  { tableName: 'fishing_sessions', column: 'start_time', nullable: false },
+  { tableName: 'fishing_sessions', column: 'end_time', nullable: true },
+  { tableName: 'fishing_sessions', column: 'created_at', nullable: false },
+  { tableName: 'catch_records', column: 'caught_at', nullable: false },
+  { tableName: 'catch_records', column: 'created_at', nullable: false },
+];
+
+const METADATA_TIMESTAMP_TARGETS: readonly MetadataTimestampTarget[] = [
+  { tableName: 'hydrographic_stations', column: 'created_at' },
+  { tableName: 'hydrographic_stations', column: 'updated_at' },
+  { tableName: 'ingestion_batches', column: 'created_at' },
+  { tableName: 'hydrographic_observations', column: 'created_at' },
+  { tableName: 'tide_validation_runs', column: 'created_at' },
+];
+
+const SQLITE_CURRENT_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/;
+
+function normalizeSqliteCurrentTimestamp(value: string): string | null {
+  if (!SQLITE_CURRENT_TIMESTAMP_REGEX.test(value)) return null;
+  return parseInstantUtc(`${value.replace(' ', 'T')}Z`)?.iso ?? null;
+}
+
+function applyJournalTimestampMigrationV5(db: DatabaseType): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS journal_timestamp_normalization (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      row_id TEXT NOT NULL,
+      field TEXT NOT NULL,
+      original_value TEXT NOT NULL,
+      normalized_value TEXT NOT NULL,
+      normalized_at TEXT NOT NULL,
+      UNIQUE (table_name, row_id, field)
+    );
+
+    CREATE TABLE IF NOT EXISTS journal_timestamp_ambiguities (
+      table_name TEXT NOT NULL,
+      row_id TEXT NOT NULL,
+      field TEXT NOT NULL,
+      original_value TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      detected_at TEXT NOT NULL,
+      PRIMARY KEY (table_name, row_id, field)
+    );
+  `);
+
+  const insertMapping = db.prepare(`
+    INSERT INTO journal_timestamp_normalization (
+      table_name, row_id, field, original_value, normalized_value, normalized_at
+    ) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(table_name, row_id, field) DO UPDATE SET
+      original_value = excluded.original_value,
+      normalized_value = excluded.normalized_value,
+      normalized_at = excluded.normalized_at
+  `);
+
+  const insertAmbiguity = db.prepare(`
+    INSERT INTO journal_timestamp_ambiguities (
+      table_name, row_id, field, original_value, reason, detected_at
+    ) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(table_name, row_id, field) DO UPDATE SET
+      original_value = excluded.original_value,
+      reason = excluded.reason,
+      detected_at = excluded.detected_at
+  `);
+
+  const updateStatements = new Map<string, any>();
+  const getUpdateStatement = (tableName: string, column: string): any => {
+    const key = `${tableName}.${column}`;
+    const existing = updateStatements.get(key);
+    if (existing) return existing;
+    const statement = db.prepare(
+      `UPDATE ${tableName} SET ${column} = ? WHERE id = ? AND ${column} = ?`
+    );
+    updateStatements.set(key, statement);
+    return statement;
+  };
+
+  const normalizedAt = nowUtcIso();
+
+  const normalizeValue = (
+    tableName: string,
+    rowId: string,
+    column: string,
+    value: unknown
+  ): void => {
+    if (value === null || value === undefined) return;
+    if (typeof value !== 'string') {
+      insertAmbiguity.run(tableName, rowId, column, String(value), 'not_text', normalizedAt);
+      return;
+    }
+
+    if (tableName === 'fishing_sessions' || tableName === 'catch_records') {
+      const parsed = parseInstantUtc(value);
+      if (!parsed) {
+        insertAmbiguity.run(tableName, rowId, column, value, 'not_absolute_instant', normalizedAt);
+        return;
+      }
+      if (parsed.iso === value) return;
+
+      getUpdateStatement(tableName, column).run(parsed.iso, rowId, value);
+      insertMapping.run(tableName, rowId, column, value, parsed.iso, normalizedAt);
+      return;
+    }
+
+    if (isStorageUtcIso(value)) return;
+    const normalized = normalizeSqliteCurrentTimestamp(value);
+    if (!normalized || normalized === value) return;
+
+    getUpdateStatement(tableName, column).run(normalized, rowId, value);
+    insertMapping.run(tableName, rowId, column, value, normalized, normalizedAt);
+  };
+
+  for (const target of JOURNAL_TIMESTAMP_TARGETS) {
+    const rows = db
+      .prepare(`SELECT id, ${target.column} AS value FROM ${target.tableName}`)
+      .all() as Array<{ id: string; value: string | null }>;
+    for (const row of rows) {
+      normalizeValue(target.tableName, row.id, target.column, row.value);
+    }
+  }
+
+  for (const target of METADATA_TIMESTAMP_TARGETS) {
+    const rows = db
+      .prepare(`SELECT id, ${target.column} AS value FROM ${target.tableName}`)
+      .all() as Array<{ id: string; value: string | null }>;
+    for (const row of rows) {
+      normalizeValue(target.tableName, row.id, target.column, row.value);
+    }
+  }
+
+  const buildJournalTrigger = (tableName: string, operation: 'INSERT' | 'UPDATE'): string => {
+    const statements = JOURNAL_TIMESTAMP_TARGETS.filter((t) => t.tableName === tableName).map((target) => {
+      const nullableGuard = target.nullable ? `NEW.${target.column} IS NULL OR ` : '';
+      const ambiguityGuard =
+        operation === 'UPDATE'
+          ? `
+        OR EXISTS (
+          SELECT 1
+          FROM journal_timestamp_ambiguities a
+          WHERE a.table_name = '${tableName}'
+            AND a.row_id = NEW.id
+            AND a.field = '${target.column}'
+            AND a.original_value = OLD.${target.column}
+        )`
+          : '';
+      return `
+      SELECT CASE
+        WHEN NOT (${nullableGuard}${buildUtcIsoSqlCheck(`NEW.${target.column}`)}${ambiguityGuard})
+        THEN RAISE(ABORT, '${tableName}.${target.column} must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;`;
+    });
+
+    const triggerName = `trg_${tableName}_utc_timestamps_${operation.toLowerCase()}`;
+    return `
+    DROP TRIGGER IF EXISTS ${triggerName};
+    CREATE TRIGGER ${triggerName}
+    BEFORE ${operation} ON ${tableName}
+    FOR EACH ROW
+    BEGIN${statements.join('\n')}
+    END;`;
+  };
+
+  db.exec(`
+    ${buildJournalTrigger('fishing_sessions', 'INSERT')}
+    ${buildJournalTrigger('fishing_sessions', 'UPDATE')}
+    ${buildJournalTrigger('catch_records', 'INSERT')}
+    ${buildJournalTrigger('catch_records', 'UPDATE')}
+  `);
+}
+
+function rollbackJournalTimestampMigrationV5(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_fishing_sessions_utc_timestamps_insert;
+    DROP TRIGGER IF EXISTS trg_fishing_sessions_utc_timestamps_update;
+    DROP TRIGGER IF EXISTS trg_catch_records_utc_timestamps_insert;
+    DROP TRIGGER IF EXISTS trg_catch_records_utc_timestamps_update;
+  `);
+
+  const restoreStatements = new Map<string, any>();
+  for (const target of [...JOURNAL_TIMESTAMP_TARGETS, ...METADATA_TIMESTAMP_TARGETS]) {
+    restoreStatements.set(
+      `${target.tableName}.${target.column}`,
+      db.prepare(
+        `UPDATE ${target.tableName} SET ${target.column} = ? WHERE id = ? AND ${target.column} = ?`
+      )
+    );
+  }
+
+  const mappings = db
+    .prepare(
+      'SELECT table_name, row_id, field, original_value, normalized_value FROM journal_timestamp_normalization'
+    )
+    .all() as Array<{
+    table_name: string;
+    row_id: string;
+    field: string;
+    original_value: string;
+    normalized_value: string;
+  }>;
+
+  for (const mapping of mappings) {
+    const statement = restoreStatements.get(`${mapping.table_name}.${mapping.field}`);
+    if (!statement) continue;
+    statement.run(mapping.original_value, mapping.row_id, mapping.normalized_value);
+  }
+
+  db.exec(`
+    DROP TABLE IF EXISTS journal_timestamp_normalization;
+    DROP TABLE IF EXISTS journal_timestamp_ambiguities;
+  `);
+}
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
     version: 1,
@@ -1172,6 +1398,15 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     rollbackWarning:
       'Migration V4 rollback is SCHEMA_ONLY: auth_sessions and auth_refresh_token_history are dropped and users.role is removed. ' +
       'Revocation state and refresh token history are intentionally NOT restored; user accounts and application data are preserved.',
+  },
+  {
+    version: 5,
+    name: 'journal_utc_normalization_and_triggers',
+    up: applyJournalTimestampMigrationV5,
+    down: rollbackJournalTimestampMigrationV5,
+    rollbackMode: 'FULL_DATA_AND_SCHEMA',
+    rollbackWarning:
+      'Migration V5 rollback restores journal and metadata timestamp values recorded in journal_timestamp_normalization, removes the UTC triggers, and drops the normalization/ambiguity audit tables. Rows quarantined in journal_timestamp_ambiguities are not modified by V5 and therefore have nothing to restore.',
   },
 ];
 

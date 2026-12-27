@@ -2,9 +2,8 @@ import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { JournalService } from '../services/journalService';
 import { authMiddleware, AuthenticatedRequest } from '../middlewares/authMiddleware';
-import { validateBody } from '../middlewares/validationMiddleware';
-
-import { isValidCalendarUtcIso } from '../services/hydrographic/validationStatistics';
+import { validateBody, validateQuery } from '../middlewares/validationMiddleware';
+import { parseInstantUtc } from '../utils/temporal';
 
 const router = Router();
 
@@ -23,27 +22,6 @@ const MAX_CATCH_LENGTH_CM = 1000;
 const MAX_DEPTH_METERS = 11000;
 
 const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/;
-const ISO_8601_WITH_TZ_REGEX =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
-
-function isValidIsoTimestamp(value: string): boolean {
-  const match = ISO_8601_WITH_TZ_REGEX.exec(value);
-  if (!match) return false;
-
-  if (match[8] === 'Z') {
-    return isValidCalendarUtcIso(value);
-  }
-
-  const offsetHours = parseInt(match[10], 10);
-  const offsetMinutes = parseInt(match[11], 10);
-  if (offsetHours > 23 || offsetMinutes > 59) {
-    return false;
-  }
-
-  const fractional = match[7] ? `.${match[7]}` : '';
-  const baseUtc = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${fractional}Z`;
-  return isValidCalendarUtcIso(baseUtc);
-}
 
 function isSafeHttpPhotoUrl(value: string): boolean {
   if (value.length === 0 || value.length > MAX_PHOTO_URL_LENGTH) {
@@ -63,8 +41,8 @@ function isSafeHttpPhotoUrl(value: string): boolean {
   }
 }
 
-const isoTimestampSchema = z.string().refine(isValidIsoTimestamp, {
-  message: 'Timestamp must be a valid ISO 8601 date-time with timezone (e.g. 2026-12-18T06:30:00Z or +01:00)',
+const isoTimestampSchema = z.string().refine((value) => parseInstantUtc(value) !== null, {
+  message: 'Timestamp must be a valid ISO 8601 date-time with an explicit UTC offset or Z suffix (e.g. 2026-12-18T06:30:00Z or +01:00)',
 });
 
 const safePhotoUrlSchema = z.string().refine(isSafeHttpPhotoUrl, {
@@ -149,6 +127,52 @@ const createCatchSchema = z.object({
   photoUrl: safePhotoUrlSchema.optional(),
 });
 
+const journalPeriodQuerySchema = z
+  .object({
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    const fromParsed = parseInstantUtc(data.from);
+    const toParsed = parseInstantUtc(data.to);
+    if (fromParsed && toParsed && toParsed.epochMs <= fromParsed.epochMs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['to'],
+        message: 'to must be after from',
+      });
+    }
+  });
+
+const updateSessionSchema = z
+  .object({
+    startTime: isoTimestampSchema.optional(),
+    endTime: isoTimestampSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.startTime === undefined && data.endTime === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [],
+        message: 'Provide at least one of startTime or endTime',
+      });
+    }
+  });
+
+const updateCatchSchema = z
+  .object({
+    caughtAt: isoTimestampSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.caughtAt === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [],
+        message: 'Provide caughtAt',
+      });
+    }
+  });
+
 function getAuthenticatedUserId(req: AuthenticatedRequest, res: Response): string | null {
   const userId = req.user?.id;
   if (!userId || typeof userId !== 'string' || userId.trim() === '') {
@@ -170,12 +194,13 @@ router.post('/sessions', validateBody(createSessionSchema), (req: AuthenticatedR
   }
 });
 
-router.get('/sessions', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+router.get('/sessions', validateQuery(journalPeriodQuerySchema), (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
     const userId = getAuthenticatedUserId(req, res);
     if (!userId) return;
 
-    const sessions = JournalService.getSessions(userId);
+    const { from, to } = req.query as { from?: string; to?: string };
+    const sessions = JournalService.getSessions(userId, { fromIso: from, toIso: to });
     res.json({ sessions });
   } catch (err) {
     next(err);
@@ -214,13 +239,55 @@ router.post('/catches', validateBody(createCatchSchema), (req: AuthenticatedRequ
   }
 });
 
-router.get('/catches', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+router.get('/catches', validateQuery(journalPeriodQuerySchema), (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
     const userId = getAuthenticatedUserId(req, res);
     if (!userId) return;
 
-    const catches = JournalService.getCatches(userId);
+    const { from, to } = req.query as { from?: string; to?: string };
+    const catches = JournalService.getCatches(userId, { fromIso: from, toIso: to });
     res.json({ catches });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/sessions/:id', validateBody(updateSessionSchema), (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  try {
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+
+    const session = JournalService.updateSession(userId, req.params.id, {
+      startTime: req.body.startTime,
+      endTime: req.body.endTime,
+    });
+    if (!session) {
+      res.status(404).json({ error: 'Fishing session not found' });
+      return;
+    }
+    res.json(session);
+  } catch (err: any) {
+    if (err instanceof Error && err.message === 'endTime must not be earlier than startTime') {
+      res.status(400).json({ error: 'Validation failed', details: [{ field: 'endTime', message: err.message }] });
+      return;
+    }
+    next(err);
+  }
+});
+
+router.patch('/catches/:id', validateBody(updateCatchSchema), (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  try {
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+
+    const catchRecord = JournalService.updateCatch(userId, req.params.id, {
+      caughtAt: req.body.caughtAt,
+    });
+    if (!catchRecord) {
+      res.status(404).json({ error: 'Catch record not found' });
+      return;
+    }
+    res.json(catchRecord);
   } catch (err) {
     next(err);
   }
