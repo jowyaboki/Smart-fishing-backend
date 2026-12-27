@@ -149,10 +149,10 @@ export class SessionService {
       }
 
       db.prepare(`
-        INSERT INTO auth_refresh_token_history (
-          refresh_token_hash, session_id, family_id, used_at, rotated_at
-        ) VALUES (?, ?, ?, ?, ?)
-      `).run(current.refresh_token_hash, current.id, current.family_id, rotatedAt, rotatedAt);
+        UPDATE auth_refresh_token_history
+        SET rotated_at = ?, used_at = ?
+        WHERE refresh_token_hash = ?
+      `).run(rotatedAt, rotatedAt, current.refresh_token_hash);
 
       return {
         status: 'rotated' as const,
