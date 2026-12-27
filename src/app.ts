@@ -16,6 +16,7 @@ import { requestIdMiddleware } from './middlewares/requestId';
 import { metricsMiddleware } from './middlewares/metricsMiddleware';
 import { metricsService } from './services/observability/metricsService';
 import { authMiddleware } from './middlewares/authMiddleware';
+import { requireRole } from './middlewares/roleMiddleware';
 
 // Define custom Morgan tokens for request correlation and query param sanitization
 morgan.token('id', (req: express.Request) => req.id || '-');
@@ -132,7 +133,7 @@ export function createApp(options?: CreateAppOptions): Express {
   });
 
   // Internal metrics snapshot endpoint - protected by authMiddleware to prevent unauthorized exposure
-  app.get('/metrics', authMiddleware, (_req, res) => {
+  app.get('/metrics', authMiddleware, requireRole('ADMIN'), (_req, res) => {
     const snapshot = metricsService.getMetricsSnapshot();
     res.status(200).json(snapshot);
   });

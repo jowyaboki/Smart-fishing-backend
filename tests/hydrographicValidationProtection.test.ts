@@ -23,6 +23,20 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
     return { userId: res.body.user.id, token: res.body.token };
   }
 
+  async function registerAdmin(tag: string): Promise<{ userId: string; token: string }> {
+    const email = `hydro-admin-${tag}-${Math.random().toString(36).slice(2)}@morocco.ma`;
+    const reg = await request(app).post('/api/v1/auth/register').send({
+      email,
+      password: 'strongAdmin123',
+      name: `Hydro Admin ${tag}`,
+    });
+    expect(reg.status).toBe(201);
+    db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(reg.body.user.id);
+    const login = await request(app).post('/api/v1/auth/login').send({ email, password: 'strongAdmin123' });
+    expect(login.status).toBe(200);
+    return { userId: reg.body.user.id, token: login.body.token };
+  }
+
   beforeEach(() => {
     db = new Database(':memory:');
     db.pragma('foreign_keys = ON');
@@ -92,7 +106,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
 
   describe('2. Authenticated execution & hydrographic invariants', () => {
     it('allows authenticated POST /validate with valid UTC bounds and preserves NOT_VERIFIED and isCalibrationEnabled=false', async () => {
-      const { token } = await registerUser('valid-exec');
+      const { token } = await registerAdmin('valid-exec');
 
       const res = await request(app)
         .post('/api/v1/hydrographic/stations/casablanca-port/validate')
@@ -116,7 +130,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
     });
 
     it('preserves existing behavior when startDateUtc and endDateUtc are omitted and enforces simulated data exclusion invariant', async () => {
-      const { token } = await registerUser('omitted-dates');
+      const { token } = await registerAdmin('omitted-dates');
 
       // Insert a simulated observation to verify it is excluded and never treated as real observation
       db.prepare(`
@@ -161,8 +175,8 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
 
   describe('3. Dedicated rate limiting on POST /validate', () => {
     it('enforces the dedicated validation rate limit deterministically with 429 and isolates users', async () => {
-      const user1 = await registerUser('rate-limit-u1');
-      const user2 = await registerUser('rate-limit-u2');
+      const user1 = await registerAdmin('rate-limit-u1');
+      const user2 = await registerAdmin('rate-limit-u2');
 
       for (let i = 0; i < HYDROGRAPHIC_VALIDATION_RATE_LIMIT_MAX; i++) {
         const res = await request(app)
@@ -198,7 +212,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
 
   describe('4. Strict UTC date and workload period validation', () => {
     it('rejects malformed, non-UTC, or invalid calendar dates with 400 before running validation', async () => {
-      const { token } = await registerUser('invalid-dates');
+      const { token } = await registerAdmin('invalid-dates');
       const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
 
       const invalidPayloads = [
@@ -227,7 +241,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
     });
 
     it('rejects startDateUtc > endDateUtc with 400 before running validation', async () => {
-      const { token } = await registerUser('reversed-bounds');
+      const { token } = await registerAdmin('reversed-bounds');
       const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
 
       const res = await request(app)
@@ -252,7 +266,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
     });
 
     it('rejects excessive period exceeding 50,000 points with 400 BEFORE launching calculation or DB persistence', async () => {
-      const { token } = await registerUser('excessive-period');
+      const { token } = await registerAdmin('excessive-period');
       const spy = vi.spyOn(HydrographicService.prototype, 'runValidation');
 
       // 50,000 points at 10-min resolution = 49,999 * 10 min; 50,000 * 10 min = 50,001 points (exceeds 50,000)
@@ -297,7 +311,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
   describe('5. Public GET hydrographic endpoints remain accessible without authentication', () => {
     it('keeps GET stations, station detail, quality, and historical validations public', async () => {
       // Seed one validation run using an authenticated user
-      const { token } = await registerUser('public-get-seed');
+      const { token } = await registerAdmin('public-get-seed');
       const validateRes = await request(app)
         .post('/api/v1/hydrographic/stations/casablanca-port/validate')
         .set('Authorization', `Bearer ${token}`)
@@ -370,7 +384,7 @@ describe('Hydrographic Validation Execution Protection (P2.12)', () => {
 
   describe('6. Safe error handling without internal leakage', () => {
     it('returns sanitized 400 error if service rejects single-bound workload and never leaks stack traces', async () => {
-      const { token } = await registerUser('safe-errors');
+      const { token } = await registerAdmin('safe-errors');
 
       // Insert an observation in 2026, then pass only startDateUtc far in the past (> 50,000 points)
       db.prepare(`

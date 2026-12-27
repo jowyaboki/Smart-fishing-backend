@@ -138,7 +138,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -1094,6 +1094,50 @@ function rollbackHydrographicIntegrityMigrationV3(db: DatabaseType): void {
   createHydrographicStationInvariantTriggersV2(db);
 }
 
+function applyAuthLifecycleMigrationV4(db: DatabaseType): void {
+  db.exec(`
+    ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'USER' CHECK (role IN ('USER', 'ADMIN'));
+
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      family_id TEXT NOT NULL,
+      refresh_token_hash TEXT NOT NULL UNIQUE,
+      previous_refresh_token_hash TEXT,
+      previous_refresh_rotated_at TEXT,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      revoked_reason TEXT,
+      last_used_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_family ON auth_sessions(family_id);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_active ON auth_sessions(revoked_at, expires_at);
+
+    CREATE TABLE IF NOT EXISTS auth_refresh_token_history (
+      refresh_token_hash TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      family_id TEXT NOT NULL,
+      used_at TEXT NOT NULL,
+      rotated_at TEXT,
+      FOREIGN KEY (session_id) REFERENCES auth_sessions (id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_refresh_history_session ON auth_refresh_token_history(session_id);
+  `);
+}
+
+function rollbackAuthLifecycleMigrationV4(db: DatabaseType): void {
+  db.exec(`
+    DROP TABLE IF EXISTS auth_refresh_token_history;
+    DROP TABLE IF EXISTS auth_sessions;
+    ALTER TABLE users DROP COLUMN role;
+  `);
+}
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
     version: 1,
@@ -1118,6 +1162,16 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       'while reconciled data transformations remain in place: unverified legacy ACTIVE status, fabricated ' +
       '"Tide Gauge Sensor / Radar Telemetry" sensor_type, and unverified 0.0 reference_offset_meters are intentionally NOT restored. ' +
       'All stations, observations, ingestion batches, validation runs, and valid datumBenchmarkProof metadata are preserved.',
+  },
+  {
+    version: 4,
+    name: 'auth_lifecycle_rbac',
+    up: applyAuthLifecycleMigrationV4,
+    down: rollbackAuthLifecycleMigrationV4,
+    rollbackMode: 'SCHEMA_ONLY',
+    rollbackWarning:
+      'Migration V4 rollback is SCHEMA_ONLY: auth_sessions and auth_refresh_token_history are dropped and users.role is removed. ' +
+      'Revocation state and refresh token history are intentionally NOT restored; user accounts and application data are preserved.',
   },
 ];
 

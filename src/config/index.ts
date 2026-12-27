@@ -18,6 +18,36 @@ const KNOWN_INSECURE_SECRETS = new Set([
 
 const TRUST_PROXY_PRESETS = new Set(['loopback', 'linklocal', 'uniquelocal']);
 
+const DURATION_PATTERN = /^(\d+)([smhdwy])$/i;
+
+export function parseDurationToMs(value: string): number {
+  const raw = value.trim();
+  const match = DURATION_PATTERN.exec(raw);
+  if (match) {
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const multipliers: Record<string, number> = {
+      s: 1000,
+      m: 60 * 1000,
+      h: 60 * 60 * 1000,
+      d: 24 * 60 * 60 * 1000,
+      w: 7 * 24 * 60 * 60 * 1000,
+      y: 365 * 24 * 60 * 60 * 1000,
+    };
+    return amount * multipliers[unit];
+  }
+
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    throw new Error(`Invalid duration: ${value}`);
+  }
+  return Math.floor(seconds * 1000);
+}
+
+export function parseDurationToSeconds(value: string): number {
+  return Math.floor(parseDurationToMs(value) / 1000);
+}
+
 function isValidTrustProxyToken(token: string): boolean {
   if (TRUST_PROXY_PRESETS.has(token.toLowerCase())) {
     return true;
@@ -89,10 +119,26 @@ const envSchema = z
       }),
     JWT_EXPIRES_IN: z
       .string()
+      .default('15m')
+      .refine((val) => /^(\d+([smhdwy])|\d+)$/.test(val.trim()), {
+        message: 'Invalid JWT_EXPIRES_IN format (expected e.g. 15m, 7d, 3600)',
+      }),
+    ACCESS_TOKEN_TTL: z
+      .string()
+      .optional()
+      .transform((val) => (val === undefined ? undefined : val.trim()))
+      .refine((val) => val === undefined || /^(\d+([smhdwy])|\d+)$/.test(val), {
+        message: 'Invalid ACCESS_TOKEN_TTL format (expected e.g. 15m, 7d, 3600)',
+      }),
+    REFRESH_TOKEN_TTL: z
+      .string()
       .default('7d')
       .refine((val) => /^(\d+([smhdwy])|\d+)$/.test(val.trim()), {
-        message: 'Invalid JWT_EXPIRES_IN format (expected e.g. 7d, 24h, 15m, 3600)',
+        message: 'Invalid REFRESH_TOKEN_TTL format (expected e.g. 7d, 30d, 3600)',
       }),
+    AUTH_ISSUER: z.string().min(1).default('smart-fishing-backend'),
+    AUTH_AUDIENCE: z.string().min(1).default('smart-fishing-client'),
+    REFRESH_REPLAY_GRACE_MS: z.coerce.number().int().min(0).default(5000),
     DATABASE_PATH: z.string().min(1).optional(),
     GEMINI_API_KEY: z.string().default(''),
     CORS_ORIGIN: z.string().optional(),
@@ -202,6 +248,13 @@ export type AppConfig = {
   nodeEnv: 'development' | 'test' | 'production';
   jwtSecret: string;
   jwtExpiresIn: string;
+  accessTokenTtl: string;
+  accessTokenTtlMs: number;
+  refreshTokenTtl: string;
+  refreshTokenTtlMs: number;
+  authIssuer: string;
+  authAudience: string;
+  refreshReplayGraceMs: number;
   databasePath: string;
   geminiApiKey: string;
   corsOrigin: string;
@@ -245,11 +298,20 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const finalDatabasePath =
     data.DATABASE_PATH ?? (data.NODE_ENV === 'test' ? ':memory:' : 'smart_fishing.db');
 
+  const accessTokenTtl = data.ACCESS_TOKEN_TTL ?? data.JWT_EXPIRES_IN;
+
   return {
     port: data.PORT,
     nodeEnv: data.NODE_ENV,
     jwtSecret: finalSecret!,
-    jwtExpiresIn: data.JWT_EXPIRES_IN,
+    jwtExpiresIn: accessTokenTtl,
+    accessTokenTtl,
+    accessTokenTtlMs: parseDurationToMs(accessTokenTtl),
+    refreshTokenTtl: data.REFRESH_TOKEN_TTL,
+    refreshTokenTtlMs: parseDurationToMs(data.REFRESH_TOKEN_TTL),
+    authIssuer: data.AUTH_ISSUER,
+    authAudience: data.AUTH_AUDIENCE,
+    refreshReplayGraceMs: data.REFRESH_REPLAY_GRACE_MS,
     databasePath: finalDatabasePath,
     geminiApiKey: data.GEMINI_API_KEY,
     corsOrigin: finalCors!,

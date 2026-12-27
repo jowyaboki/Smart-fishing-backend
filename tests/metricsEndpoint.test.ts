@@ -21,26 +21,32 @@ import { metricsMiddleware } from '../src/middlewares/metricsMiddleware';
 
 const UUID_V4_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function createValidTestToken(userId = 'test-operator-id', email = 'operator@example.com'): string {
-  return jwt.sign({ sub: userId, email }, config.jwtSecret, {
-    algorithm: 'HS256',
-    expiresIn: '1h',
-  });
+let db: Database;
+
+async function createAdminToken(app: express.Express): Promise<string> {
+  const email = `admin-metrics-${Date.now()}-${Math.random().toString(36).slice(2)}@morocco.ma`;
+  const password = 'StrongAdminPass123!';
+  const reg = await request(app).post('/api/v1/auth/register').send({ email, password, name: 'Admin Metrics' });
+  db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(reg.body.user.id);
+  const login = await request(app).post('/api/v1/auth/login').send({ email, password });
+  return login.body.token;
 }
 
 describe('SF-P2.13-T13-T5-3: HTTP Metrics & Protected /metrics Endpoint', () => {
   let app: express.Express;
   let validToken: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     const testDb = new Database(':memory:');
+    db = testDb;
     setDatabaseForTesting(testDb);
     metricsService.reset();
     MarineService.clearCache();
     MarineService.resetCircuitBreakers();
 
-    validToken = createValidTestToken();
     app = createApp();
+    validToken = await createAdminToken(app);
+    metricsService.reset();
   });
 
   afterEach(() => {
@@ -73,10 +79,11 @@ describe('SF-P2.13-T13-T5-3: HTTP Metrics & Protected /metrics Endpoint', () => 
     });
 
     it('1.3 rejette l’accès avec HTTP 401 si le token a expiré', async () => {
+      const decoded = jwt.decode(validToken) as { sub?: unknown; sid?: unknown; jti?: unknown };
       const expiredToken = jwt.sign(
-        { sub: 'test-user', email: 'user@example.com' },
+        { sub: decoded.sub, sid: decoded.sid, jti: decoded.jti, token_type: 'access' },
         config.jwtSecret,
-        { algorithm: 'HS256', expiresIn: '-10s' }
+        { algorithm: 'HS256', issuer: config.authIssuer, audience: config.authAudience, expiresIn: '-10s' }
       );
 
       const res = await request(app)

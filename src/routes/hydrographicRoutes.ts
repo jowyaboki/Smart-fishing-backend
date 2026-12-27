@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { HydrographicService } from '../services/hydrographicService';
 import { validateQuery, validateBody } from '../middlewares/validationMiddleware';
 import { authMiddleware } from '../middlewares/authMiddleware';
+import { requireRole } from '../middlewares/roleMiddleware';
 import {
   hydrographicReadRateLimiter,
   hydrographicValidationRateLimiter,
@@ -121,6 +122,7 @@ export function createHydrographicRouter(options?: {
   router.post(
     '/stations/:stationId/validate',
     authMiddleware,
+    requireRole('ADMIN'),
     validationLimiter,
     validateBody(validateTideSchema),
     async (req: Request, res: Response, next: NextFunction) => {

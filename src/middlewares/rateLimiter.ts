@@ -116,6 +116,18 @@ export function createAiAssistantRateLimiter(options?: {
 
 export const aiAssistantRateLimiter = createAiAssistantRateLimiter();
 
+export const authRefreshRateLimiter = createAuthRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  skipInTests: true,
+});
+
+export const authLogoutRateLimiter = createAuthRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  skipInTests: true,
+});
+
 export const MARINE_FORECAST_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 export const MARINE_FORECAST_RATE_LIMIT_MAX = 30; // 30 requests per IP per minute
 export const MARINE_FORECAST_UNKNOWN_IP_KEY = 'marine-forecast:unknown-ip';

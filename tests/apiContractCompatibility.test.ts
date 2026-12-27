@@ -285,12 +285,13 @@ async function registerUser(
 
 describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () => {
   let app: express.Express;
+  let db: DatabaseType;
   const originalFetch = globalThis.fetch;
   const originalGeminiKey = config.geminiApiKey;
   let fetchGuard: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    const db = new Database(':memory:');
+    db = new Database(':memory:');
     setDatabaseForTesting(db);
     MarineService.resetProviders();
     MarineService.clearCache();
@@ -334,7 +335,13 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       expectUtcIsoTimestamp(readyRes.body.timestamp);
 
       // 3. GET /metrics (200)
-      const { token } = await registerUser(app);
+      const metricsReg = await registerUser(app, { email: 'metrics-admin@example.com' });
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(metricsReg.user.id);
+      const metricsLogin = await request(app).post('/api/v1/auth/login').send({
+        email: 'metrics-admin@example.com',
+        password: 'StrongPass123!',
+      });
+      const token = metricsLogin.body.token;
       const metricsRes = await request(app)
         .get('/metrics')
         .set('Authorization', `Bearer ${token}`);
@@ -408,7 +415,7 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       const orphanRes = await request(app)
         .get('/api/v1/auth/me')
         .set('Authorization', `Bearer ${orphanToken}`);
-      expectHttpErrorShape(orphanRes, 404, 'User not found');
+      expectHttpErrorShape(orphanRes, 401, 'invalid or expired token');
     });
 
     it('Marine & Fishing: GET /marine/forecast (200), GET /marine/tides (200), POST /fishing/score (200)', async () => {
@@ -739,7 +746,13 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       expectHttpErrorShape(missingQualityRes, 404, 'Station not found');
 
       // 23. POST /api/v1/hydrographic/stations/:stationId/validate (200 & 404)
-      const { token } = await registerUser(app);
+      const validateReg = await registerUser(app, { email: 'validate-admin@example.com' });
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(validateReg.user.id);
+      const validateLogin = await request(app).post('/api/v1/auth/login').send({
+        email: 'validate-admin@example.com',
+        password: 'StrongPass123!',
+      });
+      const token = validateLogin.body.token;
       const validateRes = await request(app)
         .post(`/api/v1/hydrographic/stations/${stationId}/validate`)
         .set('Authorization', `Bearer ${token}`)
@@ -977,8 +990,9 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       expect(decoded.header.alg).toBe('HS256');
       expect(decoded.header.typ).toBe('JWT');
       expect(decoded.payload.sub).toBe(userA.user.id);
-      expect(decoded.payload.email).toBe('user-a@example.com');
-      expect(decoded.payload.exp - decoded.payload.iat).toBe(7 * 24 * 60 * 60);
+      expect(decoded.payload.sid).toBeDefined();
+      expect(decoded.payload.token_type).toBe('access');
+      expect(decoded.payload.exp - decoded.payload.iat).toBe(Math.floor(config.accessTokenTtlMs / 1000));
 
       // User A creates a session
       const sessionRes = await request(app)
@@ -1011,8 +1025,6 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
 
       // Non-implemented auth endpoints documented in P2.14-T4 return 404
       for (const unimplemented of [
-        { method: 'post' as const, path: '/api/v1/auth/logout' },
-        { method: 'post' as const, path: '/api/v1/auth/refresh' },
         { method: 'post' as const, path: '/api/v1/auth/revoke' },
         { method: 'post' as const, path: '/api/v1/auth/forgot-password' },
         { method: 'post' as const, path: '/api/v1/auth/reset-password' },
@@ -1091,11 +1103,19 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
         });
       expectValidationErrorShape(noTzSessionRes, 'startTime');
 
+      const hydroAdmin = await registerUser(app, { email: 'hydro-admin@example.com' });
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(hydroAdmin.user.id);
+      const hydroLogin = await request(app).post('/api/v1/auth/login').send({
+        email: 'hydro-admin@example.com',
+        password: 'StrongPass123!',
+      });
+      const hydroToken = hydroLogin.body.token;
+
       // Hydrographic validate requires strict UTC Z (rejects +01:00, date-only, invalid calendar 2026-02-29)
       for (const badStart of ['2026-11-08T00:00:00+01:00', '2026-11-08', '2026-02-29T00:00:00Z']) {
         const res = await request(app)
           .post('/api/v1/hydrographic/stations/casablanca-port/validate')
-          .set('Authorization', `Bearer ${token}`)
+          .set('Authorization', `Bearer ${hydroToken}`)
           .send({ startDateUtc: badStart });
         expectValidationErrorShape(res, 'startDateUtc');
       }
@@ -1115,13 +1135,19 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
     });
 
     it('contrôle la pagination par limit (1..100, défaut 50) sur GET /api/v1/hydrographic/stations/:stationId/validations', async () => {
-      const { token } = await registerUser(app);
+      const hydroAdminP = await registerUser(app, { email: 'hydro-admin-pagination@example.com' });
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(hydroAdminP.user.id);
+      const hydroLoginP = await request(app).post('/api/v1/auth/login').send({
+        email: 'hydro-admin-pagination@example.com',
+        password: 'StrongPass123!',
+      });
+      const hydroTokenP = hydroLoginP.body.token;
 
       // Generate 3 validation runs (well under the 10-run user rate limit)
       for (let i = 0; i < 3; i++) {
         const valRes = await request(app)
           .post('/api/v1/hydrographic/stations/casablanca-port/validate')
-          .set('Authorization', `Bearer ${token}`)
+          .set('Authorization', `Bearer ${hydroTokenP}`)
           .send({
             startDateUtc: `2026-11-0${i + 1}T00:00:00Z`,
             endDateUtc: `2026-11-0${i + 2}T00:00:00Z`,

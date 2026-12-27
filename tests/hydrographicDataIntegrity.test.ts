@@ -240,7 +240,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const upgradeSummary = runDatabaseMigrations(db);
     expect(upgradeSummary.previousVersion).toBe(2);
     expect(upgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(upgradeSummary.appliedVersions).toEqual([3]);
+    expect(upgradeSummary.appliedVersions).toEqual([3, 4]);
 
     const repo = new HydrographicRepository(db);
 
@@ -401,16 +401,16 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     );
 
     // Upgrade V2 -> V3
-    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3]);
+    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4]);
 
     // Rollback V3 -> V2 (explicitly schema-only)
     const rollbackSummary = rollbackDatabaseMigrations(db, 2);
-    expect(rollbackSummary.previousVersion).toBe(3);
+    expect(rollbackSummary.previousVersion).toBe(4);
     expect(rollbackSummary.currentVersion).toBe(2);
-    expect(rollbackSummary.revertedVersions).toEqual([3]);
+    expect(rollbackSummary.revertedVersions).toEqual([4, 3]);
     expect(rollbackSummary.restoresData).toBe(false);
     expect(rollbackSummary.rollbackMode).toBe('SCHEMA_ONLY');
-    expect(rollbackSummary.warnings.length).toBe(1);
+    expect(rollbackSummary.warnings.length).toBe(2);
     expect(rollbackSummary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
     expect(rollbackSummary.warnings[0]).toMatch(/NOT restored/i);
     expect(getSchemaVersion(db)).toBe(2);
@@ -485,7 +485,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const reUpgradeSummary = runDatabaseMigrations(db);
     expect(reUpgradeSummary.previousVersion).toBe(2);
     expect(reUpgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(reUpgradeSummary.appliedVersions).toEqual([3]);
+    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4]);
 
     const repoAfter = new HydrographicRepository(db);
     expect(repoAfter.getStation('tanger-med')?.provenanceType).toBe('THEORETICAL_REFERENCE');
@@ -912,11 +912,18 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     expect(qualityRes.body.calibrationReadiness.isCalibrationEnabled).toBe(false);
 
     // POST /api/v1/hydrographic/stations/:stationId/validate
-    const { token } = await AuthService.register({
+    const reg = await AuthService.register({
       email: 'hydro-integrity@example.com',
       password: 'Password123!',
       name: 'Hydro Tester',
     });
+    db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(reg.user.id);
+    const login = await request(app).post('/api/v1/auth/login').send({
+      email: 'hydro-integrity@example.com',
+      password: 'Password123!',
+    });
+    expect(login.status).toBe(200);
+    const token = login.body.token;
     const valRes = await request(app)
       .post('/api/v1/hydrographic/stations/casablanca-port/validate')
       .set('Authorization', `Bearer ${token}`)

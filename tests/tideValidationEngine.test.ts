@@ -1567,9 +1567,11 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
   describe('Hydrographic & Validation API Integration Endpoints', () => {
     let app: any;
     let authToken: string;
+    let db: DatabaseType;
 
     beforeEach(async () => {
       const testDb = new Database(':memory:');
+      db = testDb;
       setDatabaseForTesting(testDb);
       app = createApp();
 
@@ -1578,7 +1580,14 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
         password: 'securePassword123',
         name: 'Hydrographic Tester',
       });
-      authToken = authRes.body.token;
+      expect(authRes.status).toBe(201);
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(authRes.body.user.id);
+      const authLogin = await request(app).post('/api/v1/auth/login').send({
+        email: authRes.body.user.email,
+        password: 'securePassword123',
+      });
+      expect(authLogin.status).toBe(200);
+      authToken = authLogin.body.token;
     });
 
     afterEach(() => {

@@ -198,7 +198,7 @@ describe('Security Hardening & Authentication API Tests', () => {
         .set('Authorization', `Bearer ${tokenWithoutSub}`);
 
       expect(res.status).toBe(401);
-      expect(res.body.error).toBe('Unauthorized: invalid token claims');
+      expect(res.body.error).toBe('Unauthorized: invalid or expired token');
     });
 
     it('rejects JWT missing the "email" claim', async () => {
@@ -213,7 +213,7 @@ describe('Security Hardening & Authentication API Tests', () => {
         .set('Authorization', `Bearer ${tokenWithoutEmail}`);
 
       expect(res.status).toBe(401);
-      expect(res.body.error).toBe('Unauthorized: invalid token claims');
+      expect(res.body.error).toBe('Unauthorized: invalid or expired token');
     });
 
     it('rejects requests with missing or empty Bearer token', async () => {
