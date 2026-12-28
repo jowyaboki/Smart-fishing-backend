@@ -5,6 +5,7 @@ import { HydrographicRepository } from './data/hydrographicRepository';
 import { ValidationJobRepository } from './data/validationJobRepository';
 import { EmpiricalValidationEngine } from './services/hydrographic/empiricalValidationService';
 import { HydrographicValidationJobWorker, type JobStopResult } from './services/hydrographic/validationJobWorker';
+import { OperationTracker } from './shutdown/operationTracker';
 
 export const SHUTDOWN_TIMEOUT_MS = 10000;
 
@@ -28,6 +29,7 @@ export interface GracefulShutdownOptions {
   exit?: (code: number) => void;
   logger?: ShutdownLogger;
   waitForStartup?: Promise<void>;
+  operationTracker?: OperationTracker;
 }
 
 export interface GracefulShutdownController {
@@ -76,7 +78,6 @@ function waitWithTimeout(
       settled = true;
       resolve('timeout');
     }, timeoutMs);
-    timer.unref?.();
 
     promise.then(
       () => {
@@ -130,7 +131,6 @@ function closeHttpServer(
       }
       finish();
     }, timeoutMs);
-    timer.unref?.();
 
     const closeIdle = () => {
       if (typeof server.closeIdleConnections !== 'function') return;
@@ -153,7 +153,6 @@ function closeHttpServer(
       closeIdle();
       if (typeof server.closeIdleConnections === 'function' && !settled) {
         idleInterval = setInterval(closeIdle, 100);
-        idleInterval.unref?.();
       }
     } catch (err) {
       hadError = true;
@@ -184,6 +183,11 @@ export function createGracefulShutdown(
       let hadError = callOptions?.isError === true;
       logger.info('Shutdown initiated', { signal });
 
+      // A. Refuser toute nouvelle opération applicative dès le début du shutdown.
+      // Les opérations déjà admises doivent pouvoir se terminer avant la fermeture de SQLite.
+      const tracker = options.operationTracker ?? new OperationTracker();
+      tracker.beginShutdown();
+
       let startupTimedOut = false;
       if (options.waitForStartup) {
         const startupOutcome = await waitWithTimeout(options.waitForStartup, timeoutMs);
@@ -196,9 +200,7 @@ export function createGracefulShutdown(
         }
       }
 
-      // Stop and drain the async worker before touching HTTP/SQLite: no new job
-      // may be accepted, and every in-flight job must reach a terminal state or
-      // acknowledge cancellation before the database can be closed.
+      // B. Arrêter et drainer le worker avant de toucher à HTTP/SQLite.
       let workerIdle = true;
       if (options.stopWorker) {
         try {
@@ -218,8 +220,10 @@ export function createGracefulShutdown(
         }
       }
 
+      // C. Fermer l'admission HTTP (stop listening + drain connexions).
+      let httpHadError = false;
       if (options.server && options.server.listening) {
-        const httpHadError = await closeHttpServer(options.server, timeoutMs, logger);
+        httpHadError = await closeHttpServer(options.server, timeoutMs, logger);
         if (httpHadError) {
           hadError = true;
         }
@@ -231,7 +235,26 @@ export function createGracefulShutdown(
         }
       }
 
-      if (workerIdle) {
+      // D. Attendre la fin des requêtes et opérations DB déjà actives.
+      // closeHttpServer / closeAllConnections ne prouvent pas qu'un handler asynchrone
+      // a terminé : on attend le drain explicite des opérations suivies.
+      let dbDrained = true;
+      const drainOutcome = await tracker.waitForDrain(timeoutMs);
+      if (drainOutcome === 'timeout') {
+        dbDrained = false;
+        hadError = true;
+        logger.error('Drainage des opérations HTTP/DB expiré avant la fermeture de SQLite; la base reste ouverte', {
+          timeoutMs,
+          activeOperationCount: tracker.getActiveCount(),
+        });
+      }
+
+      // E. Vérifier que toutes les garanties de fermeture sont satisfaites.
+      const canCloseDatabase =
+        workerIdle && !httpHadError && dbDrained && !startupTimedOut && tracker.getActiveCount() === 0;
+
+      // F. Fermer SQLite uniquement si toutes les garanties sont satisfaites.
+      if (canCloseDatabase) {
         try {
           options.closeDatabase();
         } catch (err) {
@@ -239,8 +262,13 @@ export function createGracefulShutdown(
           logger.error('SQLite database close failed', formatSafeError(err));
         }
       } else {
-        logger.error('SQLite intentionally left open because hydrographic validation jobs may still be running', {
+        logger.error('SQLite intentionally left open: not all shutdown safety guarantees are satisfied', {
           signal,
+          workerIdle,
+          httpHadError,
+          dbDrained,
+          startupTimedOut,
+          activeOperationCount: tracker.getActiveCount(),
         });
       }
 
@@ -313,7 +341,8 @@ export function startServer(): {
     throw err;
   }
 
-  const app = createApp({ jobWorker: worker });
+  const tracker = new OperationTracker();
+  const app = createApp({ jobWorker: worker, operationTracker: tracker });
   let resolveStartup!: () => void;
   const startupPromise = new Promise<void>((resolve) => {
     resolveStartup = resolve;
@@ -327,6 +356,7 @@ export function startServer(): {
     stopWorker: () => worker.stop(5000),
     timeoutMs: SHUTDOWN_TIMEOUT_MS,
     waitForStartup: startupPromise,
+    operationTracker: tracker,
   });
 
   const unregisterHandlers = registerShutdownHandlers((signal) => controller.shutdown(signal));

@@ -18,6 +18,7 @@ import { metricsMiddleware } from './middlewares/metricsMiddleware';
 import { metricsService } from './services/observability/metricsService';
 import { authMiddleware } from './middlewares/authMiddleware';
 import { requireRole } from './middlewares/roleMiddleware';
+import { OperationTracker } from './shutdown/operationTracker';
 
 // Define custom Morgan tokens for request correlation and query param sanitization
 morgan.token('id', (req: express.Request) => req.id || '-');
@@ -63,6 +64,7 @@ export interface CreateAppOptions {
   morganStream?: { write: (message: string) => void };
   enableMorganInTest?: boolean;
   jobWorker?: HydrographicValidationJobWorker | null;
+  operationTracker?: OperationTracker;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
@@ -71,6 +73,7 @@ export function createApp(options?: CreateAppOptions): Express {
 
   const app = express();
   const jobWorker = options?.jobWorker ?? null;
+  const operationTracker = options?.operationTracker ?? null;
 
   // 1. Request ID Middleware - first in pipeline to assign unique ID to every incoming request
   app.use(requestIdMiddleware);
@@ -101,6 +104,28 @@ export function createApp(options?: CreateAppOptions): Express {
 
   // 6. Payload limitation
   app.use(express.json({ limit: '1mb' }));
+
+  // Suivi du cycle de vie des requêtes HTTP pour le shutdown sécurisé de SQLite.
+  // Chaque requête ouverte est comptabilisée jusqu'à la fermeture de la réponse.
+  // Un handler qui poursuit un traitement asynchrone après avoir envoyé la réponse
+  // doit enregistrer sa propre opération DB (OperationTracker.beginOperation)
+  // pour éviter une fermeture prématurée de la base.
+  if (operationTracker) {
+    app.use((req, res, next) => {
+      const handle = operationTracker.beginOperation();
+      if (!handle) {
+        res.status(503).json({ error: 'service shutting down' });
+        return;
+      }
+      const release = handle.release;
+      const onResponseEnd = () => {
+        release();
+      };
+      res.on('close', onResponseEnd);
+      res.on('finish', onResponseEnd);
+      next();
+    });
+  }
 
   // Health check (Liveness) - indicates that the Express process is running
   app.get('/health', (_req, res) => {
