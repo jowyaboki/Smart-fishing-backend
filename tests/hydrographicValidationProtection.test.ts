@@ -9,7 +9,6 @@ import { HydrographicRepository } from '../src/data/hydrographicRepository';
 import { ValidationJobRepository } from '../src/data/validationJobRepository';
 import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
 import { HydrographicValidationJobWorker } from '../src/services/hydrographic/validationJobWorker';
-import { HydrographicRepository } from '../src/data/hydrographicRepository';
 import { HYDROGRAPHIC_VALIDATION_RATE_LIMIT_MAX } from '../src/middlewares/rateLimiter';
 import { config } from '../src/config';
 

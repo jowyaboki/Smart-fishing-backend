@@ -193,9 +193,9 @@ export class ValidationJobRepository {
                attempts = attempts + 1,
                lease_token = ?,
                worker_id = ?,
-               lease_expires_at_utc = ?,
-               result_id = 'val-' || id
-           WHERE id = ? AND status = 'QUEUED'`
+                lease_expires_at_utc = ?,
+                result_id = NULL
+            WHERE id = ? AND status = 'QUEUED'`
         )
         .run(
           params.nowUtc,

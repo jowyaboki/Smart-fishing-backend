@@ -192,7 +192,11 @@ export function createHydrographicRouter(options?: {
           return res.status(404).json({ error: `Station not found: '${stationId}'` });
         }
 
-        if (jobWorker && !jobWorker.isAcceptingJobs()) {
+         if (!jobWorker) {
+           return res.status(503).json({ error: 'Hydrographic validation job worker is unavailable' });
+         }
+
+         if (jobWorker && !jobWorker.isAcceptingJobs()) {
           return res.status(503).json({ error: 'Hydrographic validation job worker is shutting down' });
         }
 

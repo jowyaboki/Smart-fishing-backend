@@ -167,13 +167,12 @@ export class HydrographicValidationJobWorker {
       await sleep(20);
     }
 
-    if (this.active.length > 0) {
-      const abandoned = [...this.active];
-      for (const entry of abandoned) {
-        await this.abandonActiveJob(entry);
-      }
-      await Promise.allSettled(abandoned.map((entry) => entry.promise));
-    }
+     if (this.active.length > 0) {
+       const abandoned = [...this.active];
+       for (const entry of abandoned) {
+         await this.abandonActiveJob(entry);
+       }
+     }
 
     this.started = false;
     this.loopPromise = null;
@@ -264,7 +263,7 @@ export class HydrographicValidationJobWorker {
         job.id
       );
 
-      const completed = this.repo.completeJobSuccess({
+       const completed = this.repo.completeJobSuccessIfResultExists({
         jobId: job.id,
         resultId: result.id,
         leaseToken,
@@ -336,7 +335,7 @@ export class HydrographicValidationJobWorker {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        this.workWaiters = this.workWaiters.filter((waiter) => waiter !== resolve);
+        this.workWaiters = this.workWaiters.filter((callback) => callback !== waiter);
         resolve();
       }, this.pollIntervalMs);
       timer.unref?.();
@@ -345,7 +344,7 @@ export class HydrographicValidationJobWorker {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.workWaiters = this.workWaiters.filter((waiter) => waiter !== resolve);
+        this.workWaiters = this.workWaiters.filter((callback) => callback !== waiter);
         resolve();
       };
 
