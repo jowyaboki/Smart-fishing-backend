@@ -4,7 +4,7 @@ import { closeDatabase, getDatabase } from './data/database';
 import { HydrographicRepository } from './data/hydrographicRepository';
 import { ValidationJobRepository } from './data/validationJobRepository';
 import { EmpiricalValidationEngine } from './services/hydrographic/empiricalValidationService';
-import { HydrographicValidationJobWorker } from './services/hydrographic/validationJobWorker';
+import { HydrographicValidationJobWorker, type JobStopResult } from './services/hydrographic/validationJobWorker';
 
 export const SHUTDOWN_TIMEOUT_MS = 10000;
 
@@ -23,7 +23,7 @@ export interface ShutdownLogger {
 export interface GracefulShutdownOptions {
   server: ClosableServer | null | undefined;
   closeDatabase: () => void;
-  stopWorker?: () => Promise<void>;
+  stopWorker?: () => Promise<void | JobStopResult>;
   timeoutMs?: number;
   exit?: (code: number) => void;
   logger?: ShutdownLogger;
@@ -193,37 +193,55 @@ export function createGracefulShutdown(
           logger.error('Timed out waiting for HTTP server startup during shutdown', {
             timeoutMs,
           });
-          if (options.server && typeof options.server.closeAllConnections === 'function') {
-            try {
-              options.server.closeAllConnections();
-            } catch (err) {
-              logger.error('Failed to force close HTTP connections', formatSafeError(err));
-            }
-          }
         }
       }
 
-if (!startupTimedOut && options.stopWorker) {
+      // Stop and drain the async worker before touching HTTP/SQLite: no new job
+      // may be accepted, and every in-flight job must reach a terminal state or
+      // acknowledge cancellation before the database can be closed.
+      let workerIdle = true;
+      if (options.stopWorker) {
         try {
-          await options.stopWorker();
+          const stopResult = await options.stopWorker();
+          if (stopResult && typeof stopResult === 'object' && stopResult.idle === false) {
+            workerIdle = false;
+            hadError = true;
+            logger.error('Job worker did not reach idle state; refusing to close SQLite while jobs may still run', {
+              activeJobCount: stopResult.activeJobCount,
+              jobIds: stopResult.jobIds,
+            });
+          }
         } catch (err) {
+          workerIdle = false;
           hadError = true;
-          logger.error('Job worker shutdown failed', formatSafeError(err));
+          logger.error('Job worker shutdown failed; refusing to close SQLite while jobs may still run', formatSafeError(err));
         }
       }
 
-      if (!startupTimedOut && options.server && options.server.listening) {
+      if (options.server && options.server.listening) {
         const httpHadError = await closeHttpServer(options.server, timeoutMs, logger);
         if (httpHadError) {
           hadError = true;
         }
+      } else if (startupTimedOut && options.server && typeof options.server.closeAllConnections === 'function') {
+        try {
+          options.server.closeAllConnections();
+        } catch (err) {
+          logger.error('Failed to force close HTTP connections', formatSafeError(err));
+        }
       }
 
-      try {
-        options.closeDatabase();
-      } catch (err) {
-        hadError = true;
-        logger.error('SQLite database close failed', formatSafeError(err));
+      if (workerIdle) {
+        try {
+          options.closeDatabase();
+        } catch (err) {
+          hadError = true;
+          logger.error('SQLite database close failed', formatSafeError(err));
+        }
+      } else {
+        logger.error('SQLite intentionally left open because hydrographic validation jobs may still be running', {
+          signal,
+        });
       }
 
       const exitCode = hadError ? 1 : 0;
@@ -277,11 +295,23 @@ export function startServer(): {
   const db = getDatabase();
   const repo = new HydrographicRepository(db);
   const engine = new EmpiricalValidationEngine(repo);
+  const jobRepository = new ValidationJobRepository(db);
   const worker = new HydrographicValidationJobWorker({
-    repo: new ValidationJobRepository(db),
+    repo: jobRepository,
     validationEngine: engine,
   });
-  worker.start();
+
+  try {
+    worker.start();
+  } catch (err) {
+    defaultLogger.error('Failed to start hydrographic validation job worker', formatSafeError(err));
+    try {
+      closeDatabase();
+    } catch (closeErr) {
+      defaultLogger.error('Failed to close SQLite after worker startup failure', formatSafeError(closeErr));
+    }
+    throw err;
+  }
 
   const app = createApp({ jobWorker: worker });
   let resolveStartup!: () => void;

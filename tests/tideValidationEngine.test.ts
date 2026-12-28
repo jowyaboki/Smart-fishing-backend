@@ -4,7 +4,10 @@ import request from 'supertest';
 import { createApp } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
 import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { ValidationJobRepository } from '../src/data/validationJobRepository';
 import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
+import { HydrographicValidationJobWorker } from '../src/services/hydrographic/validationJobWorker';
+import { MoroccanHarmonicTideProvider } from '../src/services/marine/tides/harmonicTideProvider';
 import {
   calculatePeakValidationMetrics,
   calculateStatisticalMetrics,
@@ -1568,12 +1571,30 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
     let app: any;
     let authToken: string;
     let db: DatabaseType;
+    let worker: HydrographicValidationJobWorker;
 
     beforeEach(async () => {
       const testDb = new Database(':memory:');
       db = testDb;
       setDatabaseForTesting(testDb);
-      app = createApp();
+
+      const hydroRepo = new HydrographicRepository(db);
+      const jobRepo = new ValidationJobRepository(db);
+      worker = new HydrographicValidationJobWorker({
+        repo: jobRepo,
+        validationEngine: new EmpiricalValidationEngine(
+          hydroRepo,
+          new MoroccanHarmonicTideProvider()
+        ),
+        pollIntervalMs: 5,
+        logger: {
+          info: (): void => undefined,
+          warn: (): void => undefined,
+          error: (): void => undefined,
+        },
+      });
+      app = createApp({ jobWorker: worker });
+      worker.start();
 
       const authRes = await request(app).post('/api/v1/auth/register').send({
         email: `hydro-tester-${Math.random().toString(36).slice(2)}@morocco.ma`,
@@ -1590,7 +1611,8 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
       authToken = authLogin.body.token;
     });
 
-    afterEach(() => {
+    afterEach(async () => {
+      await worker.stop(2000);
       closeDatabase();
     });
 
@@ -1615,26 +1637,45 @@ describe('Milestone P2.4: Empirical Tide Validation Engine Suite', () => {
       expect(res.body.calibrationReadiness.isCalibrationEnabled).toBe(false);
     });
 
-    it('POST /api/v1/hydrographic/stations/:stationId/validate runs empirical validation and stores run', async () => {
+    it('POST /api/v1/hydrographic/stations/:stationId/validate enqueues an async job and exposes the stored run', async () => {
       const res = await request(app)
         .post('/api/v1/hydrographic/stations/casablanca-port/validate')
         .set('Authorization', `Bearer ${authToken}`)
         .send({});
 
-      expect(res.status).toBe(200);
-      expect(res.body.id).toBeDefined();
+      expect(res.status).toBe(202);
+      expect(res.body.jobId).toBeDefined();
+      expect(res.body.id).toBe(res.body.jobId);
       expect(res.body.stationId).toBe('casablanca-port');
-      expect(res.body.status).toBe('NOT_VERIFIED');
-      expect(res.body.isCalibrationEnabled).toBe(false);
-      expect(res.body.exclusionReasons.DATUM_MISMATCH).toBeDefined();
-      expect(res.body.exclusionReasons.INSUFFICIENT_COVERAGE).toBeDefined();
+      expect(res.body.status).toBe('QUEUED');
+      expect(res.body.statusUrl).toBe(
+        `/api/v1/hydrographic/validation-jobs/${res.body.jobId}`
+      );
 
-      const runId = res.body.id;
+      let job: any;
+      const deadline = Date.now() + 20000;
+      do {
+        const jobRes = await request(app)
+          .get(`/api/v1/hydrographic/validation-jobs/${res.body.jobId}`)
+          .set('Authorization', `Bearer ${authToken}`);
+        expect(jobRes.status).toBe(200);
+        job = jobRes.body;
+        if (job.status === 'SUCCEEDED' || job.status === 'FAILED') break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      } while (Date.now() < deadline);
+      expect(job.status).toBe('SUCCEEDED');
+      expect(job.resultId).toBe(`val-${job.jobId}`);
+
+      const runId = job.resultId;
 
       const getRes = await request(app).get(`/api/v1/hydrographic/validations/${runId}`);
       expect(getRes.status).toBe(200);
       expect(getRes.body.id).toBe(runId);
       expect(getRes.body.stationId).toBe('casablanca-port');
+      expect(getRes.body.status).toBe('NOT_VERIFIED');
+      expect(getRes.body.isCalibrationEnabled).toBe(false);
+      expect(getRes.body.exclusionReasons.DATUM_MISMATCH).toBeDefined();
+      expect(getRes.body.exclusionReasons.INSUFFICIENT_COVERAGE).toBeDefined();
 
       const listRes = await request(app).get(
         '/api/v1/hydrographic/stations/casablanca-port/validations'

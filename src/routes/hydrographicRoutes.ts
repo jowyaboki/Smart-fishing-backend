@@ -192,15 +192,39 @@ export function createHydrographicRouter(options?: {
           return res.status(404).json({ error: `Station not found: '${stationId}'` });
         }
 
-         if (!jobWorker) {
-           return res.status(503).json({ error: 'Hydrographic validation job worker is unavailable' });
-         }
+if (!jobWorker) {
+          return res.status(503).json({ error: 'Hydrographic validation job worker is unavailable' });
+        }
 
-         if (jobWorker && !jobWorker.isAcceptingJobs()) {
+        if (jobWorker && !jobWorker.isAcceptingJobs()) {
           return res.status(503).json({ error: 'Hydrographic validation job worker is shutting down' });
         }
 
-        const jobId = `job-${randomUUID()}`;
+        const hasStart = startDateUtc !== undefined;
+        const hasEnd = endDateUtc !== undefined;
+        if (hasStart !== hasEnd) {
+          const nowMs = Date.now();
+          const startMs = hasStart ? new Date(startDateUtc as string).getTime() : nowMs;
+          const endMs = hasEnd ? new Date(endDateUtc as string).getTime() : nowMs;
+          const stepMs = DEFAULT_PREDICTION_RESOLUTION_MINUTES * 60 * 1000;
+          const estimatedPoints =
+            startMs <= endMs ? Math.floor((endMs - startMs) / stepMs) + 1 : 0;
+          if (
+            startMs <= endMs &&
+            (!Number.isFinite(estimatedPoints) || estimatedPoints > MAX_PREDICTION_POINTS)
+          ) {
+            return res
+              .status(400)
+              .json({ error: 'Invalid validation period or excessive workload' });
+          }
+        }
+
+        const jobRepository =
+          jobWorker && typeof jobWorker.getRepository === 'function'
+            ? jobWorker.getRepository()
+            : new ValidationJobRepository();
+
+        const jobId = randomUUID();
         const createdAtUtc = new Date().toISOString();
         const parameters = {
           startDateUtc,
@@ -208,7 +232,7 @@ export function createHydrographicRouter(options?: {
           allowMarginalData,
         };
 
-        new ValidationJobRepository().createJob({
+        jobRepository.createJob({
           id: jobId,
           stationId,
           parameters,
@@ -219,6 +243,7 @@ export function createHydrographicRouter(options?: {
 
         res.status(202).json({
           jobId,
+          id: jobId,
           stationId,
           status: 'QUEUED',
           statusUrl: `/api/v1/hydrographic/validation-jobs/${jobId}`,
@@ -288,7 +313,12 @@ export function createHydrographicRouter(options?: {
     jobReadLimiter,
     (req: Request, res: Response, next: NextFunction) => {
       try {
-        const job = new ValidationJobRepository().getJob(req.params.jobId);
+        const jobRepository =
+          jobWorker && typeof jobWorker.getRepository === 'function'
+            ? jobWorker.getRepository()
+            : new ValidationJobRepository();
+
+        const job = jobRepository.getJob(req.params.jobId);
         if (!job) {
           return res
             .status(404)
@@ -325,7 +355,11 @@ export function createHydrographicRouter(options?: {
 
         const limit = query.limit ?? 50;
         const offset = query.offset ?? 0;
-        const page = new ValidationJobRepository().listJobs(filters, limit, offset);
+        const jobRepository =
+          jobWorker && typeof jobWorker.getRepository === 'function'
+            ? jobWorker.getRepository()
+            : new ValidationJobRepository();
+        const page = jobRepository.listJobs(filters, limit, offset);
 
         const body: {
           count: number;

@@ -13,6 +13,10 @@ import {
   setDatabaseForTesting,
 } from '../src/data/database';
 import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { ValidationJobRepository } from '../src/data/validationJobRepository';
+import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
+import { HydrographicValidationJobWorker } from '../src/services/hydrographic/validationJobWorker';
+import { MoroccanHarmonicTideProvider } from '../src/services/marine/tides/harmonicTideProvider';
 import { MOROCCAN_TIDE_STATIONS } from '../src/services/marine/tides/moroccanTideStations';
 import { DatumVerificationBenchmarkProof } from '../src/domain/tideValidationModels';
 import { StationPhysicalVerificationProof } from '../src/domain/hydrographicModels';
@@ -881,9 +885,25 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
   it('6. exposes honest provenance, datum status, and uncalibrated tide disclaimers across HTTP API endpoints', async () => {
     const db = new Database(':memory:');
     openDbs.push(db);
-    setDatabaseForTesting(db);
-    const app = createApp();
+setDatabaseForTesting(db);
 
+    const hydroRepo = new HydrographicRepository(db);
+    const jobRepo = new ValidationJobRepository(db);
+    const worker = new HydrographicValidationJobWorker({
+      repo: jobRepo,
+      validationEngine: new EmpiricalValidationEngine(
+        hydroRepo,
+        new MoroccanHarmonicTideProvider()
+      ),
+      pollIntervalMs: 5,
+      logger: {
+        info: (): void => undefined,
+        warn: (): void => undefined,
+        error: (): void => undefined,
+      },
+    });
+    const app = createApp({ jobWorker: worker });
+    worker.start();
     // GET /api/v1/hydrographic/stations
     const stationsRes = await request(app).get('/api/v1/hydrographic/stations');
     expect(stationsRes.status).toBe(200);
@@ -932,8 +952,29 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
         endDateUtc: '2026-11-09T00:00:00Z',
       });
     expect(valRes.status).toBe(202);
-    expect(valRes.body.status).toBe('NOT_VERIFIED');
-    expect(valRes.body.isCalibrationEnabled).toBe(false);
+    expect(valRes.body.jobId).toBeDefined();
+    expect(valRes.body.id).toBe(valRes.body.jobId);
+    expect(valRes.body.status).toBe('QUEUED');
+
+    let job: any;
+    const jobDeadline = Date.now() + 20000;
+    do {
+      const jobRes = await request(app)
+        .get(`/api/v1/hydrographic/validation-jobs/${valRes.body.jobId}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(jobRes.status).toBe(200);
+      job = jobRes.body;
+      if (job.status === 'SUCCEEDED' || job.status === 'FAILED') break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    } while (Date.now() < jobDeadline);
+    expect(job.status).toBe('SUCCEEDED');
+    expect(job.resultId).toBe(`val-${job.jobId}`);
+
+    const runRes = await request(app).get(`/api/v1/hydrographic/validations/${job.resultId}`);
+    expect(runRes.status).toBe(200);
+    expect(runRes.body.status).toBe('NOT_VERIFIED');
+    expect(runRes.body.isCalibrationEnabled).toBe(false);
+    await worker.stop(2000);
 
     // GET /api/v1/marine/tides
     const tidesRes = await request(app).get(

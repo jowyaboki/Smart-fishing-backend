@@ -93,6 +93,29 @@ export class ExcessiveHourlySlotsError extends Error {
   }
 }
 
+/**
+ * Raised when a validation run is cancelled cooperatively (worker shutdown or lease loss).
+ * The engine performs no repository write after this error is raised.
+ */
+export class ValidationJobCancelledError extends Error {
+  constructor(message = 'Hydrographic validation cancelled') {
+    super(message);
+    this.name = 'ValidationJobCancelledError';
+    Object.setPrototypeOf(this, ValidationJobCancelledError.prototype);
+  }
+}
+
+/**
+ * Cooperative cancellation checkpoint. Must be awaited/after every async boundary
+ * before any new repository operation or state transition.
+ */
+export function assertValidationNotCancelled(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  throw new ValidationJobCancelledError('Hydrographic validation cancelled');
+}
+
 export class EmpiricalValidationEngine {
   private repo: HydrographicRepository;
   private tideProvider: MoroccanHarmonicTideProvider;
@@ -110,8 +133,11 @@ export class EmpiricalValidationEngine {
    */
   public async validateStation(
     options: TideValidationOptions,
-    runId?: string
+    runId?: string,
+    cancellationSignal?: AbortSignal
   ): Promise<TideValidationRun> {
+    assertValidationNotCancelled(cancellationSignal);
+
     const executedAtUtc = new Date().toISOString();
     const validationRunId = runId ? `val-${runId}` : `val-${crypto.randomUUID()}`;
 
@@ -174,10 +200,14 @@ export class EmpiricalValidationEngine {
       );
     }
 
+    assertValidationNotCancelled(cancellationSignal);
+
     const station = this.repo.getStation(options.stationId);
     if (!station) {
       throw new Error(`Station not found: '${options.stationId}'`);
     }
+
+    assertValidationNotCancelled(cancellationSignal);
 
     // 1. Retrieve persisted observations for the target period
     const observations = this.repo.getObservations({
@@ -220,6 +250,8 @@ export class EmpiricalValidationEngine {
 
     // 2. Validate observations with strict, mutually exclusive single-assignment classification
     for (const obs of observations) {
+      assertValidationNotCancelled(cancellationSignal);
+
       // 2.1 Strict calendar ISO 8601 UTC timestamp validation (rejects impossible dates & silent Date rollovers)
       const timestampMs = parseValidCalendarUtcIsoMs(obs.timestampUtc);
       if (timestampMs === null) {
@@ -371,6 +403,7 @@ export class EmpiricalValidationEngine {
         longitude: station.longitude,
         targetDate: date,
       });
+      assertValidationNotCancelled(cancellationSignal);
 
       const predictedHeight = tidePrediction.currentTide.heightMeters;
       if (!Number.isFinite(predictedHeight)) {
@@ -544,12 +577,14 @@ export class EmpiricalValidationEngine {
         if (!Number.isFinite(t)) {
           throw new Error(`[EmpiricalValidationEngine] Non-finite timestamp in prediction loop: ${t}`);
         }
+        assertValidationNotCancelled(cancellationSignal);
         const pointDate = new Date(t);
         const pred = await this.tideProvider.getTidePrediction({
           latitude: station.latitude,
           longitude: station.longitude,
           targetDate: pointDate,
         });
+        assertValidationNotCancelled(cancellationSignal);
 
         const predHeight = pred.currentTide?.heightMeters;
         if (typeof predHeight !== 'number' || !Number.isFinite(predHeight)) {
@@ -596,12 +631,14 @@ export class EmpiricalValidationEngine {
         datumVerificationStatus,
         benchmarkProof,
         predictionResolutionMinutes,
+        jobId: runId ?? null,
         notes:
           'Empirical tide validation run against persisted hydrographic observation telemetry. Automated harmonic calibration is permanently disabled.',
       },
     };
 
-    // 9. Persist validation run in SQLite
+    // 9. Persist validation run in SQLite (only after a final cancellation checkpoint)
+    assertValidationNotCancelled(cancellationSignal);
     this.repo.saveValidationRun(validationRun);
 
     return validationRun;

@@ -3,6 +3,11 @@ import request from 'supertest';
 import Database from 'better-sqlite3';
 import { createApp } from '../src/app';
 import { config } from '../src/config';
+import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { ValidationJobRepository } from '../src/data/validationJobRepository';
+import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
+import { HydrographicValidationJobWorker } from '../src/services/hydrographic/validationJobWorker';
+import { MoroccanHarmonicTideProvider } from '../src/services/marine/tides/harmonicTideProvider';
 import {
   setDatabaseForTesting,
   closeDatabase,
@@ -57,14 +62,33 @@ async function setRole(db: Database.Database, userId: string, role: string) {
 describe('P0-01 — Auth/RBAC Integration Tests', () => {
   let app: any;
   let db: Database.Database;
+  let worker: HydrographicValidationJobWorker;
 
   beforeEach(() => {
     db = new Database(':memory:');
     setDatabaseForTesting(db);
-    app = createApp();
+
+    const hydroRepo = new HydrographicRepository(db);
+    const jobRepo = new ValidationJobRepository(db);
+    worker = new HydrographicValidationJobWorker({
+      repo: jobRepo,
+      validationEngine: new EmpiricalValidationEngine(
+        hydroRepo,
+        new MoroccanHarmonicTideProvider()
+      ),
+      pollIntervalMs: 5,
+      logger: {
+        info: (): void => undefined,
+        warn: (): void => undefined,
+        error: (): void => undefined,
+      },
+    });
+    app = createApp({ jobWorker: worker });
+    worker.start();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await worker.stop(2000);
     closeDatabase();
     vi.restoreAllMocks();
   });
@@ -290,6 +314,21 @@ describe('P0-01 — Auth/RBAC Integration Tests', () => {
         .send({ startDateUtc: '2026-11-08T00:00:00Z', endDateUtc: '2026-11-09T00:00:00Z' });
       expect(res.status).toBe(202);
       expect(res.body.stationId).toBe('casablanca-port');
+      expect(res.body.jobId).toBeDefined();
+
+      let job: any;
+      const deadline = Date.now() + 20000;
+      do {
+        const jobRes = await request(app)
+          .get(`/api/v1/hydrographic/validation-jobs/${res.body.jobId}`)
+          .set('Authorization', `Bearer ${login.token}`);
+        expect(jobRes.status).toBe(200);
+        job = jobRes.body;
+        if (job.status === 'SUCCEEDED' || job.status === 'FAILED') break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      } while (Date.now() < deadline);
+      expect(job.status).toBe('SUCCEEDED');
+      expect(job.resultId).toBe(`val-${job.jobId}`);
     });
 
     it('3.6 utilisateur USER ne peut pas s’auto-attribuer le rôle ADMIN à l’inscription', async () => {

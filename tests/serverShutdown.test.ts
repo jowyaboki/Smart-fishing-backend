@@ -64,6 +64,126 @@ describe('Graceful Shutdown Lifecycle (P2.13-T7)', () => {
     expect(logger.errorCalls).toHaveLength(0);
   });
 
+  it('stops the worker before HTTP and closes SQLite only when the worker is idle', async () => {
+    const events: string[] = [];
+    const exitCodes: number[] = [];
+    const logger = createMockLogger();
+
+    const fakeServer: ClosableServer = {
+      listening: true,
+      close: (cb) => {
+        events.push('http:close:start');
+        setTimeout(() => {
+          events.push('http:close:end');
+          cb?.();
+        }, 25);
+      },
+      closeIdleConnections: () => {
+        events.push('http:closeIdle');
+      },
+    };
+
+    const controller = createGracefulShutdown({
+      server: fakeServer,
+      closeDatabase: () => {
+        events.push('db:close');
+      },
+      stopWorker: async () => {
+        events.push('worker:stop:start');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        events.push('worker:stop:end');
+        return { idle: true, activeJobCount: 0, jobIds: [] };
+      },
+      timeoutMs: 500,
+      exit: (code) => exitCodes.push(code),
+      logger,
+    });
+
+    const code = await controller.shutdown('SIGTERM');
+
+    expect(code).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(events).toEqual([
+      'worker:stop:start',
+      'worker:stop:end',
+      'http:close:start',
+      'http:closeIdle',
+      'http:close:end',
+      'db:close',
+    ]);
+    expect(logger.errorCalls).toHaveLength(0);
+  });
+
+  it('refuses to close SQLite and exits 1 when the worker is not idle', async () => {
+    const events: string[] = [];
+    const exitCodes: number[] = [];
+    const logger = createMockLogger();
+
+    const fakeServer: ClosableServer = {
+      listening: true,
+      close: (cb) => {
+        events.push('http:close');
+        cb?.();
+      },
+    };
+
+    const controller = createGracefulShutdown({
+      server: fakeServer,
+      closeDatabase: () => {
+        events.push('db:close');
+      },
+      stopWorker: async () => ({
+        idle: false,
+        activeJobCount: 2,
+        jobIds: ['job-1', 'job-2'],
+      }),
+      timeoutMs: 500,
+      exit: (code) => exitCodes.push(code),
+      logger,
+    });
+
+    const code = await controller.shutdown('SIGTERM');
+
+    expect(code).toBe(1);
+    expect(exitCodes).toEqual([1]);
+    expect(events).toEqual(['http:close']);
+    expect(logger.errorCalls.some(([message]) => message.includes('did not reach idle'))).toBe(true);
+  });
+
+  it('refuses to close SQLite and exits 1 when worker shutdown throws', async () => {
+    const events: string[] = [];
+    const exitCodes: number[] = [];
+    const logger = createMockLogger();
+
+    const fakeServer: ClosableServer = {
+      listening: true,
+      close: (cb) => {
+        events.push('http:close');
+        cb?.();
+      },
+    };
+
+    const controller = createGracefulShutdown({
+      server: fakeServer,
+      closeDatabase: () => {
+        events.push('db:close');
+      },
+      stopWorker: async () => {
+        throw new Error('worker stop failed');
+      },
+      timeoutMs: 500,
+      exit: (code) => exitCodes.push(code),
+      logger,
+    });
+
+    const code = await controller.shutdown('SIGTERM');
+
+    expect(code).toBe(1);
+    expect(exitCodes).toEqual([1]);
+    expect(events).toEqual(['http:close']);
+    expect(logger.errorCalls.some(([message]) => message.includes('worker shutdown failed'))).toBe(true);
+  });
+
   it('is idempotent when multiple shutdown signals arrive concurrently', async () => {
     let httpCloseCount = 0;
     let dbCloseCount = 0;

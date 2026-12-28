@@ -253,16 +253,96 @@ export class ValidationJobRepository {
     leaseToken: string;
     completedAtUtc: string;
   }): boolean {
-    const exists = this.db
-      .prepare('SELECT 1 AS present FROM tide_validation_runs WHERE id = ?')
-      .get(params.resultId) as { present: number } | undefined;
-    if (!exists) return false;
-    return this.completeJobSuccess({
-      jobId: params.jobId,
-      resultId: params.resultId,
-      leaseToken: params.leaseToken,
-      completedAtUtc: params.completedAtUtc,
+    return this.runImmediate(() => {
+      const job = this.db
+        .prepare(
+          `SELECT id, station_id, status, lease_token
+           FROM hydrographic_validation_jobs
+           WHERE id = ?`
+        )
+        .get(params.jobId) as
+        | { id: string; station_id: string; status: HydrographicValidationJobStatus; lease_token: string | null }
+        | undefined;
+
+      if (!job) return false;
+      if (job.status !== 'RUNNING' || job.lease_token !== params.leaseToken) return false;
+      if (!this.resultBelongsToJob(params.resultId, params.jobId, job.station_id)) return false;
+
+      const info = this.db
+        .prepare(
+          `UPDATE hydrographic_validation_jobs
+           SET status = 'SUCCEEDED',
+               result_id = ?,
+               completed_at_utc = ?,
+               updated_at_utc = ?,
+               lease_token = NULL,
+               worker_id = NULL,
+               lease_expires_at_utc = NULL,
+               error_code = NULL,
+               error_message = NULL
+           WHERE id = ? AND status = 'RUNNING' AND lease_token = ?`
+        )
+        .run(
+          params.resultId,
+          params.completedAtUtc,
+          params.completedAtUtc,
+          params.jobId,
+          params.leaseToken
+        );
+      return info.changes === 1;
     });
+  }
+
+  /**
+   * Extends a running job lease. Returns false when the lease was lost
+   * (job requeued/completed by another worker or token mismatch).
+   */
+  public renewLease(params: {
+    jobId: string;
+    leaseToken: string;
+    leaseExpiresAtUtc: string;
+    nowUtc: string;
+  }): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE hydrographic_validation_jobs
+         SET lease_expires_at_utc = ?,
+             updated_at_utc = ?
+         WHERE id = ? AND status = 'RUNNING' AND lease_token = ?`
+      )
+      .run(params.leaseExpiresAtUtc, params.nowUtc, params.jobId, params.leaseToken);
+    return info.changes === 1;
+  }
+
+  private resultBelongsToJob(
+    resultId: string,
+    jobId: string,
+    stationId: string
+  ): boolean {
+    const result = this.db
+      .prepare('SELECT station_id, metadata FROM tide_validation_runs WHERE id = ?')
+      .get(resultId) as { station_id: string; metadata: string } | undefined;
+    if (!result) return false;
+    if (result.station_id !== stationId) return false;
+
+    let metadata: unknown;
+    try {
+      metadata = JSON.parse(result.metadata);
+    } catch {
+      return false;
+    }
+
+    if (metadata && typeof metadata === 'object') {
+      const metadataJobId = (metadata as { jobId?: unknown }).jobId;
+      if (metadataJobId !== undefined && metadataJobId !== null) {
+        return metadataJobId === jobId;
+      }
+      // Legacy result rows predate the job association: only the deterministic
+      // per-job id convention can prove ownership.
+      return resultId === `val-${jobId}`;
+    }
+
+    return resultId === `val-${jobId}`;
   }
 
   public failJob(params: {
@@ -359,11 +439,8 @@ export class ValidationJobRepository {
     this.runImmediate(() => {
       for (const row of interrupted) {
         if (row.result_id) {
-          const resultExists = this.db
-            .prepare('SELECT 1 AS present FROM tide_validation_runs WHERE id = ?')
-            .get(row.result_id) as { present: number } | undefined;
-          if (resultExists) {
-            this.db
+          if (this.resultBelongsToJob(row.result_id, row.id, row.station_id)) {
+            const info = this.db
               .prepare(
                 `UPDATE hydrographic_validation_jobs
                  SET status = 'SUCCEEDED',
@@ -374,12 +451,18 @@ export class ValidationJobRepository {
                      lease_expires_at_utc = NULL,
                      error_code = NULL,
                      error_message = NULL
-                 WHERE id = ? AND status = 'RUNNING'`
+                 WHERE id = ? AND status = 'RUNNING' AND lease_token = ?`
               )
-              .run(params.nowUtc, params.nowUtc, row.id);
-            completed++;
+              .run(params.nowUtc, params.nowUtc, row.id, row.lease_token);
+            if (info.changes === 1) {
+              completed++;
+              continue;
+            }
+            // The lease was handed over concurrently; the current owner resolves it.
             continue;
           }
+          // A result row exists but does not belong to this job: drop the stale
+          // association so the job is recomputed instead of inheriting foreign data.
         }
 
         if (row.attempts >= row.max_attempts) {

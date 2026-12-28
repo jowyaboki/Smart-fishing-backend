@@ -224,6 +224,8 @@ export interface TideValidationRun {
     datumVerificationStatus: DatumVerificationStatus;
     benchmarkProof?: DatumVerificationBenchmarkProof;
     predictionResolutionMinutes: number;
+    /** Job that produced this run, when persisted through the async validation job pipeline. */
+    jobId?: string | null;
     notes: string;
   };
 }

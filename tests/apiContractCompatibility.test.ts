@@ -6,6 +6,11 @@ import jwt from 'jsonwebtoken';
 import { createApp } from '../src/app';
 import { config } from '../src/config';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
+import { HydrographicRepository } from '../src/data/hydrographicRepository';
+import { ValidationJobRepository } from '../src/data/validationJobRepository';
+import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
+import { HydrographicValidationJobWorker } from '../src/services/hydrographic/validationJobWorker';
+import { MoroccanHarmonicTideProvider } from '../src/services/marine/tides/harmonicTideProvider';
 import { MarineService } from '../src/services/marineService';
 import { resetGeminiResilience } from '../src/services/aiAssistantService';
 import { metricsService } from '../src/services/observability/metricsService';
@@ -232,6 +237,30 @@ function expectHydrographicValidationRunShape(run: Record<string, unknown>): voi
   expect(typeof metadata.notes).toBe('string');
 }
 
+async function waitForJobAndRun(
+  app: express.Express,
+  token: string,
+  jobId: string
+): Promise<{ job: any; run: any }> {
+  const deadline = Date.now() + 20000;
+  let job: any;
+  do {
+    const res = await request(app)
+      .get(`/api/v1/hydrographic/validation-jobs/${jobId}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(res.status).toBe(200);
+    job = res.body;
+    if (job.status === 'SUCCEEDED' || job.status === 'FAILED') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  } while (Date.now() < deadline);
+  expect(job.status).toBe('SUCCEEDED');
+  expect(job.resultId).toBe(`val-${job.jobId}`);
+
+  const runRes = await request(app).get(`/api/v1/hydrographic/validations/${job.resultId}`);
+  expect(runRes.status).toBe(200);
+  return { job, run: runRes.body };
+}
+
 function makeOpenMeteoPayloads(hours = 24): { marine: object; weather: object } {
   const startMs = Date.UTC(2026, 10, 8, 0, 0, 0);
   const time: string[] = [];
@@ -286,6 +315,7 @@ async function registerUser(
 describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () => {
   let app: express.Express;
   let db: DatabaseType;
+  let worker: HydrographicValidationJobWorker;
   const originalFetch = globalThis.fetch;
   const originalGeminiKey = config.geminiApiKey;
   let fetchGuard: ReturnType<typeof vi.fn>;
@@ -301,11 +331,29 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
 
     fetchGuard = vi.fn().mockRejectedValue(new Error('Unexpected real network call in contract test'));
     globalThis.fetch = fetchGuard as unknown as typeof globalThis.fetch;
-    app = createApp();
+
+    const hydroRepo = new HydrographicRepository(db);
+    const jobRepo = new ValidationJobRepository(db);
+    worker = new HydrographicValidationJobWorker({
+      repo: jobRepo,
+      validationEngine: new EmpiricalValidationEngine(
+        hydroRepo,
+        new MoroccanHarmonicTideProvider()
+      ),
+      pollIntervalMs: 5,
+      logger: {
+        info: (): void => undefined,
+        warn: (): void => undefined,
+        error: (): void => undefined,
+      },
+    });
+    app = createApp({ jobWorker: worker });
+    worker.start();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     expect(fetchGuard).not.toHaveBeenCalled();
+    await worker.stop(2000);
     globalThis.fetch = originalFetch;
     config.geminiApiKey = originalGeminiKey;
     MarineService.resetProviders();
@@ -763,9 +811,18 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
         });
       expect(validateRes.status).toBe(202);
       expectRequestIdHeader(validateRes);
-      expectHydrographicValidationRunShape(validateRes.body);
+      expect(typeof validateRes.body.jobId).toBe('string');
+      expect(validateRes.body.id).toBe(validateRes.body.jobId);
       expect(validateRes.body.stationId).toBe(stationId);
-      const runId = validateRes.body.id as string;
+      expect(validateRes.body.status).toBe('QUEUED');
+      expect(validateRes.body.statusUrl).toBe(
+        `/api/v1/hydrographic/validation-jobs/${validateRes.body.jobId}`
+      );
+
+      const { run } = await waitForJobAndRun(app, token, validateRes.body.jobId);
+      expectHydrographicValidationRunShape(run);
+      expect(run.stationId).toBe(stationId);
+      const runId = run.id;
 
       const missingValidateRes = await request(app)
         .post('/api/v1/hydrographic/stations/unknown-station/validate')
@@ -1144,6 +1201,7 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       const hydroTokenP = hydroLoginP.body.token;
 
       // Generate 3 validation runs (well under the 10-run user rate limit)
+      const jobIds: string[] = [];
       for (let i = 0; i < 3; i++) {
         const valRes = await request(app)
           .post('/api/v1/hydrographic/stations/casablanca-port/validate')
@@ -1153,6 +1211,10 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
             endDateUtc: `2026-11-0${i + 2}T00:00:00Z`,
           });
         expect(valRes.status).toBe(202);
+        jobIds.push(valRes.body.jobId);
+      }
+      for (const jobId of jobIds) {
+        await waitForJobAndRun(app, hydroTokenP, jobId);
       }
 
       const defaultRes = await request(app).get(
