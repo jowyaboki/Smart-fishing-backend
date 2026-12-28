@@ -438,32 +438,32 @@ export class ValidationJobRepository {
 
     this.runImmediate(() => {
       for (const row of interrupted) {
-        if (row.result_id) {
-          if (this.resultBelongsToJob(row.result_id, row.id, row.station_id)) {
-            const info = this.db
-              .prepare(
-                `UPDATE hydrographic_validation_jobs
-                 SET status = 'SUCCEEDED',
-                     completed_at_utc = ?,
-                     updated_at_utc = ?,
-                     lease_token = NULL,
-                     worker_id = NULL,
-                     lease_expires_at_utc = NULL,
-                     error_code = NULL,
-                     error_message = NULL
-                 WHERE id = ? AND status = 'RUNNING' AND lease_token = ?`
-              )
-              .run(params.nowUtc, params.nowUtc, row.id, row.lease_token);
-            if (info.changes === 1) {
-              completed++;
-              continue;
-            }
-            // The lease was handed over concurrently; the current owner resolves it.
+        const candidateResultId = row.result_id ?? `val-${row.id}`;
+        if (this.resultBelongsToJob(candidateResultId, row.id, row.station_id)) {
+          const info = this.db
+            .prepare(
+              `UPDATE hydrographic_validation_jobs
+               SET status = 'SUCCEEDED',
+                   result_id = ?,
+                   completed_at_utc = ?,
+                   updated_at_utc = ?,
+                   lease_token = NULL,
+                   worker_id = NULL,
+                   lease_expires_at_utc = NULL,
+                   error_code = NULL,
+                   error_message = NULL
+               WHERE id = ? AND status = 'RUNNING' AND lease_token = ?`
+            )
+            .run(candidateResultId, params.nowUtc, params.nowUtc, row.id, row.lease_token);
+          if (info.changes === 1) {
+            completed++;
             continue;
           }
-          // A result row exists but does not belong to this job: drop the stale
-          // association so the job is recomputed instead of inheriting foreign data.
+          // The lease was handed over concurrently; the current owner resolves it.
+          continue;
         }
+        // A result row exists but does not belong to this job: drop the stale
+        // association so the job is recomputed instead of inheriting foreign data.
 
         if (row.attempts >= row.max_attempts) {
           this.db
