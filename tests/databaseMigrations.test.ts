@@ -23,6 +23,7 @@ import { EncyclopediaService } from '../src/services/encyclopediaService';
 import { HydrographicRepository } from '../src/data/hydrographicRepository';
 import { EmpiricalValidationEngine } from '../src/services/hydrographic/empiricalValidationService';
 import { TideValidationRun } from '../src/domain/tideValidationModels';
+import { isStorageUtcIso } from '../src/utils/temporal';
 
 function createTempDbPath(): { dir: string; dbPath: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-sqlite-t13-t2-'));
@@ -1417,5 +1418,194 @@ describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
       reopened.prepare(`UPDATE fishing_sessions SET title = ? WHERE id = ?`).run('Renamed', 's-amb')
     ).not.toThrow();
     reopened.close();
+  });
+});
+
+describe('P0-02-R3: validation calendaire SQL des timestamps UTC', () => {
+  function createV5DbWithSession(): DatabaseType {
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS);
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+    ).run('u-cal', 'cal@example.com', 'hash', 'Cal', '2026-01-01T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, end_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      's-cal',
+      'u-cal',
+      'Cal Session',
+      'Spot',
+      33.5,
+      -7.6,
+      '2026-12-18T14:00:00.000Z',
+      null,
+      '2026-01-01T00:00:00.000Z'
+    );
+    db.prepare(
+      `INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run('c-cal', 's-cal', 'u-cal', 'Sargo', '2026-12-18T14:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    return db;
+  }
+
+  const invalidCalendar = [
+    '2026-02-30T14:00:00.000Z',
+    '2026-04-31T14:00:00.000Z',
+    '2026-13-18T14:00:00.000Z',
+    '2026-12-18T25:00:00.000Z',
+    '2026-12-18T14:60:00.000Z',
+    '2026-12-18T14:00:60.000Z',
+    '2025-02-29T14:00:00.000Z',
+  ];
+  const validCalendar = [
+    '2024-02-29T14:00:00.000Z',
+    '2026-12-18T14:00:00.000Z',
+  ];
+
+  for (const value of invalidCalendar) {
+    it(`rejette en SQL direct INSERT start_time invalide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run('s-inv', 'u-cal', 'T', 'Sp', 33.5, -7.6, value, '2026-01-01T00:00:00.000Z')
+      ).toThrow();
+    });
+
+    it(`rejette en SQL direct UPDATE start_time invalide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(value, 's-cal')
+      ).toThrow();
+      expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-cal').start_time).toBe(
+        '2026-12-18T14:00:00.000Z'
+      );
+    });
+
+    it(`rejette en SQL direct UPDATE caught_at invalide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db.prepare(`UPDATE catch_records SET caught_at = ? WHERE id = ?`).run(value, 'c-cal')
+      ).toThrow();
+      expect(db.prepare(`SELECT caught_at FROM catch_records WHERE id = ?`).get('c-cal').caught_at).toBe(
+        '2026-12-18T14:00:00.000Z'
+      );
+    });
+  }
+
+  for (const value of validCalendar) {
+    it(`accepte en SQL direct INSERT start_time valide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run('s-val', 'u-cal', 'T', 'Sp', 33.5, -7.6, value, '2026-01-01T00:00:00.000Z')
+      ).not.toThrow();
+    });
+
+    it(`accepte en SQL direct UPDATE start_time valide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(value, 's-cal')
+      ).not.toThrow();
+      expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-cal').start_time).toBe(
+        value
+      );
+    });
+
+    it(`accepte en SQL direct UPDATE caught_at valide: ${value}`, () => {
+      const db = createV5DbWithSession();
+      expect(() =>
+        db.prepare(`UPDATE catch_records SET caught_at = ? WHERE id = ?`).run(value, 'c-cal')
+      ).not.toThrow();
+      expect(db.prepare(`SELECT caught_at FROM catch_records WHERE id = ?`).get('c-cal').caught_at).toBe(
+        value
+      );
+    });
+  }
+
+  it('résultats SQL cohérents avec isStorageUtcIso / parseInstantUtc pour tous les cas', () => {
+    const all = [...invalidCalendar, ...validCalendar];
+    for (const value of all) {
+      const jsValid = isStorageUtcIso(value);
+      const db = createV5DbWithSession();
+      let sqlAccepted = false;
+      try {
+        db.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(value, 's-cal');
+        sqlAccepted = true;
+      } catch {
+        sqlAccepted = false;
+      }
+      expect(sqlAccepted, `cohérence pour ${value}: SQL=${sqlAccepted} JS=${jsValid}`).toBe(jsValid);
+    }
+  });
+
+  it('champ non temporel modifiable sur ligne avec timestamp valide, quarantaine préservée si ambiguë', () => {
+    const db = createV5DbWithSession();
+    expect(() =>
+      db.prepare(`UPDATE fishing_sessions SET title = ? WHERE id = ?`).run('Renamed', 's-cal')
+    ).not.toThrow();
+    expect(db.prepare(`SELECT title FROM fishing_sessions WHERE id = ?`).get('s-cal').title).toBe('Renamed');
+    expect(db.prepare(`SELECT start_time FROM fishing_sessions WHERE id = ?`).get('s-cal').start_time).toBe(
+      '2026-12-18T14:00:00.000Z'
+    );
+  });
+
+  it('correction explicite UTC résout la quarantaine après fermeture/réouverture', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-r3-persist-'));
+    const fpath = path.join(dir, 'cal.db');
+    const db = new Database(fpath);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 4)); // V4 with ambiguous naive timestamp
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+    ).run('u-cal', 'cal@example.com', 'hash', 'Cal', '2026-01-01T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, end_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      's-cal',
+      'u-cal',
+      'Old',
+      'Sp',
+      33.5,
+      -7.6,
+      '2026-12-18T14:00:00',
+      null,
+      '2026-01-01T00:00:00.000Z'
+    );
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // V5 -> ambiguous quarantined
+    const nAmb1 = db
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('fishing_sessions', 's-cal', 'start_time') as { n: number };
+    expect(nAmb1.n).toBe(1);
+    db.close();
+
+    const reopened = new Database(fpath);
+    reopened.pragma('foreign_keys = ON');
+    expect(getSchemaVersion(reopened)).toBe(5);
+    // correction explicite vers UTC valide
+    expect(() =>
+      reopened.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(
+        '2026-12-18T14:00:00.000Z',
+        's-cal'
+      )
+    ).not.toThrow();
+    const nAmb2 = reopened
+      .prepare(
+        `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
+      )
+      .get('fishing_sessions', 's-cal', 'start_time') as { n: number };
+    expect(nAmb2.n).toBe(0);
+    reopened.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
