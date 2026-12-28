@@ -2,13 +2,22 @@
 
 Initial SHA: 96a2ee66e20e63567508d0c6cf3ce7cb86ecff0d
 
-Final SHA: 6d74da2b5376d0066b83d92a14fc4e3697e0bf7f (HEAD; working tree contains the Ticket 2 changes and is intentionally uncommitted; no commit/push/deploy performed)
+Ticket 2 commit (GitHub origin/main verified via git): 2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d — "feat(shutdown): implement operation tracking for safe database shutdown". The Ticket 2 changes ARE committed and pushed (origin/main == local HEAD == 2d3262d). The working tree was clean at that commit before the corrective work below.
+
+Corrective task P0-03 R1 baseline / final SHA: 2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d — no new commit or push was performed as part of this corrective task; corrective changes remain uncommitted in the working tree (this environment's working tree) awaiting CTO review. GitHub origin/main remains at 2d3262d.
 
 ## Modified files
+Ticket 2 (committed in 2d3262d, origin/main verified):
 - src/shutdown/operationTracker.ts (new)
 - src/server.ts
 - src/app.ts
 - tests/serverShutdown.test.ts
+
+Corrective task P0-03 R1 (uncommitted working-tree changes in this environment):
+- src/shutdown/operationTracker.ts — added the Express `Request` augmentation (`req.operationTracker`) and the `runTrackedOperation(req, operation)` helper for explicitly deferred DB work (handle released in a finally; the operation is refused without execution when the shutdown has already begun).
+- src/app.ts — the request-tracking middleware now exposes the injected tracker on `req.operationTracker` and fails closed (503) if `beginOperation()` throws; new optional `configureApp` hook, invoked after the standard route registrations and before the 404 handler, allows integration tests to register routes that traverse the real tracking middleware.
+- tests/appOperationTracking.test.ts (new) — 10 real `createApp()` middleware integration tests.
+- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-Report.md — this correction (SHAs, `401/43` -> `401, 403`, mechanism description, new tests).
 
 Previously modified (Ticket 1, retained unchanged):
 - src/services/hydrographic/validationJobWorker.ts
@@ -24,7 +33,19 @@ Previously modified (Ticket 1, retained unchanged):
 - tests/tideValidationEngine.test.ts
 
 ## HTTP contract
-`POST /api/v1/hydrographic/stations/:id/validate` returns `202` with `jobId`, `id` alias, `stationId`, `status: 'QUEUED'`, `statusUrl`, and `createdAtUtc`; it does not return a synchronous run. Poll `GET /api/v1/hydrographic/validation-jobs/:jobId`, then use `job.resultId` with `GET /api/v1/hydrographic/validations/:resultId`. Job IDs are UUIDs and result IDs follow `val-${job.id}`. Statuses are `QUEUED|RUNNING|SUCCEEDED|FAILED` with attempts/max-attempts, lease/worker metadata, and error code/message. `503` is returned when no worker is installed or the worker is not accepting jobs; `400` (Zod/workload), `404` (station/run), `401/43`, and `429` behavior is preserved. A single-bound request whose implied period (missing bound completed with `now`) exceeds 50,000 prediction points returns the legacy `400` before job creation.
+`POST /api/v1/hydrographic/stations/:id/validate` returns `202` with `jobId`, `id` alias, `stationId`, `status: 'QUEUED'`, `statusUrl`, and `createdAtUtc`; it does not return a synchronous run. Poll `GET /api/v1/hydrographic/validation-jobs/:jobId`, then use `job.resultId` with `GET /api/v1/hydrographic/validations/:resultId`. Job IDs are UUIDs and result IDs follow `val-${job.id}`. Statuses are `QUEUED|RUNNING|SUCCEEDED|FAILED` with attempts/max-attempts, lease/worker metadata, and error code/message. `503` is returned when no worker is installed or the worker is not accepting jobs; `400` (Zod/workload), `404` (station/run), `401` and `403`, and `429` behavior is preserved. A single-bound request whose implied period (missing bound completed with `now`) exceeds 50,000 prediction points returns the legacy `400` before job creation.
+
+## Execution path trace (TASK 1 findings)
+
+Inspected: `src/app.ts`, `src/server.ts`, `src/routes/*.ts`, `src/services/**`, `src/shutdown/operationTracker.ts`, `tests/serverShutdown.test.ts`.
+
+- `src/routes/` — all handlers complete their SQLite work (better-sqlite3 synchronous `db.prepare(...).get/all/run` via the services: `authService`, `sessionService`, `journalService`, `encyclopediaService`, `hydrographicService`/`validationJobRepository`) before sending the HTTP response, or `await` an external async provider (marine forecast/tides) and respond afterwards. No production route currently continues DB work after sending the response.
+- `src/services/` — no fire-and-forget / deferred SQLite access found. `BoundedMarineCache` and `RequestDeduplicator` are in-memory only.
+- Background SQLite consumer: `HydrographicValidationJobWorker` (background poll loop executing validation jobs against the repositories/engine). It is drained by `stopWorker()` in shutdown step B (before HTTP/SQLite), not by the operation tracker, and its cancellation/lease/recovery logic is unchanged by this correction.
+- `src/app.ts` — the tracking middleware automatically covers every request until `res.finish`/`res.close`; it did NOT expose the injected tracker to handlers, so post-response work had no accessible tracking mechanism. That was the integration gap corrected by P0-03 R1.
+- `tests/serverShutdown.test.ts` — the Ticket 2 tests used raw `http.createServer()` handlers that manually called `tracker.beginOperation()`, so the real `createApp()` middleware was never exercised.
+
+The corrected mechanism (below) covers both cases: request-scoped operations are tracked by the middleware, and explicitly deferred post-response DB work is tracked via `runTrackedOperation(req, ...)` using the injected tracker exposed on the request.
 
 ## Shutdown (Ticket 1 + Ticket 2)
 
@@ -41,7 +62,7 @@ A single `OperationTracker` instance is shared between the Express request-track
 - `waitForDrain(timeoutMs)` — resolves `'completed'` when the active count reaches 0, `'timeout'` otherwise.
 - `getActiveCount()` / `isShuttingDown()` — observable state.
 
-The Express middleware (registered in `src/app.ts` when `operationTracker` is provided) calls `beginOperation()` on every request and releases the handle on `res.finish`/`res.close`. Handlers that keep working after sending the response (e.g. deferred DB writes) must additionally call `tracker.beginOperation()` themselves and release it when done, so the response closing is not mistaken for handler termination.
+The Express middleware (registered in `src/app.ts` when `operationTracker` is provided) calls `beginOperation()` on every request, exposes the tracker on `req.operationTracker`, and releases the request handle on `res.finish`/`res.close`. If `beginOperation()` throws, the request is refused with 503 before any handler runs (fail closed, no false zero active count). Handlers that keep working after sending the response register a separate tracked operation via `runTrackedOperation(req, ...)` and release it in a finally block, so a response close is never mistaken for handler termination. Handlers that call `beginOperation()` when `beginShutdown()` has already been called receive `null` (refusal) — new operations are forbidden during shutdown.
 
 #### Shutdown order (strict)
 A. `tracker.beginShutdown()` — refuse new operations and new requests (503).
@@ -63,13 +84,26 @@ If HTTP drainage or DB operation drainage exceeds the delay, or `server.close()`
 The shutdown is idempotent: concurrent SIGTERM/SIGINT signals result in a single shutdown run.
 
 ## Tests / verification
-Commands and results:
-- `npx vitest run --testTimeout=20000 --reporter=dot` -> 46 files, 637 tests passed.
-- `npx vitest run tests/serverShutdown.test.ts --testTimeout=20000 --reporter=dot` -> 29 tests passed.
+Commands and results (corrective task P0-03 R1):
+- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 647 tests passed (including the 10 new `createApp()` integration tests).
+- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 10 tests passed.
+- `npx vitest run tests/serverShutdown.test.ts --testTimeout=20000 --reporter=dot` -> 29 tests passed (unchanged).
 - `npx tsc --noEmit` -> clean.
 - `npm run build` -> clean.
 
 No skipped/ignored/disabled or removed tests. No `// TODO`/`// FIXME`.
+
+`tests/appOperationTracking.test.ts` (new, P0-03 R1) drives the REAL `createApp()` middleware (no hand-rolled HTTP handlers) with the real `OperationTracker` and a real in-memory SQLite database:
+1. a normal DB-backed HTTP request is tracked (active count 1 while the handler performs SQLite work; tracker exposed on `req.operationTracker`);
+2. shutdown begins while a request is active -> SQLite stays open, the request completes, exit 0;
+3. new requests are rejected with 503 after shutdown begins;
+4. a handler that continues async work after response completion remains tracked until its work finishes;
+5. a deferred DB operation remains tracked until completion (SQLite refused close until it finished);
+6. client disconnect does not release a still-active DB operation (request handle released on close; deferred op survives);
+7. SQLite is not closed while a tracked operation remains active and closes after the drain;
+8. SQLite closes normally after all operations drain;
+9. a tracking exception fails closed (503, handler never executed, no false zero active count);
+10. `createApp()` without a tracker is unaffected.
 
 `tests/serverShutdown.test.ts` now demonstrates, with a real HTTP server and a real SQLite database:
 - normal handler completion -> SQLite closes after the handler ends;
@@ -93,7 +127,7 @@ Tests verify event ordering and that SQLite cannot be used after close. No test 
 - Engine cancellation is cooperative at checkpoints; a provider call already in flight may complete until the next checkpoint.
 - Job retries are capped by `maxAttempts`; long jobs rely on the lease heartbeat.
 - API contract change: `POST /validate` is asynchronous `202` (was synchronous `200`); clients must poll.
-- No commit/push/deploy performed.
+- GitHub state vs. AI Studio working-tree state (P0-03 R1): GitHub `origin/main` == local HEAD == `2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d` (Ticket 2 commit present and verified). The working tree was clean at that commit before the corrective work; after the corrective task the working tree contains the uncommitted modifications listed above (no new commit or push performed, awaiting CTO review).
 
 ## Verdict
-Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety) implemented: operation tracking, strict shutdown order, refusal to close SQLite on timeout/error, idempotent signals, and 29 shutdown tests. Full suite, typecheck, and build are green. Ticket 2 is NOT declared complete; awaiting CTO review. No commit/push/deploy performed.
+Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety) implemented: operation tracking, strict shutdown order, refusal to close SQLite on timeout/error, idempotent signals, and 29 shutdown tests; committed and pushed as `2d3262d` (origin/main verified). Corrective task P0-03 R1 closed the integration gap: the injected tracker is now exposed to handlers on `req.operationTracker`, deferred post-response DB work is tracked through `runTrackedOperation()` until actual completion, tracking failures fail closed, and the real `createApp()` middleware is covered by 10 dedicated integration tests. Full suite (47 files / 647 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review. This corrective task performed no new commit or push; the changes remain in the working tree as listed above.

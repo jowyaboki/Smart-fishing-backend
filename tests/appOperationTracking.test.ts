@@ -1,0 +1,498 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import request from 'supertest';
+import http from 'http';
+import Database from 'better-sqlite3';
+import { createApp } from '../src/app';
+import {
+  createGracefulShutdown,
+  ClosableServer,
+  ShutdownLogger,
+} from '../src/server';
+import {
+  OperationHandle,
+  OperationTracker,
+  runTrackedOperation,
+} from '../src/shutdown/operationTracker';
+import { closeDatabase, setDatabaseForTesting } from '../src/data/database';
+
+function createMockLogger(): ShutdownLogger & {
+  infoCalls: Array<[string, Record<string, unknown>?]>;
+  errorCalls: Array<[string, Record<string, unknown>?]>;
+} {
+  const infoCalls: Array<[string, Record<string, unknown>?]> = [];
+  const errorCalls: Array<[string, Record<string, unknown>?]> = [];
+  return {
+    infoCalls,
+    errorCalls,
+    info: (message, meta) => {
+      infoCalls.push([message, meta]);
+    },
+    error: (message, meta) => {
+      errorCalls.push([message, meta]);
+    },
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(
+  condition: () => boolean,
+  timeoutMs = 5000,
+  intervalMs = 10
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) {
+      return;
+    }
+    await delay(intervalMs);
+  }
+  throw new Error('waitUntil timed out');
+}
+
+function idleWorker() {
+  return async () => ({ idle: true, activeJobCount: 0, jobIds: [] });
+}
+
+const notListeningServer: ClosableServer = {
+  listening: false,
+  close: (cb) => {
+    cb?.();
+  },
+};
+
+afterEach(() => {
+  closeDatabase();
+});
+
+function createFreshDb(): Database {
+  closeDatabase();
+  const db = new Database(':memory:');
+  setDatabaseForTesting(db);
+  return db;
+}
+
+describe('createApp() operation tracking middleware integration (P0-03 R1)', () => {
+  it('1. tracks a normal DB-backed HTTP request through the real createApp() middleware', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let activeDuringHandler = -1;
+    let trackerAccessibleToHandler = false;
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/db-backed', (req, res) => {
+          activeDuringHandler = tracker.getActiveCount();
+          trackerAccessibleToHandler = req.operationTracker === tracker;
+          const row = db.prepare('SELECT 1 as alive').get() as { alive: number };
+          res.json({ alive: row.alive });
+        });
+      },
+    });
+
+    const res = await request(app).get('/__t/db-backed');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ alive: 1 });
+    // The request-level operation is active while the handler performs SQLite work.
+    expect(activeDuringHandler).toBe(1);
+    // The injected tracker is exposed to route handlers.
+    expect(trackerAccessibleToHandler).toBe(true);
+
+    await waitUntil(() => tracker.getActiveCount() === 0);
+    expect(tracker.getActiveCount()).toBe(0);
+  });
+
+  it('2. refuses to close SQLite while an active request is in flight and rejects new requests with 503', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let handlerEntered = false;
+    let closeDbCalled = false;
+    const closeSpy = () => {
+      closeDbCalled = true;
+      closeDatabase();
+    };
+    const exitCodes: number[] = [];
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/hang', async (_req, res) => {
+          handlerEntered = true;
+          await gate;
+          db.prepare('SELECT 1 as alive').get();
+          res.json({ ok: true });
+        });
+      },
+    });
+
+    const responsePromise = request(app)
+      .get('/__t/hang')
+      .then((response) => response);
+
+    await waitUntil(() => handlerEntered && tracker.getActiveCount() === 1);
+
+    const controller = createGracefulShutdown({
+      server: notListeningServer,
+      closeDatabase: closeSpy,
+      stopWorker: idleWorker(),
+      timeoutMs: 5000,
+      exit: (code) => exitCodes.push(code),
+      logger: createMockLogger(),
+      operationTracker: tracker,
+    });
+
+    const shutdownPromise = controller.shutdown('SIGTERM');
+    await delay(50);
+
+    // The in-flight request is still active: SQLite must stay open.
+    expect(tracker.getActiveCount()).toBe(1);
+    expect(db.open).toBe(true);
+    expect(closeDbCalled).toBe(false);
+
+    // New requests are rejected with 503 once shutdown has begun.
+    const rejected = await request(app).get('/health');
+    expect(rejected.status).toBe(503);
+    expect(rejected.body).toEqual({ error: 'service shutting down' });
+
+    releaseGate();
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true });
+
+    expect(await shutdownPromise).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(closeDbCalled).toBe(true);
+    expect(db.open).toBe(false);
+  });
+
+  it('3. rejects new requests with 503 after beginShutdown() has been called', async () => {
+    createFreshDb();
+    const tracker = new OperationTracker();
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/allowed', (_req, res) => {
+          res.json({ ok: true });
+        });
+      },
+    });
+
+    const before = await request(app).get('/__t/allowed');
+    expect(before.status).toBe(200);
+
+    tracker.beginShutdown();
+
+    const after = await request(app).get('/__t/allowed');
+    expect(after.status).toBe(503);
+    expect(after.body).toEqual({ error: 'service shutting down' });
+    expect(tracker.getActiveCount()).toBe(0);
+    expect(tracker.beginOperation()).toBeNull();
+  });
+
+  it('4. keeps a handler that continues asynchronous work after response completion tracked until it finishes', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let workFinished = false;
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/continue', (req, res) => {
+          res.json({ accepted: true });
+          void runTrackedOperation(req, async () => {
+            await gate;
+            db.prepare('SELECT 1 as alive').get();
+            workFinished = true;
+          });
+        });
+      },
+    });
+
+    const res = await request(app).get('/__t/continue');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ accepted: true });
+
+    // The response is complete but the deferred handler work is still tracked.
+    await waitUntil(() => tracker.getActiveCount() === 1 && !workFinished);
+
+    releaseGate();
+    await waitUntil(() => workFinished && tracker.getActiveCount() === 0);
+    expect(tracker.getActiveCount()).toBe(0);
+  });
+
+  it('5. keeps a deferred DB operation tracked until completion and refuses to close SQLite before it finishes', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const outcomes: Array<{ ran: boolean; result?: unknown; reason?: string }> = [];
+    let deferredCompleted!: () => void;
+    const completedPromise = new Promise<void>((resolve) => {
+      deferredCompleted = resolve;
+    });
+    let closeDbCalled = false;
+    const closeSpy = () => {
+      closeDbCalled = true;
+      closeDatabase();
+    };
+    const exitCodes: number[] = [];
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/deferred-db', (req, res) => {
+          res.json({ accepted: true });
+          void runTrackedOperation(req, async () => {
+            await gate;
+            const row = db.prepare('SELECT 42 AS value').get() as { value: number };
+            return row.value;
+          }).then((outcome) => {
+            outcomes.push(outcome as { ran: boolean; result?: unknown; reason?: string });
+            deferredCompleted();
+          });
+        });
+      },
+    });
+
+    const res = await request(app).get('/__t/deferred-db');
+    expect(res.status).toBe(200);
+    await waitUntil(() => tracker.getActiveCount() === 1);
+
+    const controller = createGracefulShutdown({
+      server: notListeningServer,
+      closeDatabase: closeSpy,
+      stopWorker: idleWorker(),
+      timeoutMs: 5000,
+      exit: (code) => exitCodes.push(code),
+      logger: createMockLogger(),
+      operationTracker: tracker,
+    });
+
+    const shutdownPromise = controller.shutdown('SIGTERM');
+    await delay(50);
+
+    // The deferred DB operation is still pending: SQLite must stay open.
+    expect(tracker.getActiveCount()).toBe(1);
+    expect(db.open).toBe(true);
+    expect(closeDbCalled).toBe(false);
+
+    releaseGate();
+    await completedPromise;
+
+    expect(outcomes).toEqual([{ ran: true, result: 42 }]);
+    expect(await shutdownPromise).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(tracker.getActiveCount()).toBe(0);
+    expect(closeDbCalled).toBe(true);
+    expect(db.open).toBe(false);
+  });
+
+  it('6. does not release a still-active DB operation when the client disconnects', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let handlerEntered = false;
+    let closeDbCalled = false;
+    const closeSpy = () => {
+      closeDbCalled = true;
+      closeDatabase();
+    };
+    const exitCodes: number[] = [];
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/abort', (req, _res) => {
+          handlerEntered = true;
+          void runTrackedOperation(req, async () => {
+            await gate;
+            db.prepare('SELECT 1 as alive').get();
+          });
+          // No response is sent: the client aborts while the DB op is active.
+        });
+      },
+    });
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Unexpected server address');
+      }
+
+      const clientReq = http.request({
+        host: '127.0.0.1',
+        port: address.port,
+        path: '/__t/abort',
+        method: 'GET',
+      });
+      clientReq.on('error', () => {
+        /* expected after the intentional abort */
+      });
+      clientReq.end();
+
+      // Request-level op (1) + deferred DB op (1).
+      await waitUntil(() => handlerEntered && tracker.getActiveCount() === 2);
+
+      clientReq.destroy();
+
+      // The request handle is released on connection close, but the deferred DB
+      // operation must remain active until it finishes on its own.
+      await waitUntil(() => tracker.getActiveCount() === 1);
+      expect(db.open).toBe(true);
+
+      const controller = createGracefulShutdown({
+        server,
+        closeDatabase: closeSpy,
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      const shutdownPromise = controller.shutdown('SIGTERM');
+      await delay(100);
+
+      expect(tracker.getActiveCount()).toBe(1);
+      expect(db.open).toBe(true);
+      expect(closeDbCalled).toBe(false);
+
+      releaseGate();
+      expect(await shutdownPromise).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('7. does not close SQLite while a tracked operation remains active and closes after the drain', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let closeDbCalled = false;
+    const closeSpy = () => {
+      closeDbCalled = true;
+      closeDatabase();
+    };
+    const exitCodes: number[] = [];
+
+    const handle = tracker.beginOperation();
+    expect(handle).not.toBeNull();
+    expect(tracker.getActiveCount()).toBe(1);
+
+    const controller = createGracefulShutdown({
+      server: notListeningServer,
+      closeDatabase: closeSpy,
+      stopWorker: idleWorker(),
+      timeoutMs: 5000,
+      exit: (code) => exitCodes.push(code),
+      logger: createMockLogger(),
+      operationTracker: tracker,
+    });
+
+    const shutdownPromise = controller.shutdown('SIGTERM');
+    await delay(50);
+
+    expect(closeDbCalled).toBe(false);
+    expect(db.open).toBe(true);
+
+    handle!.release();
+    expect(await shutdownPromise).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(closeDbCalled).toBe(true);
+    expect(db.open).toBe(false);
+  });
+
+  it('8. closes SQLite normally after all operations drain', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let closeDbCalled = false;
+    const closeSpy = () => {
+      closeDbCalled = true;
+      closeDatabase();
+    };
+    const exitCodes: number[] = [];
+
+    const app = createApp({ operationTracker: tracker });
+    const res = await request(app).get('/health');
+    expect(res.status).toBe(200);
+    expect(tracker.getActiveCount()).toBe(0);
+
+    const controller = createGracefulShutdown({
+      server: notListeningServer,
+      closeDatabase: closeSpy,
+      stopWorker: idleWorker(),
+      timeoutMs: 5000,
+      exit: (code) => exitCodes.push(code),
+      logger: createMockLogger(),
+      operationTracker: tracker,
+    });
+
+    expect(await controller.shutdown('SIGTERM')).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(closeDbCalled).toBe(true);
+    expect(db.open).toBe(false);
+  });
+
+  it('9. fails closed on a tracking exception instead of silently producing a false zero active count', async () => {
+    createFreshDb();
+
+    class ThrowingTracker extends OperationTracker {
+      override beginOperation(): OperationHandle | null {
+        throw new Error('tracking subsystem failure');
+      }
+    }
+
+    const tracker = new ThrowingTracker();
+    let handlerExecuted = false;
+
+    const app = createApp({
+      operationTracker: tracker,
+      configureApp: (a) => {
+        a.get('/__t/probe', (_req, res) => {
+          handlerExecuted = true;
+          res.json({ ok: true });
+        });
+      },
+    });
+
+    const res = await request(app).get('/__t/probe');
+
+    // The request is refused; it never reaches the handler untracked.
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: 'operation tracking unavailable' });
+    expect(handlerExecuted).toBe(false);
+    expect(tracker.getActiveCount()).toBe(0);
+  });
+
+  it('10. does not alter behavior when createApp() is called without a tracker', async () => {
+    createFreshDb();
+    const app = createApp();
+    const res = await request(app).get('/health');
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('ok');
+  });
+});

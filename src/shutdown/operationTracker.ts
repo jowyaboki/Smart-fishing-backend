@@ -1,3 +1,5 @@
+import type { Request } from 'express';
+
 export interface OperationHandle {
   release: () => void;
 }
@@ -109,5 +111,54 @@ export class OperationTracker implements OperationTracker {
     for (const waiter of waiters) {
       waiter();
     }
+  }
+}
+
+/**
+ * Augmente l'interface Request Express pour y ajouter l'accès au tracker d'opérations
+ * injecté via createApp({ operationTracker }).
+ * Les routeurs et handlers peuvent ainsi appeler req.operationTracker.beginOperation()
+ * pour enregistrer une opération DB différée qui restera active jusqu'à son relâchement explicite.
+ */
+declare global {
+  namespace Express {
+    interface Request {
+      operationTracker?: OperationTracker;
+    }
+  }
+}
+
+export type TrackedOperationOutcome<T> =
+  | { ran: true; result: T }
+  | { ran: false; reason: 'shutdown' };
+
+/**
+ * Exécute une opération différée susceptible d'utiliser SQLite après l'envoi
+ * de la réponse HTTP. Le handle d'opération est libéré dans un finally.
+ * Si le tracker injecté est en cours de shutdown, l'opération est refusée
+ * (sans exécution) et le résultat indique le refus.
+ * Sans tracker injecté (createApp appelé sans option), l'opération s'exécute
+ * sans suivi (pas de risque de fermeture prématurée de SQLite par le shutdown).
+ *
+ * @param req - la requête HTTP (doit contenir req.operationTracker)
+ * @param operation - la fonction asynchrone à exécuter (accès SQLite, etc.)
+ * @returns un résultat indiquant si l'opération a été exécutée et le résultat ou le motif du refus.
+ */
+export async function runTrackedOperation<T>(
+  req: Request,
+  operation: () => Promise<T>
+): Promise<TrackedOperationOutcome<T>> {
+  const tracker = req.operationTracker;
+  if (!tracker) {
+    return { ran: true, result: await operation() };
+  }
+  const handle = tracker.beginOperation();
+  if (!handle) {
+    return { ran: false, reason: 'shutdown' };
+  }
+  try {
+    return { ran: true, result: await operation() };
+  } finally {
+    handle.release();
   }
 }

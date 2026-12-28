@@ -18,7 +18,7 @@ import { metricsMiddleware } from './middlewares/metricsMiddleware';
 import { metricsService } from './services/observability/metricsService';
 import { authMiddleware } from './middlewares/authMiddleware';
 import { requireRole } from './middlewares/roleMiddleware';
-import { OperationTracker } from './shutdown/operationTracker';
+import { OperationTracker, type OperationHandle } from './shutdown/operationTracker';
 
 // Define custom Morgan tokens for request correlation and query param sanitization
 morgan.token('id', (req: express.Request) => req.id || '-');
@@ -65,6 +65,12 @@ export interface CreateAppOptions {
   enableMorganInTest?: boolean;
   jobWorker?: HydrographicValidationJobWorker | null;
   operationTracker?: OperationTracker;
+  /**
+   * Optional hook invoked after the standard route registrations and before the
+   * 404 handler. Integration tests use it to register routes that exercise the
+   * real tracking middleware without changing the production route table.
+   */
+  configureApp?: (app: Express) => void;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
@@ -108,15 +114,26 @@ export function createApp(options?: CreateAppOptions): Express {
   // Suivi du cycle de vie des requêtes HTTP pour le shutdown sécurisé de SQLite.
   // Chaque requête ouverte est comptabilisée jusqu'à la fermeture de la réponse.
   // Un handler qui poursuit un traitement asynchrone après avoir envoyé la réponse
-  // doit enregistrer sa propre opération DB (OperationTracker.beginOperation)
-  // pour éviter une fermeture prématurée de la base.
+  // doit enregistrer sa propre opération DB via runTrackedOperation(req, ...)
+  // (accès au tracker injecté via req.operationTracker) et la libérer dans le finally.
   if (operationTracker) {
     app.use((req, res, next) => {
-      const handle = operationTracker.beginOperation();
+      let handle: OperationHandle | null;
+      try {
+        handle = operationTracker.beginOperation();
+      } catch {
+        // Un échec du suivi ne doit jamais laisser la requête s'exécuter sans
+        // comptage : on refuse la requête.
+        res.status(503).json({ error: 'operation tracking unavailable' });
+        return;
+      }
       if (!handle) {
         res.status(503).json({ error: 'service shutting down' });
         return;
       }
+      // Expose le tracker injecté à la requête pour les handlers qui doivent
+      // enregistrer des opérations différées (voir runTrackedOperation).
+      req.operationTracker = operationTracker;
       const release = handle.release;
       const onResponseEnd = () => {
         release();
@@ -174,6 +191,13 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use('/api/v1/ai', aiRoutes);
   app.use('/api/v1/encyclopedia', encyclopediaRoutes);
   app.use('/api/v1/hydrographic', createHydrographicRouter({ jobWorker }));
+
+  // Hook optionnel pour l'enregistrement de routes supplémentaires (ex. tests
+  // d'intégration) avant le handler 404, afin qu'elles traversent le pipeline
+  // complet du middleware de suivi.
+  if (options?.configureApp) {
+    options.configureApp(app);
+  }
 
   // 404 handler
   app.use((_req, res) => {
