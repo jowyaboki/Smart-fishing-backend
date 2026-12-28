@@ -240,7 +240,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const upgradeSummary = runDatabaseMigrations(db);
     expect(upgradeSummary.previousVersion).toBe(2);
     expect(upgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5]);
+    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5, 6]);
 
     const repo = new HydrographicRepository(db);
 
@@ -401,16 +401,16 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     );
 
     // Upgrade V2 -> V3
-    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4, 5]);
+    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4, 5, 6]);
 
     // Rollback V3 -> V2 (explicitly schema-only)
     const rollbackSummary = rollbackDatabaseMigrations(db, 2);
-    expect(rollbackSummary.previousVersion).toBe(5);
+    expect(rollbackSummary.previousVersion).toBe(6);
     expect(rollbackSummary.currentVersion).toBe(2);
-    expect(rollbackSummary.revertedVersions).toEqual([5, 4, 3]);
+    expect(rollbackSummary.revertedVersions).toEqual([6, 5, 4, 3]);
     expect(rollbackSummary.restoresData).toBe(false);
     expect(rollbackSummary.rollbackMode).toBe('SCHEMA_ONLY');
-    expect(rollbackSummary.warnings.length).toBe(2);
+    expect(rollbackSummary.warnings.length).toBe(3);
     expect(rollbackSummary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
     expect(rollbackSummary.warnings[0]).toMatch(/NOT restored/i);
     expect(getSchemaVersion(db)).toBe(2);
@@ -485,7 +485,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const reUpgradeSummary = runDatabaseMigrations(db);
     expect(reUpgradeSummary.previousVersion).toBe(2);
     expect(reUpgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5]);
+    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5, 6]);
 
     const repoAfter = new HydrographicRepository(db);
     expect(repoAfter.getStation('tanger-med')?.provenanceType).toBe('THEORETICAL_REFERENCE');
@@ -931,7 +931,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
         startDateUtc: '2026-11-08T00:00:00Z',
         endDateUtc: '2026-11-09T00:00:00Z',
       });
-    expect(valRes.status).toBe(200);
+    expect(valRes.status).toBe(202);
     expect(valRes.body.status).toBe('NOT_VERIFIED');
     expect(valRes.body.isCalibrationEnabled).toBe(false);
 

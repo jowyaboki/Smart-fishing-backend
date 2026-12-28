@@ -1,6 +1,10 @@
 import { createApp } from './app';
 import { config } from './config';
-import { closeDatabase } from './data/database';
+import { closeDatabase, getDatabase } from './data/database';
+import { HydrographicRepository } from './data/hydrographicRepository';
+import { ValidationJobRepository } from './data/validationJobRepository';
+import { EmpiricalValidationEngine } from './services/hydrographic/empiricalValidationService';
+import { HydrographicValidationJobWorker } from './services/hydrographic/validationJobWorker';
 
 export const SHUTDOWN_TIMEOUT_MS = 10000;
 
@@ -19,6 +23,7 @@ export interface ShutdownLogger {
 export interface GracefulShutdownOptions {
   server: ClosableServer | null | undefined;
   closeDatabase: () => void;
+  stopWorker?: () => Promise<void>;
   timeoutMs?: number;
   exit?: (code: number) => void;
   logger?: ShutdownLogger;
@@ -198,6 +203,15 @@ export function createGracefulShutdown(
         }
       }
 
+if (!startupTimedOut && options.stopWorker) {
+        try {
+          await options.stopWorker();
+        } catch (err) {
+          hadError = true;
+          logger.error('Job worker shutdown failed', formatSafeError(err));
+        }
+      }
+
       if (!startupTimedOut && options.server && options.server.listening) {
         const httpHadError = await closeHttpServer(options.server, timeoutMs, logger);
         if (httpHadError) {
@@ -260,7 +274,16 @@ export function startServer(): {
     activeSignalCleanup = null;
   }
 
-  const app = createApp();
+  const db = getDatabase();
+  const repo = new HydrographicRepository(db);
+  const engine = new EmpiricalValidationEngine(repo);
+  const worker = new HydrographicValidationJobWorker({
+    repo: new ValidationJobRepository(db),
+    validationEngine: engine,
+  });
+  worker.start();
+
+  const app = createApp({ jobWorker: worker });
   let resolveStartup!: () => void;
   const startupPromise = new Promise<void>((resolve) => {
     resolveStartup = resolve;
@@ -271,6 +294,7 @@ export function startServer(): {
   const controller = createGracefulShutdown({
     server,
     closeDatabase,
+    stopWorker: () => worker.stop(5000),
     timeoutMs: SHUTDOWN_TIMEOUT_MS,
     waitForStartup: startupPromise,
   });

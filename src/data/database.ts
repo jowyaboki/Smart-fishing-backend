@@ -139,7 +139,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -1357,6 +1357,123 @@ function rollbackJournalTimestampMigrationV5(db: DatabaseType): void {
   `);
 }
 
+function buildHydrographicValidationJobsUtcCheck(expr: string): string {
+  const pattern =
+    "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z";
+  return `(
+    ${expr} NOT GLOB '${pattern}'
+    OR coalesce(strftime('%Y-%m-%dT%H:%M:%S', substr(${expr}, 1, 19)) = substr(${expr}, 1, 19), 0) != 1
+  )`;
+}
+
+function buildHydrographicValidationJobsNullableUtcCheck(expr: string): string {
+  return `(${expr} IS NOT NULL AND ${buildHydrographicValidationJobsUtcCheck(expr)})`;
+}
+
+function createHydrographicValidationJobsMigrationV6(db: DatabaseType): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS hydrographic_validation_jobs (
+      id TEXT PRIMARY KEY,
+      station_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')),
+      parameters TEXT NOT NULL,
+      result_id TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+      max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
+      lease_token TEXT,
+      worker_id TEXT,
+      lease_expires_at_utc TEXT,
+      created_at_utc TEXT NOT NULL,
+      started_at_utc TEXT,
+      completed_at_utc TEXT,
+      updated_at_utc TEXT NOT NULL,
+      FOREIGN KEY (station_id) REFERENCES hydrographic_stations (id) ON DELETE CASCADE,
+      FOREIGN KEY (result_id) REFERENCES tide_validation_runs (id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hydrographic_validation_jobs_status_created
+      ON hydrographic_validation_jobs(status, created_at_utc, id);
+    CREATE INDEX IF NOT EXISTS idx_hydrographic_validation_jobs_station
+      ON hydrographic_validation_jobs(station_id, created_at_utc DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_validation_jobs_validate_insert
+    BEFORE INSERT ON hydrographic_validation_jobs
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_validation_jobs.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'hydrographic_validation_jobs.station_id must not be empty')
+        WHEN NEW.status NOT IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.status is invalid')
+        WHEN json_valid(NEW.parameters) != 1 OR json_type(NEW.parameters) != 'object'
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.parameters must be a JSON object')
+        WHEN typeof(NEW.attempts) != 'integer' OR NEW.attempts < 0
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.attempts must be an integer >= 0')
+        WHEN typeof(NEW.max_attempts) != 'integer' OR NEW.max_attempts < 1
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.max_attempts must be an integer >= 1')
+        WHEN ${buildHydrographicValidationJobsUtcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.started_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.started_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.completed_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.completed_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.lease_expires_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.lease_expires_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN NEW.status = 'RUNNING' AND NEW.started_at_utc IS NULL
+          THEN RAISE(ABORT, 'RUNNING jobs must have started_at_utc')
+        WHEN NEW.status IN ('SUCCEEDED', 'FAILED') AND NEW.completed_at_utc IS NULL
+          THEN RAISE(ABORT, 'terminal jobs must have completed_at_utc')
+        WHEN NEW.status IN ('QUEUED', 'RUNNING') AND NEW.completed_at_utc IS NOT NULL
+          THEN RAISE(ABORT, 'non-terminal jobs must not have completed_at_utc')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_hydrographic_validation_jobs_validate_update
+    BEFORE UPDATE ON hydrographic_validation_jobs
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN length(trim(NEW.id)) = 0 THEN RAISE(ABORT, 'hydrographic_validation_jobs.id must not be empty')
+        WHEN length(trim(NEW.station_id)) = 0 THEN RAISE(ABORT, 'hydrographic_validation_jobs.station_id must not be empty')
+        WHEN NEW.status NOT IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.status is invalid')
+        WHEN json_valid(NEW.parameters) != 1 OR json_type(NEW.parameters) != 'object'
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.parameters must be a JSON object')
+        WHEN typeof(NEW.attempts) != 'integer' OR NEW.attempts < 0
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.attempts must be an integer >= 0')
+        WHEN typeof(NEW.max_attempts) != 'integer' OR NEW.max_attempts < 1
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.max_attempts must be an integer >= 1')
+        WHEN ${buildHydrographicValidationJobsUtcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.started_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.started_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.completed_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.completed_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${buildHydrographicValidationJobsNullableUtcCheck('NEW.lease_expires_at_utc')}
+          THEN RAISE(ABORT, 'hydrographic_validation_jobs.lease_expires_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN NEW.status = 'RUNNING' AND NEW.started_at_utc IS NULL
+          THEN RAISE(ABORT, 'RUNNING jobs must have started_at_utc')
+        WHEN NEW.status IN ('SUCCEEDED', 'FAILED') AND NEW.completed_at_utc IS NULL
+          THEN RAISE(ABORT, 'terminal jobs must have completed_at_utc')
+        WHEN NEW.status IN ('QUEUED', 'RUNNING') AND NEW.completed_at_utc IS NOT NULL
+          THEN RAISE(ABORT, 'non-terminal jobs must not have completed_at_utc')
+      END;
+    END;
+  `);
+}
+
+function rollbackHydrographicValidationJobsMigrationV6(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_hydrographic_validation_jobs_validate_insert;
+    DROP TRIGGER IF EXISTS trg_hydrographic_validation_jobs_validate_update;
+    DROP INDEX IF EXISTS idx_hydrographic_validation_jobs_station;
+    DROP INDEX IF EXISTS idx_hydrographic_validation_jobs_status_created;
+    DROP TABLE IF EXISTS hydrographic_validation_jobs;
+  `);
+}
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
     version: 1,
@@ -1400,6 +1517,16 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     rollbackMode: 'FULL_DATA_AND_SCHEMA',
     rollbackWarning:
       'Migration V5 rollback restores journal and metadata timestamp values recorded in journal_timestamp_normalization, removes the UTC triggers, and drops the normalization/ambiguity audit tables. Rows quarantined in journal_timestamp_ambiguities are not modified by V5 and therefore have nothing to restore.',
+  },
+  {
+    version: 6,
+    name: 'hydrographic_async_validation_jobs',
+    up: createHydrographicValidationJobsMigrationV6,
+    down: rollbackHydrographicValidationJobsMigrationV6,
+    rollbackMode: 'SCHEMA_ONLY',
+    rollbackWarning:
+       'Migration V6 rollback is SCHEMA_ONLY and drops the hydrographic_validation_jobs table and all queued/running/succeeded/failed job history rows. ' +
+       'Job history is NOT restored. Existing tide_validation_runs, hydrographic_stations, hydrographic_observations and ingestion data are preserved.',
   },
 ];
 

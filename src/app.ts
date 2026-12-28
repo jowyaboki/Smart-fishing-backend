@@ -4,13 +4,14 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { getDatabase, checkDatabaseReadiness } from './data/database';
 import { config } from './config';
+import { HydrographicValidationJobWorker } from './services/hydrographic/validationJobWorker';
 import authRoutes from './routes/authRoutes';
 import marineRoutes from './routes/marineRoutes';
 import fishingRoutes from './routes/fishingRoutes';
 import journalRoutes from './routes/journalRoutes';
 import aiRoutes from './routes/aiRoutes';
 import encyclopediaRoutes from './routes/encyclopediaRoutes';
-import hydrographicRoutes from './routes/hydrographicRoutes';
+import { createHydrographicRouter } from './routes/hydrographicRoutes';
 import { errorHandler } from './middlewares/errorHandler';
 import { requestIdMiddleware } from './middlewares/requestId';
 import { metricsMiddleware } from './middlewares/metricsMiddleware';
@@ -61,6 +62,7 @@ export function configureCors(corsOrigin: string = config.corsOrigin): CorsOptio
 export interface CreateAppOptions {
   morganStream?: { write: (message: string) => void };
   enableMorganInTest?: boolean;
+  jobWorker?: HydrographicValidationJobWorker | null;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
@@ -68,6 +70,7 @@ export function createApp(options?: CreateAppOptions): Express {
   getDatabase();
 
   const app = express();
+  const jobWorker = options?.jobWorker ?? null;
 
   // 1. Request ID Middleware - first in pipeline to assign unique ID to every incoming request
   app.use(requestIdMiddleware);
@@ -145,7 +148,7 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use('/api/v1/journal', journalRoutes);
   app.use('/api/v1/ai', aiRoutes);
   app.use('/api/v1/encyclopedia', encyclopediaRoutes);
-  app.use('/api/v1/hydrographic', hydrographicRoutes);
+  app.use('/api/v1/hydrographic', createHydrographicRouter({ jobWorker }));
 
   // 404 handler
   app.use((_req, res) => {

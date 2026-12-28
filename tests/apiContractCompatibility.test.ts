@@ -761,7 +761,7 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
           endDateUtc: '2026-11-09T00:00:00Z',
           allowMarginalData: true,
         });
-      expect(validateRes.status).toBe(200);
+      expect(validateRes.status).toBe(202);
       expectRequestIdHeader(validateRes);
       expectHydrographicValidationRunShape(validateRes.body);
       expect(validateRes.body.stationId).toBe(stationId);
@@ -1152,7 +1152,7 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
             startDateUtc: `2026-11-0${i + 1}T00:00:00Z`,
             endDateUtc: `2026-11-0${i + 2}T00:00:00Z`,
           });
-        expect(valRes.status).toBe(200);
+        expect(valRes.status).toBe(202);
       }
 
       const defaultRes = await request(app).get(

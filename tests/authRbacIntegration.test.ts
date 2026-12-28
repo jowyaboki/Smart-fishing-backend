@@ -288,7 +288,7 @@ describe('P0-01 — Auth/RBAC Integration Tests', () => {
         .post('/api/v1/hydrographic/stations/casablanca-port/validate')
         .set('Authorization', `Bearer ${login.token}`)
         .send({ startDateUtc: '2026-11-08T00:00:00Z', endDateUtc: '2026-11-09T00:00:00Z' });
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(202);
       expect(res.body.stationId).toBe('casablanca-port');
     });
 

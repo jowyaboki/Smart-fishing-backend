@@ -109,10 +109,11 @@ export class EmpiricalValidationEngine {
    * Executes an empirical validation run for a given station and optional date range.
    */
   public async validateStation(
-    options: TideValidationOptions
+    options: TideValidationOptions,
+    runId?: string
   ): Promise<TideValidationRun> {
     const executedAtUtc = new Date().toISOString();
-    const runId = `val-${crypto.randomUUID()}`;
+    const validationRunId = runId ? `val-${runId}` : `val-${crypto.randomUUID()}`;
 
     // Validate options upfront before proceeding
     if (
@@ -575,7 +576,7 @@ export class EmpiricalValidationEngine {
     const status: EmpiricalValidationStatus = 'NOT_VERIFIED';
 
     const validationRun: TideValidationRun = {
-      id: runId,
+      id: validationRunId,
       stationId: station.id,
       stationName: station.name,
       periodStartUtc,

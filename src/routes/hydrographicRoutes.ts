@@ -1,7 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { RateLimitRequestHandler } from 'express-rate-limit';
+import { RateLimitRequestHandler, rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
+import { randomUUID } from 'crypto';
 import { HydrographicService } from '../services/hydrographicService';
+import { HydrographicValidationJobWorker } from '../services/hydrographic/validationJobWorker';
+import { ValidationJobRepository } from '../data/validationJobRepository';
 import { validateQuery, validateBody } from '../middlewares/validationMiddleware';
 import { authMiddleware } from '../middlewares/authMiddleware';
 import { requireRole } from '../middlewares/roleMiddleware';
@@ -9,6 +12,12 @@ import {
   hydrographicReadRateLimiter,
   hydrographicValidationRateLimiter,
 } from '../middlewares/rateLimiter';
+import {
+  HYDROGRAPHIC_VALIDATION_JOB_STATUSES,
+  toValidationJobApi,
+  ValidationJobApiResponse,
+  ValidationJobListFilters,
+} from '../domain/validationJob';
 import { isValidCalendarUtcIso } from '../services/hydrographic/validationStatistics';
 
 const DEFAULT_PREDICTION_RESOLUTION_MINUTES = 10;
@@ -58,13 +67,61 @@ const listValidationsSchema = z.object({
   limit: z.coerce.number().min(1).max(100).optional(),
 });
 
+const listJobsSchema = z.object({
+  status: z.enum(HYDROGRAPHIC_VALIDATION_JOB_STATUSES as unknown as [string, ...string[]]).optional(),
+  stationId: z.string().trim().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  offset: z.coerce.number().int().min(0).max(100000).optional(),
+});
+
+export const HYDROGRAPHIC_JOB_READ_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+export const HYDROGRAPHIC_JOB_READ_RATE_LIMIT_MAX = 120;
+
+export function createHydrographicJobReadRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  const windowMs = options?.windowMs ?? HYDROGRAPHIC_JOB_READ_RATE_LIMIT_WINDOW_MS;
+  const max = options?.max ?? HYDROGRAPHIC_JOB_READ_RATE_LIMIT_MAX;
+
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
+    keyGenerator: (req: Request) => {
+      const user = req as Request & { user?: { id?: unknown } };
+      if (user.user?.id && typeof user.user.id === 'string' && user.user.id.trim() !== '') {
+        return `user:${user.user.id}`;
+      }
+      return ipKeyGenerator(req.ip || '127.0.0.1');
+    },
+    message: {
+      error: 'Too many hydrographic job requests. Please try again later.',
+    },
+    skip: (_req: Request, _res: Response) => {
+      if (options?.skipInTests && process.env.NODE_ENV === 'test') return true;
+      return false;
+    },
+  });
+}
+
+export const hydrographicJobReadRateLimiter = createHydrographicJobReadRateLimiter();
+
 export function createHydrographicRouter(options?: {
   readRateLimiter?: RateLimitRequestHandler;
   validationRateLimiter?: RateLimitRequestHandler;
+  jobReadRateLimiter?: RateLimitRequestHandler;
+  jobWorker?: HydrographicValidationJobWorker | null;
 }): Router {
   const router = Router();
   const readLimiter = options?.readRateLimiter ?? hydrographicReadRateLimiter;
   const validationLimiter = options?.validationRateLimiter ?? hydrographicValidationRateLimiter;
+  const jobReadLimiter =
+    options?.jobReadRateLimiter ?? hydrographicJobReadRateLimiter;
+  const jobWorker = options?.jobWorker ?? null;
 
   /**
    * GET /api/v1/hydrographic/stations
@@ -117,7 +174,7 @@ export function createHydrographicRouter(options?: {
 
   /**
    * POST /api/v1/hydrographic/stations/:stationId/validate
-   * Run empirical validation for station (authenticated & rate-limited)
+   * Enqueue an empirical validation job and return HTTP 202 immediately.
    */
   router.post(
     '/stations/:stationId/validate',
@@ -125,31 +182,46 @@ export function createHydrographicRouter(options?: {
     requireRole('ADMIN'),
     validationLimiter,
     validateBody(validateTideSchema),
-    async (req: Request, res: Response, next: NextFunction) => {
+    (req: Request, res: Response, next: NextFunction) => {
       try {
         const { stationId } = req.params;
         const { startDateUtc, endDateUtc, allowMarginalData } = req.body;
 
-        const result = await getHydroService().runValidation({
-          stationId,
+        const station = getHydroService().getStation(stationId);
+        if (!station) {
+          return res.status(404).json({ error: `Station not found: '${stationId}'` });
+        }
+
+        if (jobWorker && !jobWorker.isAcceptingJobs()) {
+          return res.status(503).json({ error: 'Hydrographic validation job worker is shutting down' });
+        }
+
+        const jobId = `job-${randomUUID()}`;
+        const createdAtUtc = new Date().toISOString();
+        const parameters = {
           startDateUtc,
           endDateUtc,
           allowMarginalData,
+        };
+
+        new ValidationJobRepository().createJob({
+          id: jobId,
+          stationId,
+          parameters,
+          createdAtUtc,
         });
 
-        res.status(200).json(result);
-      } catch (err: any) {
-        if (err?.message && err.message.includes('Station not found')) {
-          return res.status(404).json({ error: err.message });
-        }
-        if (
-          err?.message &&
-          (err.message.includes('Excessive prediction workload') ||
-            err.message.includes('Invalid prediction period bounds'))
-        ) {
-          return res.status(400).json({ error: 'Invalid validation period or excessive workload' });
-        }
-        next(err);
+        jobWorker?.enqueue(jobId);
+
+        res.status(202).json({
+          jobId,
+          stationId,
+          status: 'QUEUED',
+          statusUrl: `/api/v1/hydrographic/validation-jobs/${jobId}`,
+          createdAtUtc,
+        });
+      } catch (err) {
+         next(err);
       }
     }
   );
@@ -195,6 +267,76 @@ export function createHydrographicRouter(options?: {
           return res.status(404).json({ error: `Validation run not found: '${req.params.id}'` });
         }
         res.json(run);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  /**
+   * GET /api/v1/hydrographic/validation-jobs/:jobId
+   * Retrieve the persisted state and safe result/error metadata of a validation job (ADMIN)
+   */
+  router.get(
+    '/validation-jobs/:jobId',
+    authMiddleware,
+    requireRole('ADMIN'),
+    jobReadLimiter,
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const job = new ValidationJobRepository().getJob(req.params.jobId);
+        if (!job) {
+          return res
+            .status(404)
+            .json({ error: `Validation job not found: '${req.params.jobId}'` });
+        }
+        res.json(toValidationJobApi(job));
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  /**
+   * GET /api/v1/hydrographic/validation-jobs
+   * List validation jobs with bounded pagination and optional filters (ADMIN)
+   */
+  router.get(
+    '/validation-jobs',
+    authMiddleware,
+    requireRole('ADMIN'),
+    jobReadLimiter,
+    validateQuery(listJobsSchema),
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const query = req.query as {
+          status?: (typeof HYDROGRAPHIC_VALIDATION_JOB_STATUSES)[number];
+          stationId?: string;
+          limit?: number;
+          offset?: number;
+        };
+        const filters: ValidationJobListFilters = {};
+        if (query.status) filters.status = query.status;
+        if (query.stationId) filters.stationId = query.stationId;
+
+        const limit = query.limit ?? 50;
+        const offset = query.offset ?? 0;
+        const page = new ValidationJobRepository().listJobs(filters, limit, offset);
+
+        const body: {
+          count: number;
+          total: number;
+          limit: number;
+          offset: number;
+          jobs: ValidationJobApiResponse[];
+        } = {
+          count: page.jobs.length,
+          total: page.total,
+          limit: page.limit,
+          offset: page.offset,
+          jobs: page.jobs.map(toValidationJobApi),
+        };
+        res.json(body);
       } catch (err) {
         next(err);
       }

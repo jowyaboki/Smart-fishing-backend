@@ -1064,7 +1064,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     };
 
     const before = snapshotSchema();
-    expect(before.version).toBe(5);
+    expect(before.version).toBe(6);
     for (const col of expectedV3Columns) {
       expect(before.cols).toContain(col);
     }
@@ -1084,11 +1084,11 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     }
 
     expect(caught).toBeInstanceOf(DatabaseMigrationError);
-    expect((caught as DatabaseMigrationError).currentVersion).toBe(5);
+    expect((caught as DatabaseMigrationError).currentVersion).toBe(6);
     expect((caught as DatabaseMigrationError).targetVersion).toBe(1);
 
     const after = snapshotSchema();
-    expect(after.version).toBe(5);
+    expect(after.version).toBe(6);
     for (const col of expectedV3Columns) {
       expect(after.cols).toContain(col);
     }
@@ -1188,12 +1188,12 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     });
 
     const summary = rollbackDatabaseMigrations(db, 2);
-    expect(summary.previousVersion).toBe(5);
+    expect(summary.previousVersion).toBe(6);
     expect(summary.currentVersion).toBe(2);
-    expect(summary.revertedVersions).toEqual([5, 4, 3]);
+    expect(summary.revertedVersions).toEqual([6, 5, 4, 3]);
     expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
     expect(summary.restoresData).toBe(false);
-    expect(summary.warnings).toHaveLength(2);
+    expect(summary.warnings).toHaveLength(3);
     expect(summary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
     expect(summary.warnings[0]).toMatch(/NOT restored/i);
     expect(getSchemaVersion(db)).toBe(2);
@@ -1234,7 +1234,7 @@ describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
       `INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`
     ).run('c-amb', 's-amb', 'u-amb', 'Sargo', '2026-12-18T14:00:00', '2026-01-01T00:00:00.000Z');
     runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // apply V5: ambiguous values quarantined
-    expect(getSchemaVersion(db)).toBe(5);
+    expect(getSchemaVersion(db)).toBe(6);
     return db;
   }
 
@@ -1404,7 +1404,7 @@ describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
 
     const reopened = new Database(dbPath);
     reopened.pragma('foreign_keys = ON');
-    expect(getSchemaVersion(reopened)).toBe(5);
+    expect(getSchemaVersion(reopened)).toBe(6);
     const nPersist = reopened
       .prepare(
         `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
@@ -1591,7 +1591,7 @@ describe('P0-02-R3: validation calendaire SQL des timestamps UTC', () => {
 
     const reopened = new Database(fpath);
     reopened.pragma('foreign_keys = ON');
-    expect(getSchemaVersion(reopened)).toBe(5);
+    expect(getSchemaVersion(reopened)).toBe(6);
     // correction explicite vers UTC valide
     expect(() =>
       reopened.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(
