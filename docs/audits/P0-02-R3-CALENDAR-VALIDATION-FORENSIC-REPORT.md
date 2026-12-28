@@ -14,7 +14,7 @@
 | Élément | Valeur |
 |---------|--------|
 | Branche | `main` |
-| Commit HEAD (base + R2) | `1945a8eaf357f7c3e03b1cc8a5eb35811d224f3` |
+| Commit HEAD (base + R2) | `1945a8e7af357f7c3e03b1cc8a5eb35811d224f3` |
 | Message HEAD | `refactor(db): enforce millisecond precision for UTC ISO 8601 timestamps` |
 | Commit de référence P0-02 | `704a7ae feat(db): implement schema v5 for UTC timestamp normalization` |
 | Version SQLite | `3.49.2` (via `sqlite_version()`) |
