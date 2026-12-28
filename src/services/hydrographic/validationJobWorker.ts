@@ -263,7 +263,11 @@ export class HydrographicValidationJobWorker {
         job.id
       );
 
-       const completed = this.repo.completeJobSuccessIfResultExists({
+      if (this.stopped) {
+        return;
+      }
+
+      const completed = this.repo.completeJobSuccessIfResultExists({
         jobId: job.id,
         resultId: result.id,
         leaseToken,
@@ -274,6 +278,9 @@ export class HydrographicValidationJobWorker {
         this.logger.warn('Lost lease while completing validation job', { jobId: job.id });
       }
     } catch (err) {
+      if (this.stopped) {
+        return;
+      }
       const classification = classifyValidationError(err);
       const completed = this.repo.failJob({
         jobId: job.id,
