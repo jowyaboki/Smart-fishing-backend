@@ -1131,6 +1131,7 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
       heldMs: number;
     } | null = null;
     let originalError: unknown;
+    let originalErrorCaptured = false;
 
     try {
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-hydro-lock-contention-'));
@@ -1233,6 +1234,7 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
       expect(checkDatabaseReadiness().isReady).toBe(false);
     } catch (err) {
       originalError = err;
+      originalErrorCaptured = true;
       throw err;
     } finally {
       let cleanupError: unknown;
@@ -1243,13 +1245,23 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
           } catch (err) {
             if (!cleanupError) cleanupError = err;
           }
-          await Promise.race([
-            waitForWorkerMessage<unknown>(worker, 'RELEASED', 2000).catch((err) => {
+          let releasedWaitTimer: ReturnType<typeof setTimeout> | null = null;
+          const releasedResult = await Promise.race([
+            waitForWorkerMessage<unknown>(worker, 'RELEASED', 2000).then(() => {
+              if (releasedWaitTimer) clearTimeout(releasedWaitTimer);
+              return 'released' as const;
+            }).catch((err) => {
+              if (releasedWaitTimer) clearTimeout(releasedWaitTimer);
               if (!cleanupError) cleanupError = err;
-              return undefined;
+              return 'error' as const;
             }),
-            new Promise((resolve) => setTimeout(resolve, 1000)),
+            new Promise<'timeout'>((resolve) => {
+              releasedWaitTimer = setTimeout(() => resolve('timeout'), 2000);
+            }),
           ]);
+          if (releasedResult === 'timeout') {
+            if (!cleanupError) cleanupError = new Error('Timed out waiting for worker RELEASED message');
+          }
         }
         try {
           await worker.terminate();
@@ -1267,7 +1279,7 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
       } catch (err) {
         if (!cleanupError) cleanupError = err;
       }
-      if (originalError) throw originalError;
+      if (originalErrorCaptured) throw originalError;
       if (cleanupError) throw cleanupError;
     }
   });
