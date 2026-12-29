@@ -181,6 +181,56 @@ export async function runTrackedOperation<T>(
   }
 }
 
+export type DetachedCallbackSource = 'onError' | 'onOutcome';
+
+export type DetachedCallbackErrorReporter = (
+  callbackError: unknown,
+  source: DetachedCallbackSource
+) => void;
+
+function defaultCallbackErrorReporter(
+  callbackError: unknown,
+  source: DetachedCallbackSource
+): void {
+  console.error(
+    `[operationTracker] Secondary error in ${source} callback:`,
+    callbackError
+  );
+}
+
+function reportSecondaryCallbackError(
+  reporter: DetachedCallbackErrorReporter | undefined,
+  callbackError: unknown,
+  source: DetachedCallbackSource
+): void {
+  if (!reporter) {
+    defaultCallbackErrorReporter(callbackError, source);
+    return;
+  }
+  try {
+    reporter(callbackError, source);
+  } catch (reporterError: unknown) {
+    defaultCallbackErrorReporter(callbackError, source);
+    defaultCallbackErrorReporter(reporterError, source);
+  }
+}
+
+async function invokeCallbackSafely<A>(
+  callback: ((arg: A) => unknown) | undefined,
+  arg: A,
+  source: DetachedCallbackSource,
+  reporter: DetachedCallbackErrorReporter | undefined
+): Promise<void> {
+  if (!callback) {
+    return;
+  }
+  try {
+    await callback(arg);
+  } catch (callbackError: unknown) {
+    reportSecondaryCallbackError(reporter, callbackError, source);
+  }
+}
+
 /**
  * Lance une opération différée suivie après l'envoi de la réponse HTTP en
  * imposant un gestionnaire d'erreur explicite `onError`.
@@ -191,20 +241,22 @@ export async function runTrackedOperation<T>(
  * - la libération garantie du handle dans `finally`,
  * - la transmission intacte de l'erreur d'origine à `onError` (sans masquer
  *   l'échec ni le transformer en succès ; `onOutcome` n'est pas appelé si
- *   `operation()` rejette).
+ *   `operation()` rejette),
+ * - l'isolation et le signalement explicite des erreurs secondaires levées par
+ *   `onError` ou `onOutcome` (throw synchrone, Promise rejetée immédiate ou
+ *   différée) via `onCallbackError` ou `console.error` par défaut.
  */
 export function runDetachedTrackedOperation<T = void>(
   req: Request,
   operation: () => Promise<T>,
-  onError: (error: unknown) => void,
-  onOutcome?: (outcome: TrackedOperationOutcome<T>) => void
+  onError: (error: unknown) => unknown,
+  onOutcome?: (outcome: TrackedOperationOutcome<T>) => unknown,
+  onCallbackError?: DetachedCallbackErrorReporter
 ): void {
   void runTrackedOperation(req, operation).then(
-    (outcome) => {
-      onOutcome?.(outcome);
-    },
-    (error: unknown) => {
-      onError(error);
-    }
+    (outcome) =>
+      invokeCallbackSafely(onOutcome, outcome, 'onOutcome', onCallbackError),
+    (error: unknown) =>
+      invokeCallbackSafely(onError, error, 'onError', onCallbackError)
   );
 }
