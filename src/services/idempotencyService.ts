@@ -47,7 +47,7 @@ export function runIdempotent<T>(
   const now = nowUtcIso();
 
   // opportunistic cleanup bounded
-  db.prepare('DELETE FROM idempotency_keys WHERE expires_at_utc < ? LIMIT ?').run(now, CLEANUP_LIMIT);
+  db.prepare('DELETE FROM idempotency_keys WHERE id IN (SELECT id FROM idempotency_keys WHERE expires_at_utc < ? LIMIT ?)').run(now, CLEANUP_LIMIT);
 
   const readExisting = () =>
     db

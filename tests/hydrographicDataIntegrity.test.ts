@@ -244,7 +244,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const upgradeSummary = runDatabaseMigrations(db);
     expect(upgradeSummary.previousVersion).toBe(2);
     expect(upgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5, 6]);
+    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7]);
 
     const repo = new HydrographicRepository(db);
 
@@ -405,11 +405,11 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     );
 
     // Upgrade V2 -> V3
-    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4, 5, 6]);
+    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4, 5, 6, 7]);
 
     // Rollback V3 -> V2 (explicitly schema-only)
     const rollbackSummary = rollbackDatabaseMigrations(db, 2);
-    expect(rollbackSummary.previousVersion).toBe(6);
+    expect(rollbackSummary.previousVersion).toBe(7);
     expect(rollbackSummary.currentVersion).toBe(2);
     expect(rollbackSummary.revertedVersions).toEqual([6, 5, 4, 3]);
     expect(rollbackSummary.restoresData).toBe(false);
@@ -449,7 +449,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     }
 
     // All rows are preserved
-    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(6);
+    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(7);
     expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_observations').get() as { c: number }).c).toBe(1);
     expect((db.prepare('SELECT COUNT(*) as c FROM ingestion_batches').get() as { c: number }).c).toBe(1);
     expect((db.prepare('SELECT COUNT(*) as c FROM tide_validation_runs').get() as { c: number }).c).toBe(1);
@@ -489,7 +489,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const reUpgradeSummary = runDatabaseMigrations(db);
     expect(reUpgradeSummary.previousVersion).toBe(2);
     expect(reUpgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5, 6]);
+    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7]);
 
     const repoAfter = new HydrographicRepository(db);
     expect(repoAfter.getStation('tanger-med')?.provenanceType).toBe('THEORETICAL_REFERENCE');
