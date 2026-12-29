@@ -1,4 +1,10 @@
-import { TideValidationOptions } from './tideValidationModels';
+import { TideValidationOptions, TideValidationRun } from './tideValidationModels';
+
+export interface ValidationJobLeaseContext {
+  jobId: string;
+  leaseToken: string;
+  persistFencedResult: (validationRun: TideValidationRun) => boolean;
+}
 
 export type HydrographicValidationJobStatus =
   | 'QUEUED'

@@ -97,11 +97,21 @@ export class ExcessiveHourlySlotsError extends Error {
  * Raised when a validation run is cancelled cooperatively (worker shutdown or lease loss).
  * The engine performs no repository write after this error is raised.
  */
+import { ValidationJobLeaseContext } from '../../domain/validationJob';
+
 export class ValidationJobCancelledError extends Error {
   constructor(message = 'Hydrographic validation cancelled') {
     super(message);
     this.name = 'ValidationJobCancelledError';
     Object.setPrototypeOf(this, ValidationJobCancelledError.prototype);
+  }
+}
+
+export class ValidationLeaseLostError extends Error {
+  constructor(message = 'Hydrographic validation job lease was lost before persistence') {
+    super(message);
+    this.name = 'ValidationLeaseLostError';
+    Object.setPrototypeOf(this, ValidationLeaseLostError.prototype);
   }
 }
 
@@ -134,7 +144,8 @@ export class EmpiricalValidationEngine {
   public async validateStation(
     options: TideValidationOptions,
     runId?: string,
-    cancellationSignal?: AbortSignal
+    cancellationSignal?: AbortSignal,
+    jobContext?: ValidationJobLeaseContext
   ): Promise<TideValidationRun> {
     assertValidationNotCancelled(cancellationSignal);
 
@@ -639,7 +650,21 @@ export class EmpiricalValidationEngine {
 
     // 9. Persist validation run in SQLite (only after a final cancellation checkpoint)
     assertValidationNotCancelled(cancellationSignal);
-    this.repo.saveValidationRun(validationRun);
+    if (jobContext) {
+      if (!jobContext.jobId || !jobContext.leaseToken || !jobContext.persistFencedResult) {
+        throw new ValidationLeaseLostError(
+          'Cannot persist job validation result without active lease fencing'
+        );
+      }
+      const persisted = jobContext.persistFencedResult(validationRun);
+      if (!persisted) {
+        throw new ValidationLeaseLostError(
+          `Lost active lease while persisting validation result for job '${jobContext.jobId}'`
+        );
+      }
+    } else {
+      this.repo.saveValidationRun(validationRun);
+    }
 
     return validationRun;
   }

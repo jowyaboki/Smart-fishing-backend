@@ -8,9 +8,11 @@ import { HydrographicRepository } from '../src/data/hydrographicRepository';
 import { ValidationJobRepository } from '../src/data/validationJobRepository';
 import {
   EmpiricalValidationEngine,
+  ValidationLeaseLostError,
   type TideValidationOptions,
   type TideValidationRun,
 } from '../src/services/hydrographic/empiricalValidationService';
+import type { ValidationJobLeaseContext } from '../src/domain/validationJob';
 import {
   HydrographicValidationJobWorker,
 } from '../src/services/hydrographic/validationJobWorker';
@@ -102,9 +104,10 @@ class GatedAfterPersistEngine extends EmpiricalValidationEngine {
   public async validateStation(
     options: TideValidationOptions,
     runId?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    jobContext?: ValidationJobLeaseContext
   ): Promise<TideValidationRun> {
-    const run = await super.validateStation(options, runId, signal);
+    const run = await super.validateStation(options, runId, signal, jobContext);
     this.gateReached = true;
 
     await new Promise<void>((resolve) => {
@@ -718,5 +721,315 @@ describe('Hydrographic validation HTTP async contract (P0-03)', () => {
       .prepare('SELECT COUNT(*) AS count FROM hydrographic_validation_jobs')
       .get().count;
     expect(after).toBe(before);
+  });
+});
+
+describe('Atomic result persistence fencing (P0-03 R5)', () => {
+  function buildSampleRun(jobId: string, stationId = 'casablanca-port', note = 'run-1'): TideValidationRun {
+    return {
+      id: `val-${jobId}`,
+      stationId,
+      stationName: 'Port de Casablanca',
+      periodStartUtc: '2026-11-08T00:00:00.000Z',
+      periodEndUtc: '2026-11-09T00:00:00.000Z',
+      executedAtUtc: '2026-11-09T00:05:00.000Z',
+      status: 'NOT_VERIFIED',
+      suitability: {
+        status: 'NOT_VERIFIED',
+        reason: 'Insufficient data',
+        validPairCount: 0,
+        timeSpanDays: 1,
+        thresholds: { minPairs: 30, minDays: 7 },
+      },
+      statistics: null,
+      peakMetrics: null,
+      excludedCount: 0,
+      exclusionReasons: [],
+      isCalibrationEnabled: false,
+      metadata: {
+        engineVersion: '2.4.5',
+        predictionProviderId: 'MoroccanHarmonicTideProvider',
+        verticalDatum: 'ZH',
+        datumVerificationStatus: 'VERIFIED',
+        predictionResolutionMinutes: 10,
+        jobId,
+        notes: note,
+      },
+    };
+  }
+
+  it('persists result and transitions job to SUCCEEDED atomically when lease is valid', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const futureExpiry = new Date(Date.now() + 60_000).toISOString();
+    const nowUtc = new Date().toISOString();
+
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-valid',
+      leaseExpiresAtUtc: futureExpiry,
+      nowUtc,
+    });
+    expect(reserved).not.toBeNull();
+
+    const run = buildSampleRun(jobId);
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      nowUtc: new Date().toISOString(),
+      validationRun: run,
+    });
+
+    expect(ok).toBe(true);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('SUCCEEDED');
+    expect(job.resultId).toBe(`val-${jobId}`);
+    expect(job.leaseToken).toBeNull();
+    expect(job.workerId).toBeNull();
+    expect(job.leaseExpiresAtUtc).toBeNull();
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(1);
+  });
+
+  it('refuses persistence when lease_token is incorrect and leaves SQLite unchanged', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const futureExpiry = new Date(Date.now() + 60_000).toISOString();
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-owner',
+      leaseExpiresAtUtc: futureExpiry,
+      nowUtc: new Date().toISOString(),
+    });
+
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: 'wrong-lease-token',
+      nowUtc: new Date().toISOString(),
+      validationRun: buildSampleRun(jobId),
+    });
+
+    expect(ok).toBe(false);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.leaseToken).toBe(reserved!.leaseToken);
+    expect(job.resultId).toBeNull();
+  });
+
+  it('refuses persistence from an old worker when job was already taken over by another worker', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const pastExpiry = new Date(Date.now() - 60_000).toISOString();
+
+    const firstReservation = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-old',
+      leaseExpiresAtUtc: pastExpiry,
+      nowUtc: new Date(Date.now() - 120_000).toISOString(),
+    });
+
+    // Simulate crash recovery + takeover by a new worker
+    fixture.jobRepo.recoverInterruptedJobs({
+      cutoffUtc: new Date().toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+    const secondReservation = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-new',
+      leaseExpiresAtUtc: new Date(Date.now() + 60_000).toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+    expect(secondReservation!.leaseToken).not.toBe(firstReservation!.leaseToken);
+
+    const oldWriteOk = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: firstReservation!.leaseToken!,
+      nowUtc: new Date().toISOString(),
+      validationRun: buildSampleRun(jobId, 'casablanca-port', 'stale-old-worker'),
+    });
+
+    expect(oldWriteOk).toBe(false);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.workerId).toBe('worker-new');
+    expect(job.leaseToken).toBe(secondReservation!.leaseToken);
+  });
+
+  it('refuses persistence when lease is expired even if lease_token matches', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const expiredAt = new Date(Date.now() - 5_000).toISOString();
+
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-expired',
+      leaseExpiresAtUtc: expiredAt,
+      nowUtc: new Date(Date.now() - 65_000).toISOString(),
+    });
+
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      nowUtc: new Date().toISOString(),
+      validationRun: buildSampleRun(jobId),
+    });
+
+    expect(ok).toBe(false);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.resultId).toBeNull();
+  });
+
+  it('refuses to overwrite a pre-existing result when lease_token is invalid or job already SUCCEEDED', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-current',
+      leaseExpiresAtUtc: new Date(Date.now() + 60_000).toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+
+    const currentRun = buildSampleRun(jobId, 'casablanca-port', 'authoritative-result');
+    expect(
+      fixture.jobRepo.persistResultAndCompleteJob({
+        jobId,
+        leaseToken: reserved!.leaseToken!,
+        nowUtc: new Date().toISOString(),
+        validationRun: currentRun,
+      })
+    ).toBe(true);
+
+    const staleOverwrite = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      nowUtc: new Date().toISOString(),
+      validationRun: buildSampleRun(jobId, 'casablanca-port', 'stale-overwrite-attempt'),
+    });
+
+    expect(staleOverwrite).toBe(false);
+    expect(readMetadata(fixture.db, `val-${jobId}`).notes).toBe('authoritative-result');
+    expect(fixture.jobRepo.getJob(jobId)!.status).toBe('SUCCEEDED');
+  });
+
+  it('rolls back both validation run and job transition if an error occurs mid-transaction', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-rollback',
+      leaseExpiresAtUtc: new Date(Date.now() + 60_000).toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+
+    // Inject a trigger that fails the job UPDATE after tide_validation_runs INSERT
+    fixture.db.exec(`
+      CREATE TRIGGER fail_job_complete_for_test
+      BEFORE UPDATE OF status ON hydrographic_validation_jobs
+      WHEN NEW.status = 'SUCCEEDED'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated failure during job transition');
+      END;
+    `);
+
+    expect(() =>
+      fixture.jobRepo.persistResultAndCompleteJob({
+        jobId,
+        leaseToken: reserved!.leaseToken!,
+        nowUtc: new Date().toISOString(),
+        validationRun: buildSampleRun(jobId),
+      })
+    ).toThrow('simulated failure during job transition');
+
+    fixture.db.exec('DROP TRIGGER fail_job_complete_for_test;');
+
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.resultId).toBeNull();
+    expect(job.leaseToken).toBe(reserved!.leaseToken);
+  });
+
+  it('prevents two concurrent attempts from overwriting the current owner result', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+
+    const attempt1 = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-1',
+      leaseExpiresAtUtc: new Date(Date.now() - 10_000).toISOString(),
+      nowUtc: new Date(Date.now() - 70_000).toISOString(),
+    });
+
+    fixture.jobRepo.recoverInterruptedJobs({
+      cutoffUtc: new Date().toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+
+    const attempt2 = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-2',
+      leaseExpiresAtUtc: new Date(Date.now() + 60_000).toISOString(),
+      nowUtc: new Date().toISOString(),
+    });
+
+    // Attempt 2 (current owner) completes first
+    expect(
+      fixture.jobRepo.persistResultAndCompleteJob({
+        jobId,
+        leaseToken: attempt2!.leaseToken!,
+        nowUtc: new Date().toISOString(),
+        validationRun: buildSampleRun(jobId, 'casablanca-port', 'owner-2-result'),
+      })
+    ).toBe(true);
+
+    // Attempt 1 (stale owner) tries to write afterward
+    expect(
+      fixture.jobRepo.persistResultAndCompleteJob({
+        jobId,
+        leaseToken: attempt1!.leaseToken!,
+        nowUtc: new Date().toISOString(),
+        validationRun: buildSampleRun(jobId, 'casablanca-port', 'stale-1-result'),
+      })
+    ).toBe(false);
+
+    expect(readMetadata(fixture.db, `val-${jobId}`).notes).toBe('owner-2-result');
+    expect(fixture.jobRepo.getJob(jobId)!.status).toBe('SUCCEEDED');
+  });
+
+  it('preserves synchronous non-job validation persistence and rejects engine persistence when lease is lost', async () => {
+    const provider = new ControlledTideProvider();
+    const fixture = track(createFixture({ provider }));
+    const engine = new EmpiricalValidationEngine(fixture.hydroRepo, provider);
+    seedObservations(fixture.db, 'casablanca-port', '2026-11-08T00:00:00Z', 24);
+
+    // 1) Synchronous validation without jobContext still persists normally
+    const syncRun = await engine.validateStation({
+      stationId: 'casablanca-port',
+      startDateUtc: '2026-11-08T00:00:00Z',
+      endDateUtc: '2026-11-09T00:00:00Z',
+    });
+    expect(countRuns(fixture.db, syncRun.id)).toBe(1);
+
+    // 2) Job-scoped validation throws ValidationLeaseLostError and writes nothing if lease is lost
+    const jobId = createJob(fixture.jobRepo);
+    await expect(
+      engine.validateStation(
+        {
+          stationId: 'casablanca-port',
+          startDateUtc: '2026-11-08T00:00:00Z',
+          endDateUtc: '2026-11-09T00:00:00Z',
+        },
+        jobId,
+        undefined,
+        {
+          jobId,
+          leaseToken: 'stale-token',
+          persistFencedResult: (run) =>
+            fixture.jobRepo.persistResultAndCompleteJob({
+              jobId,
+              leaseToken: 'stale-token',
+              nowUtc: new Date().toISOString(),
+              validationRun: run,
+            }),
+        }
+      )
+    ).rejects.toThrow(ValidationLeaseLostError);
+
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    expect(fixture.jobRepo.getJob(jobId)!.status).toBe('QUEUED');
   });
 });

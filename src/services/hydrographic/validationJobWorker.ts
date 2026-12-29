@@ -5,7 +5,10 @@ import {
   MAX_SAFE_HYDROGRAPHIC_VALIDATION_JOB_CONCURRENCY,
 } from '../../domain/validationJob';
 import { ValidationJobRepository, ValidationJobReservationContendedError } from '../../data/validationJobRepository';
-import type { EmpiricalValidationEngine } from './empiricalValidationService';
+import {
+  ValidationLeaseLostError,
+  type EmpiricalValidationEngine,
+} from './empiricalValidationService';
 import type { ValidationJobRecord } from '../../domain/validationJob';
 
 export interface JobErrorClassification {
@@ -346,47 +349,34 @@ export class HydrographicValidationJobWorker {
     startHeartbeat();
 
     try {
-      const result = await this.validationEngine.validateStation(
+      await this.validationEngine.validateStation(
         { ...job.parameters, stationId: job.stationId },
         job.id,
-        signal
+        signal,
+        {
+          jobId: job.id,
+          leaseToken,
+          persistFencedResult: (validationRun) =>
+            this.repo.persistResultAndCompleteJob({
+              jobId: job.id,
+              leaseToken,
+              nowUtc: nowUtcIso(),
+              validationRun,
+            }),
+        }
       );
 
-      if (signal.aborted) {
-        // The engine may have persisted its result before the cancellation
-        // checkpoint. Finalize that exact result instead of losing it.
-        await this.finalizeAfterCancellation(entry, result.id);
-        return;
-      }
-
-      const completed = this.repo.completeJobSuccessIfResultExists({
-        jobId: job.id,
-        resultId: result.id,
-        leaseToken,
-        completedAtUtc: nowUtcIso(),
-      });
-
-      if (completed) return;
-
-      const outcome = this.repo.requeueJob({
-        jobId: job.id,
-        leaseToken,
-        updatedAtUtc: nowUtcIso(),
-      });
-      if (outcome === 'requeued') {
-        this.logger.warn('Requeued job after its result could not be finalized', { jobId: job.id });
-      } else if (outcome === 'lost') {
-        this.logger.warn('Lost lease while completing validation job', {
-          jobId: job.id,
-          leaseLost,
-        });
-      } else {
-        this.logger.error('Failed job after max attempts while completing validation job', {
-          jobId: job.id,
-        });
-      }
+      // persistResultAndCompleteJob() already atomically persisted the result
+      // and transitioned the job to SUCCEEDED inside a single transaction.
+      return;
     } catch (err) {
       stopHeartbeat();
+
+      if (err instanceof ValidationLeaseLostError) {
+        leaseLost = true;
+        await this.finalizeAfterCancellation(entry, null);
+        return;
+      }
 
       if (signal.aborted || leaseLost) {
         await this.finalizeAfterCancellation(entry, null);
