@@ -43,6 +43,7 @@ import {
   parsePersistedJson,
 } from '../utils/persistedJson';
 import { parseValidCalendarUtcIsoMs } from '../utils/utcDate';
+import { MAX_PREDICTION_POINTS } from '../services/hydrographic/validationWorkload';
 
 export { PersistedDataCorruptionError };
 
@@ -1230,6 +1231,99 @@ export class HydrographicRepository {
     const startIdx = params.offset ?? 0;
     const endIdx = params.limit !== undefined ? startIdx + params.limit : undefined;
     return sorted.slice(startIdx, endIdx).map((entry) => entry.obs);
+  }
+
+  public getObservationWorkloadBounds(params: {
+    stationId: string;
+    fromTimestampUtc?: string | null;
+    toTimestampUtc?: string | null;
+  }): {
+    observationCount: number;
+    firstTimestampUtc: string | null;
+    lastTimestampUtc: string | null;
+  } {
+    const rawFromMs =
+      params.fromTimestampUtc === undefined || params.fromTimestampUtc === null
+        ? undefined
+        : parseValidCalendarUtcIsoMs(params.fromTimestampUtc);
+    const rawToMs =
+      params.toTimestampUtc === undefined || params.toTimestampUtc === null
+        ? undefined
+        : parseValidCalendarUtcIsoMs(params.toTimestampUtc);
+
+    if (params.fromTimestampUtc !== undefined && params.fromTimestampUtc !== null) {
+      if (params.fromTimestampUtc.length === 0 || rawFromMs === null) {
+        throw new HydrographicValidationError(
+          `Invalid fromTimestampUtc: '${params.fromTimestampUtc}' must be a valid calendar ISO 8601 UTC string ending in Z`,
+          'fromTimestampUtc'
+        );
+      }
+    }
+    if (params.toTimestampUtc !== undefined && params.toTimestampUtc !== null) {
+      if (params.toTimestampUtc.length === 0 || rawToMs === null) {
+        throw new HydrographicValidationError(
+          `Invalid toTimestampUtc: '${params.toTimestampUtc}' must be a valid calendar ISO 8601 UTC string ending in Z`,
+          'toTimestampUtc'
+        );
+      }
+    }
+
+    const fromMs = rawFromMs === null ? undefined : rawFromMs;
+    const toMs = rawToMs === null ? undefined : rawToMs;
+
+    if (fromMs !== undefined && toMs !== undefined && fromMs > toMs) {
+      return { observationCount: 0, firstTimestampUtc: null, lastTimestampUtc: null };
+    }
+
+    const fromSecPrefix =
+      fromMs !== undefined
+        ? new Date(Math.floor(fromMs / 1000) * 1000).toISOString().slice(0, 19)
+        : undefined;
+    const toNextSecPrefix =
+      toMs !== undefined
+        ? new Date(Math.floor(toMs / 1000) * 1000 + 1000).toISOString().slice(0, 19)
+        : undefined;
+
+    const exactSqlBase =
+      'FROM hydrographic_observations WHERE station_id = ?' +
+      (fromSecPrefix !== undefined ? ' AND timestamp_utc >= ?' : '') +
+      (toNextSecPrefix !== undefined ? ' AND timestamp_utc < ?' : '') +
+      ' AND julianday(timestamp_utc) IS NOT NULL' +
+      (params.fromTimestampUtc ? ' AND julianday(timestamp_utc) >= julianday(?)' : '') +
+      (params.toTimestampUtc ? ' AND julianday(timestamp_utc) <= julianday(?)' : '');
+    const exactParams: unknown[] = [params.stationId];
+    if (fromSecPrefix !== undefined) exactParams.push(fromSecPrefix);
+    if (toNextSecPrefix !== undefined) exactParams.push(toNextSecPrefix);
+    if (params.fromTimestampUtc) exactParams.push(params.fromTimestampUtc);
+    if (params.toTimestampUtc) exactParams.push(params.toTimestampUtc);
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS observation_count ${exactSqlBase}`)
+      .get(...exactParams) as { observation_count: number };
+    const count = Number(countRow.observation_count) || 0;
+    if (count === 0) {
+      return { observationCount: 0, firstTimestampUtc: null, lastTimestampUtc: null };
+    }
+    if (count > MAX_PREDICTION_POINTS) {
+      return { observationCount: count, firstTimestampUtc: null, lastTimestampUtc: null };
+    }
+
+    const firstRow = this.db
+      .prepare(
+        `SELECT timestamp_utc AS first_timestamp_utc ${exactSqlBase} ORDER BY julianday(timestamp_utc) ASC LIMIT 1`
+      )
+      .get(...exactParams) as { first_timestamp_utc: string | null };
+    const lastRow = this.db
+      .prepare(
+        `SELECT timestamp_utc AS last_timestamp_utc ${exactSqlBase} ORDER BY julianday(timestamp_utc) DESC LIMIT 1`
+      )
+      .get(...exactParams) as { last_timestamp_utc: string | null };
+
+    return {
+      observationCount: count,
+      firstTimestampUtc: firstRow?.first_timestamp_utc ?? null,
+      lastTimestampUtc: lastRow?.last_timestamp_utc ?? null,
+    };
   }
 
   /**

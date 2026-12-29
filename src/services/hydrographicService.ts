@@ -9,6 +9,7 @@ import { HydrographicRepository } from '../data/hydrographicRepository';
 import { CsvIngestionEngine } from './hydrographic/csvIngestionService';
 import { EmpiricalValidationEngine } from './hydrographic/empiricalValidationService';
 import { TideValidationOptions, TideValidationRun } from '../domain/tideValidationModels';
+import { planValidationWorkload, type ValidationWorkloadPlan } from './hydrographic/validationWorkload';
 
 export class HydrographicService {
   private repo: HydrographicRepository;
@@ -91,5 +92,15 @@ export class HydrographicService {
    */
   public getValidationRun(id: string): TideValidationRun | null {
     return this.repo.getValidationRun(id);
+  }
+
+  public planValidationWorkload(params: {
+    stationId: string;
+    startDateUtc?: string | null;
+    endDateUtc?: string | null;
+    nowMs?: number;
+    predictionResolutionMinutes?: number;
+  }): ValidationWorkloadPlan {
+    return planValidationWorkload({ repo: this.repo, ...params });
   }
 }
