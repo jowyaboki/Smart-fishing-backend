@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import Database, { type Database as DatabaseType } from 'better-sqlite3';
 import { randomUUID } from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { Worker } from 'worker_threads';
 import { createApp } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
 import { HydrographicRepository } from '../src/data/hydrographicRepository';
@@ -263,6 +267,87 @@ async function waitForCondition(
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+const lockHolderWorkerCode = `
+  const { workerData, parentPort } = require('worker_threads');
+  const Database = require('better-sqlite3');
+
+  const db = new Database(workerData.dbPath);
+  db.pragma('busy_timeout = 5000');
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare('INSERT INTO test_lock_holder (id, value) VALUES (?, ?)').run(
+    workerData.sentinelId,
+    'held'
+  );
+
+  const lockAcquiredAt = Date.now();
+
+  let released = false;
+  let timer = null;
+
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (timer) clearTimeout(timer);
+    try {
+      db.exec('COMMIT');
+    } finally {
+      const releasedAt = Date.now();
+      db.close();
+      parentPort.postMessage({
+        type: 'RELEASED',
+        releasedAt,
+        heldMs: releasedAt - lockAcquiredAt,
+      });
+    }
+  };
+
+  timer = setTimeout(release, workerData.holdMs);
+  parentPort.once('message', (message) => {
+    if (message && message.type === 'RELEASE') release();
+  });
+  parentPort.postMessage({ type: 'LOCKED', lockAcquiredAt });
+`;
+
+function waitForWorkerMessage<T>(
+  worker: Worker,
+  type: string,
+  timeoutMs: number
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (err: Error | null, value?: T) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('error', onError);
+      worker.off('exit', onExit);
+      if (err) reject(err);
+      else resolve(value as T);
+    };
+
+    const onMessage = (message: unknown) => {
+      if ((message as { type?: string } | null)?.type === type) {
+        finish(null, message as T);
+      }
+    };
+    const onError = (err: Error) => finish(err);
+    const onExit = (code: number) =>
+      finish(new Error(`Worker exited before message '${type}' (code ${code})`));
+
+    timer = setTimeout(
+      () => finish(new Error(`Timed out waiting for worker message '${type}'`)),
+      timeoutMs
+    );
+
+    worker.on('message', onMessage);
+    worker.on('error', onError);
+    worker.on('exit', onExit);
+  });
 }
 
 let activeFixtures: Fixture[] = [];
@@ -1033,34 +1118,132 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
     expect(fixture.jobRepo.getJob(jobId)!.status).toBe('QUEUED');
   });
 
-  it('refuses persistence when lease expires while waiting for BEGIN IMMEDIATE lock (ignoring stale pre-lock nowUtc)', () => {
-    const fixture = track(createFixture());
-    const jobId = createJob(fixture.jobRepo);
-    const t0 = Date.parse('2026-12-29T12:00:00.000Z');
-    const leaseExpiresAtUtc = new Date(t0 + 1_000).toISOString();
-    const preLockNowUtc = new Date(t0).toISOString();
-    const postLockNowUtc = new Date(t0 + 2_000).toISOString();
+  it('waits for a real BEGIN IMMEDIATE lock and refuses after the lease expires during the wait', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-hydro-lock-contention-'));
+    const dbPath = path.join(tempDir, 'contention.db');
+    const holdMs = 1500;
+    const leaseTtlMs = 400;
+    const sentinelId = `sentinel-${randomUUID()}`;
+    let mainDb: DatabaseType | null = null;
+    let worker: Worker | null = null;
+    let released: {
+      type: 'RELEASED';
+      releasedAt: number;
+      heldMs: number;
+    } | null = null;
 
-    const reserved = fixture.jobRepo.reserveNextJob({
-      workerId: 'worker-lock-wait',
-      leaseExpiresAtUtc,
-      nowUtc: preLockNowUtc,
-    });
+    try {
+      mainDb = new Database(dbPath);
+      mainDb.pragma('journal_mode = DELETE');
+      mainDb.pragma('foreign_keys = ON');
+      setDatabaseForTesting(mainDb);
+      new HydrographicRepository(mainDb);
+      mainDb.pragma('busy_timeout = 10000');
+      expect(mainDb.pragma('journal_mode', { simple: true })).toBe('delete');
 
-    const ok = fixture.jobRepo.persistResultAndCompleteJob({
-      jobId,
-      leaseToken: reserved!.leaseToken!,
-      nowUtc: preLockNowUtc,
-      getNowUtc: () => postLockNowUtc,
-      validationRun: buildSampleRun(jobId),
-    });
+      mainDb.exec(`
+        CREATE TABLE test_lock_holder (
+          id TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
 
-    expect(ok).toBe(false);
-    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
-    const job = fixture.jobRepo.getJob(jobId)!;
-    expect(job.status).toBe('RUNNING');
-    expect(job.resultId).toBeNull();
-    expect(job.leaseToken).toBe(reserved!.leaseToken);
+      const jobRepo = new ValidationJobRepository(mainDb);
+      const jobId = createJob(jobRepo);
+      const nowMs = Date.now();
+      const leaseExpiresAtUtc = new Date(nowMs + leaseTtlMs).toISOString();
+      const reserved = jobRepo.reserveNextJob({
+        workerId: 'worker-real-contention',
+        leaseExpiresAtUtc,
+        nowUtc: new Date(nowMs).toISOString(),
+      });
+
+      expect(reserved).not.toBeNull();
+      expect(reserved!.status).toBe('RUNNING');
+      expect(reserved!.leaseExpiresAtUtc).toBe(leaseExpiresAtUtc);
+
+      const jobBefore = jobRepo.getJob(jobId)!;
+      expect(jobBefore.status).toBe('RUNNING');
+      expect(jobBefore.resultId).toBeNull();
+      expect(jobBefore.leaseToken).toBe(reserved!.leaseToken);
+      expect(jobBefore.leaseExpiresAtUtc).toBe(leaseExpiresAtUtc);
+
+      const totalRunsBefore = (
+        mainDb
+          .prepare('SELECT COUNT(*) AS count FROM tide_validation_runs')
+          .get() as { count: number }
+      ).count;
+
+      worker = new Worker(lockHolderWorkerCode, {
+        eval: true,
+        workerData: { dbPath, sentinelId, holdMs },
+      });
+
+      await waitForWorkerMessage<{ type: 'LOCKED' }>(worker, 'LOCKED', 5000);
+
+      const callStart = Date.now();
+      let ok = false;
+      let thrown: unknown = undefined;
+      try {
+        ok = jobRepo.persistResultAndCompleteJob({
+          jobId,
+          leaseToken: reserved!.leaseToken!,
+          validationRun: buildSampleRun(jobId),
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      const callEnd = Date.now();
+      const elapsedMs = callEnd - callStart;
+
+      released = await waitForWorkerMessage<{
+        type: 'RELEASED';
+        releasedAt: number;
+        heldMs: number;
+      }>(worker, 'RELEASED', 5000);
+
+      expect(thrown).toBeUndefined();
+      expect(ok).toBe(false);
+      expect(released.heldMs).toBeGreaterThan(leaseTtlMs);
+      expect(elapsedMs).toBeGreaterThan(leaseTtlMs);
+      expect(callEnd).toBeGreaterThanOrEqual(released.releasedAt - 250);
+      expect(elapsedMs).toBeGreaterThanOrEqual(released.heldMs - 1000);
+
+      expect(countRuns(mainDb, `val-${jobId}`)).toBe(0);
+      expect(
+        (
+          mainDb
+            .prepare('SELECT COUNT(*) AS count FROM tide_validation_runs')
+            .get() as { count: number }
+        ).count
+      ).toBe(totalRunsBefore);
+
+      const job = jobRepo.getJob(jobId)!;
+      expect(job.status).toBe('RUNNING');
+      expect(job.resultId).toBe(jobBefore.resultId);
+      expect(job.leaseToken).toBe(jobBefore.leaseToken);
+      expect(job.leaseExpiresAtUtc).toBe(jobBefore.leaseExpiresAtUtc);
+      expect(job.attempts).toBe(jobBefore.attempts);
+      expect(job.completedAtUtc).toBeNull();
+      expect(jobRepo.listJobs({ status: 'SUCCEEDED' }, 100, 0).total).toBe(0);
+    } finally {
+      if (worker) {
+        if (!released) {
+          try {
+            worker.postMessage({ type: 'RELEASE' });
+          } catch {}
+          await Promise.race([
+            waitForWorkerMessage<unknown>(worker, 'RELEASED', 2000).catch(
+              () => undefined
+            ),
+            new Promise((resolve) => setTimeout(resolve, 1000)),
+          ]);
+        }
+        await worker.terminate();
+      }
+      if (mainDb && mainDb.open) mainDb.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('rolls back result upsert and job transition when lease expires between upsert and final UPDATE', () => {
