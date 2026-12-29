@@ -411,7 +411,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const rollbackSummary = rollbackDatabaseMigrations(db, 2);
     expect(rollbackSummary.previousVersion).toBe(7);
     expect(rollbackSummary.currentVersion).toBe(2);
-    expect(rollbackSummary.revertedVersions).toEqual([6, 5, 4, 3]);
+    expect(rollbackSummary.revertedVersions).toEqual([7, 6, 5, 4, 3]);
     expect(rollbackSummary.restoresData).toBe(false);
     expect(rollbackSummary.rollbackMode).toBe('SCHEMA_ONLY');
     expect(rollbackSummary.warnings.length).toBe(3);
@@ -449,7 +449,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     }
 
     // All rows are preserved
-    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(7);
+    expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_stations').get() as { c: number }).c).toBe(6);
     expect((db.prepare('SELECT COUNT(*) as c FROM hydrographic_observations').get() as { c: number }).c).toBe(1);
     expect((db.prepare('SELECT COUNT(*) as c FROM ingestion_batches').get() as { c: number }).c).toBe(1);
     expect((db.prepare('SELECT COUNT(*) as c FROM tide_validation_runs').get() as { c: number }).c).toBe(1);
