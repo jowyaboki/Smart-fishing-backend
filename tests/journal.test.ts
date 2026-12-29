@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import Database, { Database as DatabaseType } from 'better-sqlite3';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { createApp } from '../src/app';
 import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
 import { JournalService } from '../src/services/journalService';
@@ -493,6 +496,204 @@ describe('Journal & Catch Log User Isolation (/api/v1/journal)', () => {
         expect(res.status, `Expected 400 for catch payload ${JSON.stringify(payload)}`).toBe(400);
         expect(res.body.error).toBe('Validation failed');
       }
+    });
+  });
+
+  describe('Idempotence (P0-04-T1)', () => {
+    // A. Replay exact
+    it('A: replays session creation exactly (same status, same body, single resource)', async () => {
+      const key = 'idem-sess-replay';
+      const payload = { title: 'Idem Session A', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      const r2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(r1.status);
+      expect(r2.body).toEqual(r1.body);
+      const sessCount = db.prepare('SELECT COUNT(*) as c FROM fishing_sessions WHERE user_id = ? AND title = ?').get(userAId, 'Idem Session A') as { c: number };
+      expect(sessCount.c).toBe(1);
+    });
+
+    it('A: replays catch creation exactly (same status, same body, single resource)', async () => {
+      const key = 'idem-catch-replay';
+      const payload = { sessionId: sessionA1Id, speciesName: 'Idem Fish', weightKg: 1.5 };
+      const r1 = await request(app).post('/api/v1/journal/catches').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      const r2 = await request(app).post('/api/v1/journal/catches').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(r1.status);
+      expect(r2.body).toEqual(r1.body);
+      const catchCount = db.prepare('SELECT COUNT(*) as c FROM catch_records WHERE user_id = ? AND species_name = ?').get(userAId, 'Idem Fish') as { c: number };
+      expect(catchCount.c).toBe(1);
+    });
+
+    // B. Payload différent
+    it('B: returns 409 and creates no second resource on payload mismatch (session)', async () => {
+      const key = 'idem-sess-conflict';
+      const p1 = { title: 'Conflict Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const p2 = { title: 'Conflict Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T07:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p1);
+      const r2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p2);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(409);
+      const sessCount = db.prepare('SELECT COUNT(*) as c FROM fishing_sessions WHERE user_id = ? AND title = ?').get(userAId, 'Conflict Sess') as { c: number };
+      expect(sessCount.c).toBe(1);
+    });
+
+    it('B: returns 409 and creates no second resource on payload mismatch (catch)', async () => {
+      const key = 'idem-catch-conflict';
+      const p1 = { sessionId: sessionA1Id, speciesName: 'Conflict Fish', weightKg: 1.0 };
+      const p2 = { sessionId: sessionA1Id, speciesName: 'Conflict Fish', weightKg: 2.0 };
+      const r1 = await request(app).post('/api/v1/journal/catches').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p1);
+      const r2 = await request(app).post('/api/v1/journal/catches').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p2);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(409);
+      const catchCount = db.prepare('SELECT COUNT(*) as c FROM catch_records WHERE user_id = ? AND species_name = ?').get(userAId, 'Conflict Fish') as { c: number };
+      expect(catchCount.c).toBe(1);
+    });
+
+    // C. Isolation utilisateur
+    it('C: two users with same key and payload are independent (session)', async () => {
+      const key = 'idem-useriso';
+      const payload = { title: 'UserIso Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const rA = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      const rB = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenB}`).set('Idempotency-Key', key).send(payload);
+      expect(rA.status).toBe(201);
+      expect(rB.status).toBe(201);
+      expect(rA.body.id).not.toBe(rB.body.id);
+    });
+
+    // D. Isolation opération
+    it('D: same key on session then catch stays independent', async () => {
+      const key = 'idem-opiso';
+      const sessPayload = { title: 'OpIso Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const rS = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(sessPayload);
+      const catchPayload = { sessionId: rS.body.id, speciesName: 'OpIso Fish' };
+      const rC = await request(app).post('/api/v1/journal/catches').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(catchPayload);
+      expect(rS.status).toBe(201);
+      expect(rC.status).toBe(201);
+      const rS2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(sessPayload);
+      expect(rS2.body).toEqual(rS.body);
+    });
+
+    // E. Compatibilité sans clé
+    it('E: without Idempotency-Key, historical behavior unchanged (two creations)', async () => {
+      const payload = { title: 'NoKey Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).send(payload);
+      const r2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).send(payload);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(201);
+      expect(r1.body.id).not.toBe(r2.body.id);
+    });
+
+    // F. Concurrence réelle
+    it('F: concurrent requests create a single resource with consistent responses', async () => {
+      const key = 'idem-conc-http';
+      const payload = { title: 'Conc Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const calls = Array.from({ length: 12 }, () =>
+        request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload)
+      );
+      const results = await Promise.all(calls);
+      for (const r of results) {
+        expect(r.status).toBe(201);
+      }
+      const ids = new Set(results.map((r) => r.body.id));
+      expect(ids.size).toBe(1);
+      const sessCount = db.prepare('SELECT COUNT(*) as c FROM fishing_sessions WHERE user_id = ? AND title = ?').get(userAId, 'Conc Sess') as { c: number };
+      expect(sessCount.c).toBe(1);
+    });
+
+    // J. Canonicalisation
+    it('J: equivalent payloads after normalization produce the same hash (replay)', async () => {
+      const key = 'idem-canon';
+      const p1 = { title: 'Canon Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z', notes: 'n' };
+      const p2 = { notes: 'n', title: 'Canon Sess', longitude: -7.6, latitude: 33.5, spotName: 'Spot', startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p1);
+      const r2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p2);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(201);
+      expect(r2.body).toEqual(r1.body);
+    });
+
+    it('J: significant business differences produce a conflict (409)', async () => {
+      const key = 'idem-canon-conflict';
+      const p1 = { title: 'Canon Conflict', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const p2 = { title: 'Canon Conflict', spotName: 'Spot', latitude: 33.6, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p1);
+      const r2 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(p2);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(409);
+    });
+
+    // H. Expiration
+    it('H: replays before expiry; re-creates after expiry', async () => {
+      const key = 'idem-exp-http';
+      const payload = { title: 'Exp Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      expect(r1.status).toBe(201);
+
+      const rBefore = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      expect(rBefore.status).toBe(201);
+      expect(rBefore.body).toEqual(r1.body);
+
+      db.prepare('UPDATE idempotency_keys SET expires_at_utc = ? WHERE user_id = ? AND operation = ? AND idempotency_key = ?')
+        .run('2000-01-01T00:00:00.000Z', userAId, 'journal.sessions.create', key);
+
+      const rAfter = await request(app).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${tokenA}`).set('Idempotency-Key', key).send(payload);
+      expect(rAfter.status).toBe(201);
+      expect(rAfter.body.id).not.toBe(r1.body.id);
+    });
+  });
+
+  describe('Idempotence file persistence (P0-04-T1 G)', () => {
+    let fileApp: any;
+    let fileDbPath: string;
+    let fileToken: string;
+    let fileUserId: string;
+    let fileDir: string;
+
+    beforeAll(async () => {
+      fileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-idem-persist-'));
+      fileDbPath = path.join(fileDir, 'persist.db');
+
+      const db1 = new Database(fileDbPath);
+      setDatabaseForTesting(db1);
+
+      fileApp = createApp();
+
+      const reg = await request(fileApp).post('/api/v1/auth/register').send({
+        email: 'persist@morocco.ma',
+        password: 'strongPasswordP123',
+        name: 'Persist Angler',
+        preferredRegion: 'Casablanca',
+      });
+      expect(reg.status).toBe(201);
+      fileToken = reg.body.token;
+      fileUserId = reg.body.user.id;
+    });
+
+    afterAll(() => {
+      closeDatabase();
+      try { fs.rmSync(fileDir, { recursive: true, force: true }); } catch {}
+    });
+
+    it('G: persists across close/reopen and replays without new insertion', async () => {
+      const key = 'idem-persist-key';
+      const payload = { title: 'Persist Sess', spotName: 'Spot', latitude: 33.5, longitude: -7.6, startTime: '2026-12-18T06:00:00.000Z' };
+      const r1 = await request(fileApp).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${fileToken}`).set('Idempotency-Key', key).send(payload);
+      expect(r1.status).toBe(201);
+      const firstBody = r1.body;
+
+      closeDatabase();
+      const db2 = new Database(fileDbPath);
+      setDatabaseForTesting(db2);
+
+      const r2 = await request(fileApp).post('/api/v1/journal/sessions').set('Authorization', `Bearer ${fileToken}`).set('Idempotency-Key', key).send(payload);
+      expect(r2.status).toBe(201);
+      expect(r2.body).toEqual(firstBody);
+
+      const sessCount = db2.prepare('SELECT COUNT(*) as c FROM fishing_sessions WHERE user_id = ? AND title = ?').get(fileUserId, 'Persist Sess') as { c: number };
+      expect(sessCount.c).toBe(1);
+      const keyCount = db2.prepare('SELECT COUNT(*) as c FROM idempotency_keys WHERE user_id = ? AND idempotency_key = ?').get(fileUserId, key) as { c: number };
+      expect(keyCount.c).toBe(1);
     });
   });
 

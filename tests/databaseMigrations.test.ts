@@ -1609,3 +1609,174 @@ describe('P0-02-R3: validation calendaire SQL des timestamps UTC', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe('P0-04-T1: migration V7 journal_idempotency', () => {
+  const tempDirs: string[] = [];
+  const openRawDbs: DatabaseType[] = [];
+
+  afterEach(() => {
+    closeDatabase();
+    while (openRawDbs.length > 0) {
+      const db = openRawDbs.pop()!;
+      if (db.open) {
+        db.close();
+      }
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('migration V7: fresh database reaches version 7 with idempotency_keys table and unique constraint', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+
+    const tableRow = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'")
+      .get();
+    expect(tableRow).toBeDefined();
+
+    const cols = (
+      db.prepare('PRAGMA table_info("idempotency_keys")').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(cols).toEqual(
+      expect.arrayContaining([
+        'id',
+        'user_id',
+        'operation',
+        'idempotency_key',
+        'request_hash',
+        'response_status',
+        'response_body',
+        'created_at_utc',
+        'expires_at_utc',
+      ])
+    );
+
+    const sql = (db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'")
+      .get() as { sql: string }).sql;
+    expect(sql).toContain('UNIQUE');
+  });
+
+  it('rollback V7: drops idempotency_keys, returns to version 6, preserves baseline data', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(getSchemaVersion(db)).toBe(7);
+
+    db.prepare(
+      'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run('u1', 'journal.sessions.create', 'k1', 'hash1', 201, '{}', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
+
+    const summary = rollbackDatabaseMigrations(db, 6);
+    expect(summary.previousVersion).toBe(7);
+    expect(summary.currentVersion).toBe(6);
+    expect(summary.revertedVersions).toEqual([7]);
+    expect(getSchemaVersion(db)).toBe(6);
+
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
+    ).toBeUndefined();
+
+    const users = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    const species = (db.prepare('SELECT COUNT(*) as c FROM fish_species').get() as { c: number }).c;
+    expect(species).toBeGreaterThan(0);
+    // users table structure preserved even if empty
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()
+    ).toBeDefined();
+    expect(summary.restoresData).toBe(true);
+    expect(summary.rollbackMode).toBe('FULL_DATA_AND_SCHEMA');
+  });
+
+  it('reapplication V7: after rollback to 6, reapplying restores version 7 and the table', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(getSchemaVersion(db)).toBe(7);
+
+    const rollback = rollbackDatabaseMigrations(db, 6);
+    expect(rollback.currentVersion).toBe(6);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
+    ).toBeUndefined();
+
+    const reapply = runDatabaseMigrations(db);
+    expect(reapply.previousVersion).toBe(6);
+    expect(reapply.currentVersion).toBe(7);
+    expect(reapply.appliedVersions).toEqual([7]);
+    expect(getSchemaVersion(db)).toBe(7);
+
+    const tableRow = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'")
+      .get();
+    expect(tableRow).toBeDefined();
+  });
+
+  it('compatibilité V1 à V6: migrations 1..6 reach version 6 without idempotency_keys, then V7 applies cleanly', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+
+    const v1to6 = runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 6));
+    expect(v1to6.previousVersion).toBe(0);
+    expect(v1to6.currentVersion).toBe(6);
+    expect(v1to6.appliedVersions).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(getSchemaVersion(db)).toBe(6);
+
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
+    ).toBeUndefined();
+
+    const baselineTables = [
+      'users',
+      'fishing_sessions',
+      'catch_records',
+      'fish_species',
+      'fishing_knots',
+      'hydrographic_stations',
+      'ingestion_batches',
+      'hydrographic_observations',
+      'tide_validation_runs',
+    ];
+    for (const table of baselineTables) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
+      ).toBeDefined();
+    }
+
+    const toV7 = runDatabaseMigrations(db);
+    expect(toV7.previousVersion).toBe(6);
+    expect(toV7.currentVersion).toBe(7);
+    expect(toV7.appliedVersions).toEqual([7]);
+    expect(getSchemaVersion(db)).toBe(7);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
+    ).toBeDefined();
+  });
+
+  it('V7 unique constraint prevents duplicate (user_id, operation, idempotency_key)', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    db.prepare(
+      'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run('u1', 'journal.sessions.create', 'k1', 'hash1', 201, '{}', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
+
+    expect(() =>
+      db.prepare(
+        'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run('u1', 'journal.sessions.create', 'k1', 'hash2', 201, '{}', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z')
+    ).toThrow();
+
+    const count = (db.prepare('SELECT COUNT(*) as c FROM idempotency_keys WHERE idempotency_key = ?').get('k1') as { c: number }).c;
+    expect(count).toBe(1);
+  });
+});
