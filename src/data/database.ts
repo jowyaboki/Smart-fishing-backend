@@ -139,7 +139,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -1526,9 +1526,38 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     rollbackMode: 'SCHEMA_ONLY',
     rollbackWarning:
        'Migration V6 rollback is SCHEMA_ONLY and drops the hydrographic_validation_jobs table and all queued/running/succeeded/failed job history rows. ' +
-       'Job history is NOT restored. Existing tide_validation_runs, hydrographic_stations, hydrographic_observations and ingestion data are preserved.',
-  },
-];
+        'Job history is NOT restored. Existing tide_validation_runs, hydrographic_stations, hydrographic_observations and ingestion data are preserved.',
+   },
+   {
+     version: 7,
+     name: 'journal_idempotency',
+     up: createIdempotencyMigrationV7,
+     down: rollbackIdempotencyMigrationV7,
+     rollbackMode: 'FULL_DATA_AND_SCHEMA',
+   },
+ ];
+
+function createIdempotencyMigrationV7(db: DatabaseType): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      response_status INTEGER NOT NULL,
+      response_body TEXT NOT NULL,
+      created_at_utc TEXT NOT NULL,
+      expires_at_utc TEXT NOT NULL,
+      CONSTRAINT uq_idempotency_user_operation_key UNIQUE (user_id, operation, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at_utc);
+  `);
+}
+
+function rollbackIdempotencyMigrationV7(db: DatabaseType): void {
+  db.exec('DROP TABLE IF EXISTS idempotency_keys;');
+}
 
 function listUserTables(db: DatabaseType): string[] {
   const rows = db

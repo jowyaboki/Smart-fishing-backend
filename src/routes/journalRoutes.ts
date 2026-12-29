@@ -4,6 +4,7 @@ import { JournalService } from '../services/journalService';
 import { authMiddleware, AuthenticatedRequest } from '../middlewares/authMiddleware';
 import { validateBody, validateQuery } from '../middlewares/validationMiddleware';
 import { parseInstantUtc } from '../utils/temporal';
+import { runIdempotent } from '../services/idempotencyService';
 
 const router = Router();
 
@@ -187,6 +188,15 @@ router.post('/sessions', validateBody(createSessionSchema), (req: AuthenticatedR
     const userId = getAuthenticatedUserId(req, res);
     if (!userId) return;
 
+    const key = (req.headers['idempotency-key'] as string | undefined)?.trim() || undefined;
+    const idem = runIdempotent(userId, 'journal.sessions.create', key, req.body, () =>
+      JournalService.createSession(userId, req.body)
+    );
+    if (idem) {
+      res.status(idem.status).json(idem.body);
+      return;
+    }
+
     const session = JournalService.createSession(userId, req.body);
     res.status(201).json(session);
   } catch (err) {
@@ -227,6 +237,19 @@ router.post('/catches', validateBody(createCatchSchema), (req: AuthenticatedRequ
   try {
     const userId = getAuthenticatedUserId(req, res);
     if (!userId) return;
+
+    const key = (req.headers['idempotency-key'] as string | undefined)?.trim() || undefined;
+    const idem = runIdempotent(userId, 'journal.catches.create', key, req.body, () =>
+      JournalService.addCatch(userId, req.body)
+    );
+    if (idem) {
+      if (idem.status === 404) {
+        res.status(404).json(idem.body);
+        return;
+      }
+      res.status(idem.status).json(idem.body);
+      return;
+    }
 
     const catchRecord = JournalService.addCatch(userId, req.body);
     res.status(201).json(catchRecord);
