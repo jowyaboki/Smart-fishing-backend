@@ -8,7 +8,7 @@ Corrective task P0-03 R1 commit (GitHub `origin/main` verified via git): `40b496
 
 Follow-up corrective hardening commit (GitHub `origin/main` verified via git): `0111a9dd2596df671c888e89417e1281620a00d2` — "fix(shutdown): enforce fail-closed behavior in operation tracking". Present in GitHub history (`origin/main` == `0111a9d`); all three steps (`2d3262d`, `40b4969`, `0111a9d`) are in GitHub history.
 
-Corrective task P0-03 R3.3 (local working-tree changes against `HEAD` `ed791b2`, uncommitted awaiting review): retains the `OperationHandle` in `runDetachedTrackedOperation()` until `operation()`, `onError()`/`onOutcome()`, and `onCallbackError()` have all completed, with concurrent shutdown tests 22-24. No commit or push performed.
+Corrective task P0-03 R3.4 (local working-tree changes against `HEAD` `89e599c`, uncommitted awaiting review): enforces strict fail-closed refusal in `runDetachedTrackedOperation()` when `req.operationTracker` is absent or shutdown has started (no `operation()`, `onOutcome()`, `onError()`, or `onCallbackError()` executed), with tests 25-26. No commit or push performed.
 
 ## Modified files
 Ticket 2 (committed in 2d3262d, origin/main verified):
@@ -28,10 +28,10 @@ Follow-up corrective hardening (committed in `0111a9d`, GitHub `origin/main` ver
 - tests/appOperationTracking.test.ts — 3 additional integration tests (11-13) covering the untracked refusal, the shutdown refusal outcome, and error propagation with handle release; total 13 tests in the file.
 - docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — report documentation updates.
 
-Corrective task P0-03 R3.3 (local working-tree changes against `ed791b2`, uncommitted):
-- src/shutdown/operationTracker.ts — `runDetachedTrackedOperation()` acquires and holds the `OperationHandle` across `operation()`, `onError()`/`onOutcome()`, and `onCallbackError()`, releasing it exactly once in a `finally` block only after all callbacks settle; preserves fail-closed `'untracked'` and `'shutdown'` refusal paths (calling `onOutcome` with `{ ran: false, reason }` without executing `operation()`).
-- tests/appOperationTracking.test.ts — adds concurrent shutdown integration tests 22-24 (TEST A: async `onOutcome` during shutdown, TEST B: async `onError` during shutdown, TEST C: async `onCallbackError` during shutdown) verifying `getActiveCount() > 0` and SQLite remaining open until the callback gate resolves.
-- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — documents the R3.3 handle lifecycle and concurrent shutdown tests.
+Corrective task P0-03 R3.4 (local working-tree changes against `89e599c`, uncommitted):
+- src/shutdown/operationTracker.ts — `runDetachedTrackedOperation()` no longer invokes `onOutcome` (nor `operation()`, `onError()`, or `onCallbackError()`) when `req.operationTracker` is absent or `beginOperation()` returns `null` during shutdown, preventing any untracked async callback work.
+- tests/appOperationTracking.test.ts — adds tests 25-26 verifying strict fail-closed refusal for `runDetachedTrackedOperation()` when the tracker is absent (25) or shutdown has started (26), while keeping tests 1-24 (including concurrent shutdown tests 22-24) intact.
+- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — documents the R3.4 strict fail-closed refusal behavior and tests 25-26.
 
 Previously modified (Ticket 1, retained unchanged):
 - src/services/hydrographic/validationJobWorker.ts
@@ -98,9 +98,9 @@ If HTTP drainage or DB operation drainage exceeds the delay, or `server.close()`
 The shutdown is idempotent: concurrent SIGTERM/SIGINT signals result in a single shutdown run.
 ## Tests / verification
 
-Commands and results (corrective task P0-03 R3.3):
-- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 661 tests passed (including the 24 `createApp()` integration tests).
-- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 24 tests passed.
+Commands and results (corrective task P0-03 R3.4):
+- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 663 tests passed (including the 26 `createApp()` integration tests).
+- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 26 tests passed.
 - `npx vitest run tests/serverShutdown.test.ts --testTimeout=20000 --reporter=dot` -> 29 tests passed (unchanged).
 - `npx tsc --noEmit` -> clean.
 - `npm run build` -> clean.
@@ -132,7 +132,9 @@ No skipped/ignored/disabled or removed tests. No `// TODO`/`// FIXME`.
 21. `onCallbackError` returns a Promise that rejects after `await` -> initial secondary error preserved and reporter error logged via `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
 22. (TEST A) async `onOutcome` waiting on a gate during shutdown -> `getActiveCount()` stays 1 and SQLite stays open until gate resolves, then drains and closes;
 23. (TEST B) async `onError` waiting on a gate during shutdown -> `getActiveCount()` stays 1 and SQLite stays open until gate resolves, then drains and closes;
-24. (TEST C) async `onCallbackError` waiting on a gate during shutdown -> `getActiveCount()` stays 1 and SQLite stays open until gate resolves, no unhandled rejection, then drains and closes.
+24. (TEST C) async `onCallbackError` waiting on a gate during shutdown -> `getActiveCount()` stays 1 and SQLite stays open until gate resolves, no unhandled rejection, then drains and closes;
+25. `runDetachedTrackedOperation()` when tracker is absent -> `operation()`, `onOutcome()`, `onError()`, and `onCallbackError()` are not executed, no unhandled rejection;
+26. `runDetachedTrackedOperation()` when shutdown has started -> `operation()`, `onOutcome()`, `onError()`, and `onCallbackError()` are not executed, `getActiveCount()` stays 0, no unhandled rejection.
 
 `tests/serverShutdown.test.ts` now demonstrates, with a real HTTP server and a real SQLite database:
 - normal handler completion -> SQLite closes after the handler ends;
@@ -156,7 +158,7 @@ Tests verify event ordering and that SQLite cannot be used after close. No test 
 - Engine cancellation is cooperative at checkpoints; a provider call already in flight may complete until the next checkpoint.
 - Job retries are capped by `maxAttempts`; long jobs rely on the lease heartbeat.
 - API contract change: `POST /validate` is asynchronous `202` (was synchronous `200`); clients must poll.
-- GitHub state vs. local working-tree state (P0-03 R3.3): Prior steps `2d3262d`, `40b4969`, `0111a9d` are in GitHub history, and `HEAD` is `ed791b26a059cd754c2ce1ba4c24e9f2d30bf7fd`. The R3.3 changes (`runDetachedTrackedOperation()` handle retention across callbacks, tests 22-24, and this report update) remain uncommitted in the local working tree awaiting review; no commit or push was performed.
+- GitHub state vs. local working-tree state (P0-03 R3.4): Prior steps `2d3262d`, `40b4969`, `0111a9d`, `d40c30f`, `35dd37a`, `ed791b2`, and `89e599c` are committed (`HEAD == main == origin/main == 89e599c28ad28ff79ade9e68273d8fcdeab50c79`). The R3.4 changes (`runDetachedTrackedOperation()` strict fail-closed callback refusal on `'untracked'`/`'shutdown'`, tests 25-26, and this report update) remain uncommitted in the local working tree awaiting review; no commit or push was performed.
 ## Verdict
 
-Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety, `2d3262d`), R1 (`40b4969`), Hardening (`0111a9d`), R3 (`d40c30f`), R3.1 (`35dd37a`), and R3.2 (`ed791b2`) are committed. Corrective task P0-03 R3.3 (uncommitted in the local working tree) ensures `runDetachedTrackedOperation()` retains its `OperationHandle` until `operation()`, `onError()`/`onOutcome()`, and `onCallbackError()` all complete, covered by 24 integration tests in `tests/appOperationTracking.test.ts` (including concurrent shutdown tests 22-24). Full suite (47 files / 661 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review.
+Ticket 1 (worker crash recovery) retained. Ticket 2 (`2d3262d`), R1 (`40b4969`), Hardening (`0111a9d`), R3 (`d40c30f`), R3.1 (`35dd37a`), R3.2 (`ed791b2`), and R3.3 (`89e599c`) are committed. Corrective task P0-03 R3.4 (uncommitted in the local working tree) enforces strict fail-closed refusal on `runDetachedTrackedOperation()` when the tracker is absent or shutdown has started (no `operation()`, `onOutcome()`, `onError()`, or `onCallbackError()` executed), covered by 26 integration tests in `tests/appOperationTracking.test.ts`. Full suite (47 files / 663 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review.

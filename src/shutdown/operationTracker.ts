@@ -245,9 +245,10 @@ async function invokeCallbackSafely<A>(
  *
  * Cycle de vie du suivi (`OperationHandle`) :
  * - Si `req.operationTracker` est absent (`'untracked'`) ou si le shutdown a
- *   déjà commencé (`'shutdown'`), `operation()` N'EST PAS exécutée (fail-closed,
- *   aucune opération DB non suivie) ; `onOutcome` (si fourni) est appelé avec
- *   `{ ran: false, reason }` et `onError` n'est pas appelé.
+ *   déjà commencé (`'shutdown'`), `runDetachedTrackedOperation()` échoue de
+ *   façon strictement fail-closed : `operation()`, `onOutcome()`, `onError()`
+ *   et `onCallbackError()` NE SONT PAS exécutés, et aucun travail asynchrone
+ *   applicatif non suivi n'est créé.
  * - Si un handle est acquis, le suivi reste actif pendant toute la durée de :
  *   1) `operation()`,
  *   2) `onError(error)` (si `operation()` rejette) ou `onOutcome(outcome)`
@@ -271,23 +272,11 @@ export function runDetachedTrackedOperation<T = void>(
 ): void {
   const tracker = req.operationTracker;
   if (!tracker) {
-    void invokeCallbackSafely(
-      onOutcome,
-      { ran: false, reason: 'untracked' },
-      'onOutcome',
-      onCallbackError
-    );
     return;
   }
 
   const handle = tracker.beginOperation();
   if (!handle) {
-    void invokeCallbackSafely(
-      onOutcome,
-      { ran: false, reason: 'shutdown' },
-      'onOutcome',
-      onCallbackError
-    );
     return;
   }
 

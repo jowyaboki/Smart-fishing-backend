@@ -1467,4 +1467,109 @@ describe('createApp() operation tracking middleware integration (P0-03 R1)', () 
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('25. fail-closed when tracker is absent: does not execute operation, onOutcome, onError, or onCallbackError', async () => {
+    const db = createFreshDb();
+    let operationExecuted = false;
+    let onOutcomeExecuted = false;
+    let onErrorExecuted = false;
+    let onCallbackErrorExecuted = false;
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const app = createApp({
+        configureApp: (a) => {
+          a.get('/__t/detached-untracked', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                operationExecuted = true;
+                db.prepare('SELECT 1 as alive').get();
+                return 'never';
+              },
+              () => {
+                onErrorExecuted = true;
+              },
+              () => {
+                onOutcomeExecuted = true;
+              },
+              () => {
+                onCallbackErrorExecuted = true;
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/detached-untracked');
+      expect(res.status).toBe(200);
+      await delay(30);
+
+      expect(operationExecuted).toBe(false);
+      expect(onOutcomeExecuted).toBe(false);
+      expect(onErrorExecuted).toBe(false);
+      expect(onCallbackErrorExecuted).toBe(false);
+      expect(unhandledRejections).toEqual([]);
+      expect(db.open).toBe(true);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('26. fail-closed when shutdown has started: does not execute operation or any callback, keeps activeCount at 0, and preserves SQLite state', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    tracker.beginShutdown();
+
+    let operationExecuted = false;
+    let onOutcomeExecuted = false;
+    let onErrorExecuted = false;
+    let onCallbackErrorExecuted = false;
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const fakeReq = {
+        operationTracker: tracker,
+      } as unknown as Parameters<typeof runDetachedTrackedOperation>[0];
+
+      runDetachedTrackedOperation(
+        fakeReq,
+        async () => {
+          operationExecuted = true;
+          db.prepare('SELECT 1 as alive').get();
+          return 'never';
+        },
+        () => {
+          onErrorExecuted = true;
+        },
+        () => {
+          onOutcomeExecuted = true;
+        },
+        () => {
+          onCallbackErrorExecuted = true;
+        }
+      );
+
+      await delay(30);
+
+      expect(operationExecuted).toBe(false);
+      expect(onOutcomeExecuted).toBe(false);
+      expect(onErrorExecuted).toBe(false);
+      expect(onCallbackErrorExecuted).toBe(false);
+      expect(tracker.getActiveCount()).toBe(0);
+      expect(unhandledRejections).toEqual([]);
+      expect(db.open).toBe(true);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
