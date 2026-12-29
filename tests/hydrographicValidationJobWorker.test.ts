@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { Worker } from 'worker_threads';
 import { createApp } from '../src/app';
-import { setDatabaseForTesting, closeDatabase } from '../src/data/database';
+import { setDatabaseForTesting, closeDatabase, checkDatabaseReadiness } from '../src/data/database';
 import { HydrographicRepository } from '../src/data/hydrographicRepository';
 import { ValidationJobRepository } from '../src/data/validationJobRepository';
 import {
@@ -1226,6 +1226,9 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
       expect(job.attempts).toBe(jobBefore.attempts);
       expect(job.completedAtUtc).toBeNull();
       expect(jobRepo.listJobs({ status: 'SUCCEEDED' }, 100, 0).total).toBe(0);
+
+      closeDatabase();
+      expect(checkDatabaseReadiness().isReady).toBe(false);
     } finally {
       if (worker) {
         if (!released) {
@@ -1241,7 +1244,7 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
         }
         await worker.terminate();
       }
-      if (mainDb && mainDb.open) mainDb.close();
+      closeDatabase();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
