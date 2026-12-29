@@ -243,16 +243,24 @@ async function invokeCallbackSafely<A>(
  * Lance une opération différée suivie après l'envoi de la réponse HTTP en
  * imposant un gestionnaire d'erreur explicite `onError`.
  *
- * Évite les rejets non gérés (`unhandledRejection`) liés aux appels
- * `void runTrackedOperation(...)` tout en conservant :
- * - le comportement fail-closed (`'untracked'` / `'shutdown'` sans exécution),
- * - la libération garantie du handle dans `finally`,
- * - la transmission intacte de l'erreur d'origine à `onError` (sans masquer
- *   l'échec ni le transformer en succès ; `onOutcome` n'est pas appelé si
- *   `operation()` rejette),
- * - l'isolation et le signalement explicite des erreurs secondaires levées par
- *   `onError` ou `onOutcome` (throw synchrone, Promise rejetée immédiate ou
- *   différée) via `onCallbackError` ou `console.error` par défaut.
+ * Cycle de vie du suivi (`OperationHandle`) :
+ * - Si `req.operationTracker` est absent (`'untracked'`) ou si le shutdown a
+ *   déjà commencé (`'shutdown'`), `operation()` N'EST PAS exécutée (fail-closed,
+ *   aucune opération DB non suivie) ; `onOutcome` (si fourni) est appelé avec
+ *   `{ ran: false, reason }` et `onError` n'est pas appelé.
+ * - Si un handle est acquis, le suivi reste actif pendant toute la durée de :
+ *   1) `operation()`,
+ *   2) `onError(error)` (si `operation()` rejette) ou `onOutcome(outcome)`
+ *      (si `operation()` réussit),
+ *   3) `onCallbackError(callbackError, source)` (si `onError` ou `onOutcome`
+ *      échoue de manière synchrone ou asynchrone).
+ *   Le handle est libéré exactement une fois dans un `finally` après la fin
+ *   complète des callbacks concernés, empêchant le shutdown de fermer SQLite
+ *   pendant leur exécution.
+ * - Toutes les erreurs de `onError`, `onOutcome` et `onCallbackError` (throw
+ *   synchrone, Promise rejetée immédiate ou différée) sont isolées et
+ *   signalées via `onCallbackError` ou `console.error` best-effort, sans
+ *   jamais produire d'`unhandledRejection`.
  */
 export function runDetachedTrackedOperation<T = void>(
   req: Request,
@@ -261,10 +269,50 @@ export function runDetachedTrackedOperation<T = void>(
   onOutcome?: (outcome: TrackedOperationOutcome<T>) => unknown,
   onCallbackError?: DetachedCallbackErrorReporter
 ): void {
-  void runTrackedOperation(req, operation).then(
-    (outcome) =>
-      invokeCallbackSafely(onOutcome, outcome, 'onOutcome', onCallbackError),
-    (error: unknown) =>
-      invokeCallbackSafely(onError, error, 'onError', onCallbackError)
-  );
+  const tracker = req.operationTracker;
+  if (!tracker) {
+    void invokeCallbackSafely(
+      onOutcome,
+      { ran: false, reason: 'untracked' },
+      'onOutcome',
+      onCallbackError
+    );
+    return;
+  }
+
+  const handle = tracker.beginOperation();
+  if (!handle) {
+    void invokeCallbackSafely(
+      onOutcome,
+      { ran: false, reason: 'shutdown' },
+      'onOutcome',
+      onCallbackError
+    );
+    return;
+  }
+
+  void (async () => {
+    try {
+      let result: T;
+      try {
+        result = await operation();
+      } catch (error: unknown) {
+        await invokeCallbackSafely(
+          onError,
+          error,
+          'onError',
+          onCallbackError
+        );
+        return;
+      }
+      await invokeCallbackSafely(
+        onOutcome,
+        { ran: true, result },
+        'onOutcome',
+        onCallbackError
+      );
+    } finally {
+      handle.release();
+    }
+  })();
 }

@@ -1209,4 +1209,262 @@ describe('createApp() operation tracking middleware integration (P0-03 R1)', () 
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('22. TEST A: keeps operation tracked during async onOutcome and blocks SQLite close until onOutcome resolves', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let outcomeStarted = false;
+    let outcomeFinished = false;
+    const receivedOutcomes: unknown[] = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/detached-async-outcome', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                const row = db
+                  .prepare('SELECT 15 AS val')
+                  .get() as { val: number };
+                return row.val;
+              },
+              () => {},
+              async (outcome) => {
+                outcomeStarted = true;
+                await gate;
+                receivedOutcomes.push(outcome);
+                outcomeFinished = true;
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/detached-async-outcome');
+      expect(res.status).toBe(200);
+
+      await waitUntil(() => outcomeStarted && tracker.getActiveCount() === 1);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      const shutdownPromise = controller.shutdown('SIGTERM');
+      await delay(50);
+
+      expect(tracker.getActiveCount()).toBe(1);
+      expect(outcomeFinished).toBe(false);
+      expect(closeDbCalled).toBe(false);
+      expect(db.open).toBe(true);
+
+      releaseGate();
+      expect(await shutdownPromise).toBe(0);
+      expect(outcomeFinished).toBe(true);
+      expect(receivedOutcomes).toEqual([{ ran: true, result: 15 }]);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('23. TEST B: keeps operation tracked during async onError and blocks SQLite close until onError resolves', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('operation failure 23');
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let errorStarted = false;
+    let errorFinished = false;
+    const receivedErrors: unknown[] = [];
+    const receivedOutcomes: unknown[] = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/detached-async-error', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                throw originalError;
+              },
+              async (err) => {
+                errorStarted = true;
+                await gate;
+                receivedErrors.push(err);
+                errorFinished = true;
+              },
+              (outcome) => {
+                receivedOutcomes.push(outcome);
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/detached-async-error');
+      expect(res.status).toBe(200);
+
+      await waitUntil(() => errorStarted && tracker.getActiveCount() === 1);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      const shutdownPromise = controller.shutdown('SIGTERM');
+      await delay(50);
+
+      expect(tracker.getActiveCount()).toBe(1);
+      expect(errorFinished).toBe(false);
+      expect(closeDbCalled).toBe(false);
+      expect(db.open).toBe(true);
+
+      releaseGate();
+      expect(await shutdownPromise).toBe(0);
+      expect(errorFinished).toBe(true);
+      expect(receivedErrors).toEqual([originalError]);
+      expect(receivedOutcomes).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('24. TEST C: keeps operation tracked during async onCallbackError and blocks SQLite close until reporter resolves', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('operation failure 24');
+    const secondaryError = new Error('onError failure 24');
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let reporterStarted = false;
+    let reporterFinished = false;
+    const callbackErrors: Array<{ error: unknown; source: string }> = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/detached-async-reporter', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                throw originalError;
+              },
+              () => {
+                throw secondaryError;
+              },
+              undefined,
+              async (cbErr, source) => {
+                reporterStarted = true;
+                await gate;
+                callbackErrors.push({ error: cbErr, source });
+                reporterFinished = true;
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/detached-async-reporter');
+      expect(res.status).toBe(200);
+
+      await waitUntil(() => reporterStarted && tracker.getActiveCount() === 1);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      const shutdownPromise = controller.shutdown('SIGTERM');
+      await delay(50);
+
+      expect(tracker.getActiveCount()).toBe(1);
+      expect(reporterFinished).toBe(false);
+      expect(closeDbCalled).toBe(false);
+      expect(db.open).toBe(true);
+
+      releaseGate();
+      expect(await shutdownPromise).toBe(0);
+      expect(reporterFinished).toBe(true);
+      expect(callbackErrors).toEqual([
+        { error: secondaryError, source: 'onError' },
+      ]);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
