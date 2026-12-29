@@ -717,5 +717,28 @@ expect(run.id).toBeDefined();
       );
       assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
     });
+
+    it('rejects a short fully-bounded period holding more than 50,000 observations before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-bounded-heavy');
+      const start = '2020-01-01T00:00:00Z';
+      const end = '2020-01-01T03:00:00Z';
+      insertObservations(50001, start, 0.001, 'bounded-heavy');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDateUtc: start, endDateUtc: end });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
   });
 });

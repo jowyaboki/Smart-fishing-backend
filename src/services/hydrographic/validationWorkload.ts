@@ -94,17 +94,31 @@ export function planValidationWorkload(params: {
   if (hasStart && hasEnd) {
     if (startMs === null || endMs === null) return invalidWorkloadPlan();
 
+    const bounds = params.repo.getObservationWorkloadBounds({
+      stationId: params.stationId,
+      fromTimestampUtc: startInput,
+      toTimestampUtc: endInput,
+    });
+
+    const observationCount = bounds.observationCount ?? 0;
     const points = predictionPoints(startMs, endMs, resolutionMs);
+    const observationExcessive = observationCount > MAX_PREDICTION_POINTS;
+    const pointsExcessive = points > MAX_PREDICTION_POINTS;
     const excessive =
+      observationExcessive ||
+      pointsExcessive ||
       !Number.isFinite(startMs) ||
       !Number.isFinite(endMs) ||
-      startMs > endMs ||
-      points > MAX_PREDICTION_POINTS;
+      startMs > endMs;
 
     return {
       excessive,
-      reason: excessive ? 'prediction_points' : undefined,
-      observationCount: null,
+      reason: observationExcessive
+        ? 'observation_count'
+        : pointsExcessive
+          ? 'prediction_points'
+          : undefined,
+      observationCount,
       effectiveStartUtc: startInput,
       effectiveEndUtc: endInput,
       points,
