@@ -1032,4 +1032,106 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
     expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
     expect(fixture.jobRepo.getJob(jobId)!.status).toBe('QUEUED');
   });
+
+  it('refuses persistence when lease expires while waiting for BEGIN IMMEDIATE lock (ignoring stale pre-lock nowUtc)', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const t0 = Date.parse('2026-12-29T12:00:00.000Z');
+    const leaseExpiresAtUtc = new Date(t0 + 1_000).toISOString();
+    const preLockNowUtc = new Date(t0).toISOString();
+    const postLockNowUtc = new Date(t0 + 2_000).toISOString();
+
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-lock-wait',
+      leaseExpiresAtUtc,
+      nowUtc: preLockNowUtc,
+    });
+
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      nowUtc: preLockNowUtc,
+      getNowUtc: () => postLockNowUtc,
+      validationRun: buildSampleRun(jobId),
+    });
+
+    expect(ok).toBe(false);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.resultId).toBeNull();
+    expect(job.leaseToken).toBe(reserved!.leaseToken);
+  });
+
+  it('rolls back result upsert and job transition when lease expires between upsert and final UPDATE', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const t0 = Date.parse('2026-12-29T12:00:00.000Z');
+    const leaseExpiresAtUtc = new Date(t0 + 1_000).toISOString();
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-mid-tx-expiry',
+      leaseExpiresAtUtc,
+      nowUtc: new Date(t0).toISOString(),
+    });
+
+    let clockCall = 0;
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      getNowUtc: () => {
+        clockCall += 1;
+        // 1st call (after BEGIN IMMEDIATE): valid; 2nd call (before final UPDATE): expired
+        return clockCall === 1
+          ? new Date(t0 + 500).toISOString()
+          : new Date(t0 + 1_500).toISOString();
+      },
+      validationRun: buildSampleRun(jobId, 'casablanca-port', 'should-rollback'),
+    });
+
+    expect(ok).toBe(false);
+    expect(clockCall).toBe(2);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(0);
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.resultId).toBeNull();
+    expect(job.leaseToken).toBe(reserved!.leaseToken);
+  });
+
+  it('never replaces a pre-existing result when final lease revalidation fails', () => {
+    const fixture = track(createFixture());
+    const jobId = createJob(fixture.jobRepo);
+    const t0 = Date.parse('2026-12-29T12:00:00.000Z');
+    const leaseExpiresAtUtc = new Date(t0 + 1_000).toISOString();
+    const reserved = fixture.jobRepo.reserveNextJob({
+      workerId: 'worker-existing-result',
+      leaseExpiresAtUtc,
+      nowUtc: new Date(t0).toISOString(),
+    });
+
+    // Seed a pre-existing validation run row with the same deterministic ID
+    fixture.hydroRepo.saveValidationRun(
+      buildSampleRun(jobId, 'casablanca-port', 'pre-existing-result')
+    );
+
+    let clockCall = 0;
+    const ok = fixture.jobRepo.persistResultAndCompleteJob({
+      jobId,
+      leaseToken: reserved!.leaseToken!,
+      getNowUtc: () => {
+        clockCall += 1;
+        return clockCall === 1
+          ? new Date(t0 + 500).toISOString()
+          : new Date(t0 + 2_000).toISOString();
+      },
+      validationRun: buildSampleRun(jobId, 'casablanca-port', 'attempted-overwrite'),
+    });
+
+    expect(ok).toBe(false);
+    expect(countRuns(fixture.db, `val-${jobId}`)).toBe(1);
+    expect(readMetadata(fixture.db, `val-${jobId}`).notes).toBe('pre-existing-result');
+    const job = fixture.jobRepo.getJob(jobId)!;
+    expect(job.status).toBe('RUNNING');
+    expect(job.resultId).toBeNull();
+    expect(job.leaseToken).toBe(reserved!.leaseToken);
+  });
 });

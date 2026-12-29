@@ -297,134 +297,161 @@ export class ValidationJobRepository {
   /**
    * Atomically persists a validation run and transitions the owning job to
    * SUCCEEDED inside a single BEGIN IMMEDIATE transaction, fenced on job
-   * existence, RUNNING status, matching lease_token, and non-expired lease.
+   * existence, RUNNING status, matching lease_token, and non-expired lease
+   * evaluated strictly after acquiring the SQLite write lock.
    */
   public persistResultAndCompleteJob(params: {
     jobId: string;
     leaseToken: string;
-    nowUtc: string;
+    nowUtc?: string;
+    getNowUtc?: () => string;
     validationRun: TideValidationRun;
   }): boolean {
     if (!params.jobId || !params.leaseToken) {
       return false;
     }
 
-    const nowMs = Date.parse(params.nowUtc);
-    if (!Number.isFinite(nowMs)) {
-      throw new Error(`Invalid nowUtc timestamp: '${params.nowUtc}'`);
+    const resolveNowUtc = params.getNowUtc ?? nowUtcIso;
+    class LeaseExpiredDuringCommitError extends Error {}
+
+    try {
+      return this.runImmediate(() => {
+        // Recompute reference time only AFTER BEGIN IMMEDIATE has acquired the lock.
+        const lockNowUtc = resolveNowUtc();
+        const lockNowMs = Date.parse(lockNowUtc);
+        if (!Number.isFinite(lockNowMs)) {
+          throw new Error(`Invalid lockNowUtc timestamp: '${lockNowUtc}'`);
+        }
+
+        const job = this.db
+          .prepare(
+            `SELECT id, station_id, status, lease_token, lease_expires_at_utc
+             FROM hydrographic_validation_jobs
+             WHERE id = ?`
+          )
+          .get(params.jobId) as
+          | {
+              id: string;
+              station_id: string;
+              status: HydrographicValidationJobStatus;
+              lease_token: string | null;
+              lease_expires_at_utc: string | null;
+            }
+          | undefined;
+
+        if (!job) return false;
+        if (job.status !== 'RUNNING') return false;
+        if (job.lease_token !== params.leaseToken) return false;
+        if (!job.lease_expires_at_utc) return false;
+
+        const expiresMs = Date.parse(job.lease_expires_at_utc);
+        if (!Number.isFinite(expiresMs) || expiresMs <= lockNowMs) {
+          return false;
+        }
+
+        if (params.validationRun.stationId !== job.station_id) {
+          return false;
+        }
+
+        const run = params.validationRun;
+        const saveInfo = this.db
+          .prepare(
+            `INSERT INTO tide_validation_runs (
+              id, station_id, station_name, period_start_utc, period_end_utc,
+              executed_at_utc, status, suitability, statistics, peak_metrics,
+              excluded_count, exclusion_reasons, is_calibration_enabled, metadata,
+              created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET
+              station_name = excluded.station_name,
+              period_start_utc = excluded.period_start_utc,
+              period_end_utc = excluded.period_end_utc,
+              executed_at_utc = excluded.executed_at_utc,
+              status = excluded.status,
+              suitability = excluded.suitability,
+              statistics = excluded.statistics,
+              peak_metrics = excluded.peak_metrics,
+              excluded_count = excluded.excluded_count,
+              exclusion_reasons = excluded.exclusion_reasons,
+              is_calibration_enabled = excluded.is_calibration_enabled,
+              metadata = excluded.metadata`
+          )
+          .run(
+            run.id,
+            run.stationId,
+            run.stationName,
+            run.periodStartUtc,
+            run.periodEndUtc,
+            run.executedAtUtc,
+            run.status,
+            JSON.stringify(run.suitability),
+            run.statistics ? JSON.stringify(run.statistics) : null,
+            run.peakMetrics ? JSON.stringify(run.peakMetrics) : null,
+            run.excludedCount,
+            JSON.stringify(run.exclusionReasons),
+            run.isCalibrationEnabled ? 1 : 0,
+            JSON.stringify(run.metadata)
+          );
+
+        if (saveInfo.changes !== 1) {
+          throw new Error(
+            `Expected 1 row affected when persisting validation run '${run.id}', got ${saveInfo.changes}`
+          );
+        }
+
+        // Final temporal revalidation immediately before transitioning to SUCCEEDED.
+        const finalNowUtc = resolveNowUtc();
+        const finalNowMs = Date.parse(finalNowUtc);
+        if (!Number.isFinite(finalNowMs)) {
+          throw new Error(`Invalid finalNowUtc timestamp: '${finalNowUtc}'`);
+        }
+        if (expiresMs <= finalNowMs) {
+          throw new LeaseExpiredDuringCommitError('Lease expired before final job transition');
+        }
+
+        const updateInfo = this.db
+          .prepare(
+            `UPDATE hydrographic_validation_jobs
+             SET status = 'SUCCEEDED',
+                 result_id = ?,
+                 completed_at_utc = ?,
+                 updated_at_utc = ?,
+                 lease_token = NULL,
+                 worker_id = NULL,
+                 lease_expires_at_utc = NULL,
+                 error_code = NULL,
+                 error_message = NULL
+             WHERE id = ?
+               AND status = 'RUNNING'
+               AND lease_token = ?
+               AND lease_expires_at_utc IS NOT NULL
+               AND lease_expires_at_utc = ?
+               AND julianday(lease_expires_at_utc) > julianday(?)`
+          )
+          .run(
+            run.id,
+            finalNowUtc,
+            finalNowUtc,
+            params.jobId,
+            params.leaseToken,
+            job.lease_expires_at_utc,
+            finalNowUtc
+          );
+
+        if (updateInfo.changes !== 1) {
+          throw new LeaseExpiredDuringCommitError(
+            `Expected 1 row affected when completing job '${params.jobId}', got ${updateInfo.changes}`
+          );
+        }
+
+        return true;
+      });
+    } catch (err) {
+      if (err instanceof LeaseExpiredDuringCommitError) {
+        return false;
+      }
+      throw err;
     }
-
-    return this.runImmediate(() => {
-      const job = this.db
-        .prepare(
-          `SELECT id, station_id, status, lease_token, lease_expires_at_utc
-           FROM hydrographic_validation_jobs
-           WHERE id = ?`
-        )
-        .get(params.jobId) as
-        | {
-            id: string;
-            station_id: string;
-            status: HydrographicValidationJobStatus;
-            lease_token: string | null;
-            lease_expires_at_utc: string | null;
-          }
-        | undefined;
-
-      if (!job) return false;
-      if (job.status !== 'RUNNING') return false;
-      if (job.lease_token !== params.leaseToken) return false;
-      if (!job.lease_expires_at_utc) return false;
-
-      const expiresMs = Date.parse(job.lease_expires_at_utc);
-      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-        return false;
-      }
-
-      if (params.validationRun.stationId !== job.station_id) {
-        return false;
-      }
-
-      const run = params.validationRun;
-      const saveInfo = this.db
-        .prepare(
-          `INSERT INTO tide_validation_runs (
-            id, station_id, station_name, period_start_utc, period_end_utc,
-            executed_at_utc, status, suitability, statistics, peak_metrics,
-            excluded_count, exclusion_reasons, is_calibration_enabled, metadata,
-            created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-          ON CONFLICT(id) DO UPDATE SET
-            station_name = excluded.station_name,
-            period_start_utc = excluded.period_start_utc,
-            period_end_utc = excluded.period_end_utc,
-            executed_at_utc = excluded.executed_at_utc,
-            status = excluded.status,
-            suitability = excluded.suitability,
-            statistics = excluded.statistics,
-            peak_metrics = excluded.peak_metrics,
-            excluded_count = excluded.excluded_count,
-            exclusion_reasons = excluded.exclusion_reasons,
-            is_calibration_enabled = excluded.is_calibration_enabled,
-            metadata = excluded.metadata`
-        )
-        .run(
-          run.id,
-          run.stationId,
-          run.stationName,
-          run.periodStartUtc,
-          run.periodEndUtc,
-          run.executedAtUtc,
-          run.status,
-          JSON.stringify(run.suitability),
-          run.statistics ? JSON.stringify(run.statistics) : null,
-          run.peakMetrics ? JSON.stringify(run.peakMetrics) : null,
-          run.excludedCount,
-          JSON.stringify(run.exclusionReasons),
-          run.isCalibrationEnabled ? 1 : 0,
-          JSON.stringify(run.metadata)
-        );
-
-      if (saveInfo.changes !== 1) {
-        throw new Error(
-          `Expected 1 row affected when persisting validation run '${run.id}', got ${saveInfo.changes}`
-        );
-      }
-
-      const updateInfo = this.db
-        .prepare(
-          `UPDATE hydrographic_validation_jobs
-           SET status = 'SUCCEEDED',
-               result_id = ?,
-               completed_at_utc = ?,
-               updated_at_utc = ?,
-               lease_token = NULL,
-               worker_id = NULL,
-               lease_expires_at_utc = NULL,
-               error_code = NULL,
-               error_message = NULL
-           WHERE id = ?
-             AND status = 'RUNNING'
-             AND lease_token = ?
-             AND lease_expires_at_utc = ?`
-        )
-        .run(
-          run.id,
-          params.nowUtc,
-          params.nowUtc,
-          params.jobId,
-          params.leaseToken,
-          job.lease_expires_at_utc
-        );
-
-      if (updateInfo.changes !== 1) {
-        throw new Error(
-          `Expected 1 row affected when completing job '${params.jobId}', got ${updateInfo.changes}`
-        );
-      }
-
-      return true;
-    });
   }
 
   /**
