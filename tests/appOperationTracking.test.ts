@@ -495,4 +495,63 @@ describe('createApp() operation tracking middleware integration (P0-03 R1)', () 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
   });
+
+  it('11. fails closed when runTrackedOperation() is called without a tracker', async () => {
+    createFreshDb();
+    const app = createApp();
+    const res = await request(app).get('/health');
+    expect(res.status).toBe(200);
+
+    let operationExecuted = false;
+    const fakeReq = {
+      operationTracker: undefined,
+    } as unknown as Parameters<typeof runTrackedOperation>[0];
+
+    const result = await runTrackedOperation(fakeReq, async () => {
+      operationExecuted = true;
+      return 'should-not-run';
+    });
+
+    expect(operationExecuted).toBe(false);
+    expect(result).toEqual({ ran: false, reason: 'untracked' });
+  });
+
+  it('12. returns a shutdown outcome without executing when the tracker is draining', async () => {
+    createFreshDb();
+    const tracker = new OperationTracker();
+    tracker.beginShutdown();
+
+    let operationExecuted = false;
+    const fakeReq = {
+      operationTracker: tracker,
+    } as unknown as Parameters<typeof runTrackedOperation>[0];
+
+    const result = await runTrackedOperation(fakeReq, async () => {
+      operationExecuted = true;
+      return 'should-not-run';
+    });
+
+    expect(operationExecuted).toBe(false);
+    expect(result).toEqual({ ran: false, reason: 'shutdown' });
+    expect(tracker.getActiveCount()).toBe(0);
+  });
+
+  it('13. releases the tracking handle and propagates the original error when the operation rejects', async () => {
+    createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('deferred db failure');
+
+    const fakeReq = {
+      operationTracker: tracker,
+    } as unknown as Parameters<typeof runTrackedOperation>[0];
+
+    await expect(
+      runTrackedOperation(fakeReq, async () => {
+        expect(tracker.getActiveCount()).toBe(1);
+        throw originalError;
+      })
+    ).rejects.toBe(originalError);
+
+    expect(tracker.getActiveCount()).toBe(0);
+  });
 });

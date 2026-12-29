@@ -130,15 +130,24 @@ declare global {
 
 export type TrackedOperationOutcome<T> =
   | { ran: true; result: T }
-  | { ran: false; reason: 'shutdown' };
+  | { ran: false; reason: 'shutdown' | 'untracked' };
 
 /**
  * Exécute une opération différée susceptible d'utiliser SQLite après l'envoi
  * de la réponse HTTP. Le handle d'opération est libéré dans un finally.
- * Si le tracker injecté est en cours de shutdown, l'opération est refusée
- * (sans exécution) et le résultat indique le refus.
- * Sans tracker injecté (createApp appelé sans option), l'opération s'exécute
- * sans suivi (pas de risque de fermeture prématurée de SQLite par le shutdown).
+ *
+ * Comportements possibles (fail-closed) :
+ * - `req.operationTracker` absent : l'opération N'EST PAS exécutée et le
+ *   résultat signale explicitement l'absence de tracking disponible
+ *   (`{ ran: false, reason: 'untracked' }`). Aucune exécution silencieuse
+ *   sans suivi n'est possible.
+ * - Le tracker est en cours de shutdown (`beginShutdown()` déjà appelé) :
+ *   `beginOperation()` retourne null, l'opération N'EST PAS exécutée et le
+ *   résultat signale le refus (`{ ran: false, reason: 'shutdown' }`).
+ * - Tracker présent et opération admise : l'opération est exécutée sous suivi ;
+ *   le handle est libéré dans un finally, y compris en cas d'erreur.
+ *   Si `operation()` rejette, l'erreur d'origine est propagée telle quelle
+ *   (aucune cause n'est masquée) après la libération du handle.
  *
  * @param req - la requête HTTP (doit contenir req.operationTracker)
  * @param operation - la fonction asynchrone à exécuter (accès SQLite, etc.)
@@ -150,7 +159,7 @@ export async function runTrackedOperation<T>(
 ): Promise<TrackedOperationOutcome<T>> {
   const tracker = req.operationTracker;
   if (!tracker) {
-    return { ran: true, result: await operation() };
+    return { ran: false, reason: 'untracked' };
   }
   const handle = tracker.beginOperation();
   if (!handle) {
