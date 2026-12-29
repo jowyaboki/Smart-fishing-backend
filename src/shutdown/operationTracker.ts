@@ -186,32 +186,40 @@ export type DetachedCallbackSource = 'onError' | 'onOutcome';
 export type DetachedCallbackErrorReporter = (
   callbackError: unknown,
   source: DetachedCallbackSource
-) => void;
+) => unknown;
 
 function defaultCallbackErrorReporter(
   callbackError: unknown,
-  source: DetachedCallbackSource
+  source: DetachedCallbackSource,
+  label = `Secondary error in ${source} callback:`
 ): void {
-  console.error(
-    `[operationTracker] Secondary error in ${source} callback:`,
-    callbackError
-  );
+  try {
+    console.error(`[operationTracker] ${label}`, callbackError);
+  } catch {
+    // Best-effort terminal sink: si console.error échoue lui-même, aucune
+    // garantie supplémentaire de notification n'est possible sans risque
+    // d'unhandledRejection.
+  }
 }
 
-function reportSecondaryCallbackError(
+async function reportSecondaryCallbackError(
   reporter: DetachedCallbackErrorReporter | undefined,
   callbackError: unknown,
   source: DetachedCallbackSource
-): void {
+): Promise<void> {
   if (!reporter) {
     defaultCallbackErrorReporter(callbackError, source);
     return;
   }
   try {
-    reporter(callbackError, source);
+    await reporter(callbackError, source);
   } catch (reporterError: unknown) {
     defaultCallbackErrorReporter(callbackError, source);
-    defaultCallbackErrorReporter(reporterError, source);
+    defaultCallbackErrorReporter(
+      reporterError,
+      source,
+      `Secondary error reporter failed while reporting ${source} error:`
+    );
   }
 }
 
@@ -227,7 +235,7 @@ async function invokeCallbackSafely<A>(
   try {
     await callback(arg);
   } catch (callbackError: unknown) {
-    reportSecondaryCallbackError(reporter, callbackError, source);
+    await reportSecondaryCallbackError(reporter, callbackError, source);
   }
 }
 

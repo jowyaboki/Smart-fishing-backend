@@ -8,7 +8,7 @@ Corrective task P0-03 R1 commit (GitHub `origin/main` verified via git): `40b496
 
 Follow-up corrective hardening commit (GitHub `origin/main` verified via git): `0111a9dd2596df671c888e89417e1281620a00d2` — "fix(shutdown): enforce fail-closed behavior in operation tracking". Present in GitHub history (`origin/main` == `0111a9d`); all three steps (`2d3262d`, `40b4969`, `0111a9d`) are in GitHub history.
 
-Corrective task P0-03 R3 / R3.1 (local working-tree changes, uncommitted awaiting review): documents the GitHub history accurately and secures post-response fire-and-forget async operation tracking (`runDetachedTrackedOperation` with isolated secondary callback error reporting + rejection tests 14-18). No commit or push performed.
+Corrective task P0-03 R3 / R3.1 / R3.2 (local working-tree changes, uncommitted awaiting review): documents the GitHub history accurately and secures post-response fire-and-forget async operation tracking (`runDetachedTrackedOperation` with isolated secondary callback & reporter error handling + rejection tests 15-21). No commit or push performed.
 
 ## Modified files
 Ticket 2 (committed in 2d3262d, origin/main verified):
@@ -28,10 +28,10 @@ Follow-up corrective hardening (committed in `0111a9d`, GitHub `origin/main` ver
 - tests/appOperationTracking.test.ts — 3 additional integration tests (11-13) covering the untracked refusal, the shutdown refusal outcome, and error propagation with handle release; total 13 tests in the file.
 - docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — report documentation updates.
 
-Corrective task P0-03 R3 / R3.1 (local working-tree changes, uncommitted):
-- src/shutdown/operationTracker.ts — documents the safe async convention and adds `runDetachedTrackedOperation(req, operation, onError, onOutcome?, onCallbackError?)` for post-response fire-and-forget work, requiring an explicit `onError` handler while preserving fail-closed tracking, `finally` handle release, unmasked error reporting, and explicit secondary error isolation/reporting (`onCallbackError` or `console.error` by default) for `onError`/`onOutcome` (sync throw, immediate or delayed rejected Promise).
-- tests/appOperationTracking.test.ts — adds integration tests 14-18 verifying post-response deferred operation rejection handling and secondary callback error isolation (`onError` sync throw, `onError` async rejection, `onOutcome` sync throw, `onOutcome` async rejection, no `unhandledRejection`, activeCount 0, clean SQLite close).
-- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — this correction (distinguishing `2d3262d`, `40b4969`, `0111a9d` in GitHub history and documenting R3/R3.1).
+Corrective task P0-03 R3.1 / R3.2 (local working-tree changes, uncommitted):
+- src/shutdown/operationTracker.ts — isolates `onError`, `onOutcome`, and `onCallbackError` against synchronous throws, immediate rejected Promises, and delayed async rejections (`invokeCallbackSafely` + `async reportSecondaryCallbackError` with `await reporter(...)` and best-effort `console.error` fallback preserving both the initial secondary error and the reporter failure).
+- tests/appOperationTracking.test.ts — adds integration tests 15-21 covering secondary callback error isolation (`onError`/`onOutcome` sync throw & async rejection) and `onCallbackError` failure modes (sync throw, immediate rejection, delayed rejection) without `unhandledRejection`, with `activeCount === 0` and clean SQLite close.
+- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — this correction (distinguishing `2d3262d`, `40b4969`, `0111a9d`, `d40c30f` and documenting R3.1/R3.2).
 
 Previously modified (Ticket 1, retained unchanged):
 - src/services/hydrographic/validationJobWorker.ts
@@ -98,9 +98,9 @@ If HTTP drainage or DB operation drainage exceeds the delay, or `server.close()`
 The shutdown is idempotent: concurrent SIGTERM/SIGINT signals result in a single shutdown run.
 ## Tests / verification
 
-Commands and results (corrective task P0-03 R3.1):
-- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 655 tests passed (including the 18 `createApp()` integration tests).
-- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 18 tests passed.
+Commands and results (corrective task P0-03 R3.2):
+- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 658 tests passed (including the 21 `createApp()` integration tests).
+- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 21 tests passed.
 - `npx vitest run tests/serverShutdown.test.ts --testTimeout=20000 --reporter=dot` -> 29 tests passed (unchanged).
 - `npx tsc --noEmit` -> clean.
 - `npm run build` -> clean.
@@ -126,7 +126,10 @@ No skipped/ignored/disabled or removed tests. No `// TODO`/`// FIXME`.
 15. `onError` throws synchronously -> original error preserved, `onOutcome` not called, secondary error reported to `onCallbackError`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
 16. `onError` returns a Promise that rejects after delay -> original error preserved, `onOutcome` not called, secondary error reported to `onCallbackError`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
 17. `onOutcome` throws synchronously -> `onError` not called, secondary error reported to `onCallbackError`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
-18. `onOutcome` returns a Promise that rejects after delay -> `onError` not called, secondary error reported via default `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes.
+18. `onOutcome` returns a Promise that rejects after delay -> `onError` not called, secondary error reported via default `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
+19. `onCallbackError` throws synchronously -> initial secondary error preserved and reporter error logged via `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
+20. `onCallbackError` returns an immediately rejected Promise -> initial secondary error preserved and reporter error logged via `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes;
+21. `onCallbackError` returns a Promise that rejects after `await` -> initial secondary error preserved and reporter error logged via `console.error`, no unhandled rejection, `getActiveCount()` 0, SQLite closes.
 
 `tests/serverShutdown.test.ts` now demonstrates, with a real HTTP server and a real SQLite database:
 - normal handler completion -> SQLite closes after the handler ends;
@@ -150,7 +153,7 @@ Tests verify event ordering and that SQLite cannot be used after close. No test 
 - Engine cancellation is cooperative at checkpoints; a provider call already in flight may complete until the next checkpoint.
 - Job retries are capped by `maxAttempts`; long jobs rely on the lease heartbeat.
 - API contract change: `POST /validate` is asynchronous `202` (was synchronous `200`); clients must poll.
-- GitHub state vs. local working-tree state (P0-03 R3.1): All three prior steps are committed in GitHub history (`origin/main` == `0111a9dd2596df671c888e89417e1281620a00d2`): Ticket 2 (`2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d`), R1 (`40b4969bccad44cd241c78196d2be683af2ba7b3`), and Hardening (`0111a9dd2596df671c888e89417e1281620a00d2`). The R3/R3.1 changes (this report correction, `runDetachedTrackedOperation` with isolated secondary callback error reporting, and tests 14-18) remain uncommitted in the local working tree awaiting review; no commit or push was performed.
+- GitHub state vs. local working-tree state (P0-03 R3.2): Prior steps `2d3262d`, `40b4969`, `0111a9d` are in GitHub history, and `HEAD` is `d40c30f`. The R3.1/R3.2 changes (`invokeCallbackSafely`, `async reportSecondaryCallbackError`, tests 15-21, and this report update) remain uncommitted in the local working tree awaiting review; no commit or push was performed.
 ## Verdict
 
-Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety, `2d3262d`), R1 (`40b4969`), and Hardening (`0111a9d`) are all committed and present in GitHub history (`origin/main` == `0111a9d`). Corrective task P0-03 R3/R3.1 (uncommitted in the local working tree) corrects the report's git-history state and secures post-response fire-and-forget usage via `runDetachedTrackedOperation(req, operation, onError, onOutcome?, onCallbackError?)` with explicit error handling, secondary callback error isolation/reporting, fail-closed tracking, `finally` handle release, and 18 integration tests in `tests/appOperationTracking.test.ts`. Full suite (47 files / 655 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review.
+Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety, `2d3262d`), R1 (`40b4969`), Hardening (`0111a9d`), and R3 (`d40c30f`) are committed. Corrective task P0-03 R3.1/R3.2 (uncommitted in the local working tree) secures `runDetachedTrackedOperation()` callbacks and `onCallbackError` against synchronous throws, immediate rejected Promises, and delayed async rejections with `console.error` fallback, covered by 21 integration tests in `tests/appOperationTracking.test.ts`. Full suite (47 files / 658 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review.

@@ -962,4 +962,251 @@ describe('createApp() operation tracking middleware integration (P0-03 R1)', () 
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('19. falls back to console.error without losing initial secondary error when onCallbackError throws synchronously', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('operation failure 19');
+    const secondaryError = new Error('onError failure 19');
+    const reporterError = new Error('reporter sync throw 19');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const consoleErrorCalls: unknown[][] = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      consoleErrorCalls.push(args);
+    };
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/reporter-sync-throw', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                throw originalError;
+              },
+              () => {
+                throw secondaryError;
+              },
+              undefined,
+              () => {
+                throw reporterError;
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/reporter-sync-throw');
+      expect(res.status).toBe(200);
+
+      await waitUntil(
+        () => consoleErrorCalls.length === 2 && tracker.getActiveCount() === 0
+      );
+      await delay(20);
+
+      expect(consoleErrorCalls).toHaveLength(2);
+      expect(consoleErrorCalls[0][0]).toContain('onError');
+      expect(consoleErrorCalls[0][1]).toBe(secondaryError);
+      expect(consoleErrorCalls[1][0]).toContain('reporter failed');
+      expect(consoleErrorCalls[1][1]).toBe(reporterError);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      expect(await controller.shutdown('SIGTERM')).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      console.error = originalConsoleError;
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('20. falls back to console.error without losing initial secondary error when onCallbackError returns an immediately rejected Promise', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const secondaryError = new Error('onOutcome failure 20');
+    const reporterError = new Error('reporter immediate rejection 20');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const consoleErrorCalls: unknown[][] = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      consoleErrorCalls.push(args);
+    };
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/reporter-immediate-reject', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                const row = db
+                  .prepare('SELECT 11 AS val')
+                  .get() as { val: number };
+                return row.val;
+              },
+              () => {},
+              () => {
+                throw secondaryError;
+              },
+              () => Promise.reject(reporterError)
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/reporter-immediate-reject');
+      expect(res.status).toBe(200);
+
+      await waitUntil(
+        () => consoleErrorCalls.length === 2 && tracker.getActiveCount() === 0
+      );
+      await delay(20);
+
+      expect(consoleErrorCalls).toHaveLength(2);
+      expect(consoleErrorCalls[0][0]).toContain('onOutcome');
+      expect(consoleErrorCalls[0][1]).toBe(secondaryError);
+      expect(consoleErrorCalls[1][0]).toContain('reporter failed');
+      expect(consoleErrorCalls[1][1]).toBe(reporterError);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      expect(await controller.shutdown('SIGTERM')).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      console.error = originalConsoleError;
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('21. falls back to console.error without losing initial secondary error when onCallbackError rejects after await', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('operation failure 21');
+    const secondaryError = new Error('onError failure 21');
+    const reporterError = new Error('reporter delayed rejection 21');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const consoleErrorCalls: unknown[][] = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      consoleErrorCalls.push(args);
+    };
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/reporter-delayed-reject', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                throw originalError;
+              },
+              () => {
+                throw secondaryError;
+              },
+              undefined,
+              async () => {
+                await delay(10);
+                throw reporterError;
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/reporter-delayed-reject');
+      expect(res.status).toBe(200);
+
+      await waitUntil(
+        () => consoleErrorCalls.length === 2 && tracker.getActiveCount() === 0
+      );
+      await delay(20);
+
+      expect(consoleErrorCalls).toHaveLength(2);
+      expect(consoleErrorCalls[0][0]).toContain('onError');
+      expect(consoleErrorCalls[0][1]).toBe(secondaryError);
+      expect(consoleErrorCalls[1][0]).toContain('reporter failed');
+      expect(consoleErrorCalls[1][1]).toBe(reporterError);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      expect(await controller.shutdown('SIGTERM')).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      console.error = originalConsoleError;
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
