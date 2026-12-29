@@ -1119,8 +1119,7 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
   });
 
   it('waits for a real BEGIN IMMEDIATE lock and refuses after the lease expires during the wait', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-hydro-lock-contention-'));
-    const dbPath = path.join(tempDir, 'contention.db');
+    let tempDir = '';
     const holdMs = 1500;
     const leaseTtlMs = 400;
     const sentinelId = `sentinel-${randomUUID()}`;
@@ -1131,8 +1130,11 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
       releasedAt: number;
       heldMs: number;
     } | null = null;
+    let originalError: unknown;
 
     try {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-hydro-lock-contention-'));
+      const dbPath = path.join(tempDir, 'contention.db');
       mainDb = new Database(dbPath);
       mainDb.pragma('journal_mode = DELETE');
       mainDb.pragma('foreign_keys = ON');
@@ -1229,23 +1231,44 @@ describe('Atomic result persistence fencing (P0-03 R5)', () => {
 
       closeDatabase();
       expect(checkDatabaseReadiness().isReady).toBe(false);
+    } catch (err) {
+      originalError = err;
+      throw err;
     } finally {
+      let cleanupError: unknown;
       if (worker) {
         if (!released) {
           try {
             worker.postMessage({ type: 'RELEASE' });
-          } catch {}
+          } catch (err) {
+            if (!cleanupError) cleanupError = err;
+          }
           await Promise.race([
-            waitForWorkerMessage<unknown>(worker, 'RELEASED', 2000).catch(
-              () => undefined
-            ),
+            waitForWorkerMessage<unknown>(worker, 'RELEASED', 2000).catch((err) => {
+              if (!cleanupError) cleanupError = err;
+              return undefined;
+            }),
             new Promise((resolve) => setTimeout(resolve, 1000)),
           ]);
         }
-        await worker.terminate();
+        try {
+          await worker.terminate();
+        } catch (err) {
+          if (!cleanupError) cleanupError = err;
+        }
       }
-      closeDatabase();
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      try {
+        closeDatabase();
+      } catch (err) {
+        if (!cleanupError) cleanupError = err;
+      }
+      try {
+        if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch (err) {
+        if (!cleanupError) cleanupError = err;
+      }
+      if (originalError) throw originalError;
+      if (cleanupError) throw cleanupError;
     }
   });
 
