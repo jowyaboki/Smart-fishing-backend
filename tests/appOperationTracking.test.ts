@@ -11,6 +11,7 @@ import {
 import {
   OperationHandle,
   OperationTracker,
+  runDetachedTrackedOperation,
   runTrackedOperation,
 } from '../src/shutdown/operationTracker';
 import { closeDatabase, setDatabaseForTesting } from '../src/data/database';
@@ -553,5 +554,89 @@ describe('createApp() operation tracking middleware integration (P0-03 R1)', () 
     ).rejects.toBe(originalError);
 
     expect(tracker.getActiveCount()).toBe(0);
+  });
+
+  it('14. handles post-response deferred rejection via runDetachedTrackedOperation without unhandledRejection and releases handle', async () => {
+    const db = createFreshDb();
+    const tracker = new OperationTracker();
+    const originalError = new Error('post-response deferred failure');
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const receivedErrors: unknown[] = [];
+    const receivedOutcomes: unknown[] = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const app = createApp({
+        operationTracker: tracker,
+        configureApp: (a) => {
+          a.get('/__t/detached-reject', (req, res) => {
+            res.json({ accepted: true });
+            runDetachedTrackedOperation(
+              req,
+              async () => {
+                await gate;
+                db.prepare('SELECT 1 as alive').get();
+                throw originalError;
+              },
+              (err) => {
+                receivedErrors.push(err);
+              },
+              (outcome) => {
+                receivedOutcomes.push(outcome);
+              }
+            );
+          });
+        },
+      });
+
+      const res = await request(app).get('/__t/detached-reject');
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ accepted: true });
+
+      // The deferred operation is tracked while pending after the HTTP response.
+      await waitUntil(() => tracker.getActiveCount() === 1);
+
+      releaseGate();
+      await waitUntil(
+        () => receivedErrors.length === 1 && tracker.getActiveCount() === 0
+      );
+      // Allow a macrotask tick to ensure no unhandledRejection is emitted.
+      await delay(20);
+
+      expect(receivedErrors).toEqual([originalError]);
+      expect(receivedOutcomes).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+      expect(tracker.getActiveCount()).toBe(0);
+
+      const exitCodes: number[] = [];
+      let closeDbCalled = false;
+      const controller = createGracefulShutdown({
+        server: notListeningServer,
+        closeDatabase: () => {
+          closeDbCalled = true;
+          closeDatabase();
+        },
+        stopWorker: idleWorker(),
+        timeoutMs: 5000,
+        exit: (code) => exitCodes.push(code),
+        logger: createMockLogger(),
+        operationTracker: tracker,
+      });
+
+      expect(await controller.shutdown('SIGTERM')).toBe(0);
+      expect(exitCodes).toEqual([0]);
+      expect(closeDbCalled).toBe(true);
+      expect(db.open).toBe(false);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

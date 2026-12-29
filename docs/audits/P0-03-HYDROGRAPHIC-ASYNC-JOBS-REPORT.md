@@ -2,11 +2,13 @@
 
 Initial SHA: 96a2ee66e20e63567508d0c6cf3ce7cb86ecff0d
 
-Ticket 2 commit (GitHub origin/main verified via git): 2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d — "feat(shutdown): implement operation tracking for safe database shutdown". The Ticket 2 changes ARE committed and pushed at 2d3262d (later superseded by R1 at 40b4969). The working tree was clean at that commit before the corrective work below.
+Ticket 2 commit (GitHub `origin/main` verified via git): `2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d` — "feat(shutdown): implement operation tracking for safe database shutdown". Present in GitHub history.
 
-Corrective task P0-03 R1 commit: 40b4969bccad44cd241c78196d2be683af2ba7b3 — "refactor(app): enhance operation tracking integration and testability". Committed and pushed; origin/main == local HEAD == 40b4969 (verified via git). The working tree at 40b4969 was clean before the follow-up hardening below.
+Corrective task P0-03 R1 commit (GitHub `origin/main` verified via git): `40b4969bccad44cd241c78196d2be683af2ba7b3` — "refactor(app): enhance operation tracking integration and testability". Present in GitHub history.
 
-Follow-up corrective hardening (P0-03 R1 hardening): applies the fail-closed behavior when no tracker is present, adds 3 integration tests (11-13, for a total of 13), and corrects this report. These changes remain UNCOMMITTED in the working tree (this environment's working tree) awaiting CTO review; no commit or push was performed for them. GitHub origin/main remains at 40b4969.
+Follow-up corrective hardening commit (GitHub `origin/main` verified via git): `0111a9dd2596df671c888e89417e1281620a00d2` — "fix(shutdown): enforce fail-closed behavior in operation tracking". Present in GitHub history (`origin/main` == `0111a9d`); all three steps (`2d3262d`, `40b4969`, `0111a9d`) are in GitHub history.
+
+Corrective task P0-03 R3 (local working-tree changes, uncommitted awaiting review): documents the GitHub history accurately and secures post-response fire-and-forget async operation tracking (`runDetachedTrackedOperation` + rejection test). No commit or push performed.
 
 ## Modified files
 Ticket 2 (committed in 2d3262d, origin/main verified):
@@ -21,10 +23,15 @@ Corrective task P0-03 R1 (committed in 40b4969, origin/main verified):
 - tests/appOperationTracking.test.ts (new) — 10 real `createApp()` middleware integration tests.
 - docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — report documentation updates.
 
-Follow-up corrective hardening (uncommitted working-tree changes in this environment, awaiting CTO review):
-- src/shutdown/operationTracker.ts — `runTrackedOperation()` now fails closed when `req.operationTracker` is absent: the operation is NOT executed and the outcome is `{ ran: false, reason: 'untracked' }`. The `TrackedOperationOutcome` union is extended with the `'untracked'` reason; the `'shutdown'` refusal path, `finally` release, and unmasked error propagation are unchanged.
+Follow-up corrective hardening (committed in `0111a9d`, GitHub `origin/main` verified):
+- src/shutdown/operationTracker.ts — `runTrackedOperation()` fails closed when `req.operationTracker` is absent: the operation is NOT executed and the outcome is `{ ran: false, reason: 'untracked' }`. The `TrackedOperationOutcome` union is extended with the `'untracked'` reason; the `'shutdown'` refusal path, `finally` release, and unmasked error propagation are unchanged.
 - tests/appOperationTracking.test.ts — 3 additional integration tests (11-13) covering the untracked refusal, the shutdown refusal outcome, and error propagation with handle release; total 13 tests in the file.
-- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — this correction (SHAs, git-state claims, test counts, mechanism description, 401/43 typo fixed).
+- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — report documentation updates.
+
+Corrective task P0-03 R3 (local working-tree changes, uncommitted):
+- src/shutdown/operationTracker.ts — documents the safe async convention and adds `runDetachedTrackedOperation(req, operation, onError, onOutcome?)` for post-response fire-and-forget work, requiring an explicit `onError` handler while preserving fail-closed tracking, `finally` handle release, and unmasked error reporting.
+- tests/appOperationTracking.test.ts — adds integration test 14 verifying post-response deferred operation rejection handling (handle released, `onError` receives original error, no unhandled rejection, SQLite closes cleanly).
+- docs/audits/P0-03-HYDROGRAPHIC-ASYNC-JOBS-REPORT.md — this correction (distinguishing `2d3262d`, `40b4969`, `0111a9d` in GitHub history and documenting R3).
 
 Previously modified (Ticket 1, retained unchanged):
 - src/services/hydrographic/validationJobWorker.ts
@@ -91,9 +98,9 @@ If HTTP drainage or DB operation drainage exceeds the delay, or `server.close()`
 The shutdown is idempotent: concurrent SIGTERM/SIGINT signals result in a single shutdown run.
 ## Tests / verification
 
-Commands and results (corrective task P0-03 R1):
-- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 650 tests passed (including the 13 new `createApp()` integration tests).
-- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 13 tests passed.
+Commands and results (corrective task P0-03 R3):
+- `npx vitest run --testTimeout=20000 --reporter=dot` -> 47 files, 651 tests passed (including the 14 `createApp()` integration tests).
+- `npx vitest run tests/appOperationTracking.test.ts --testTimeout=20000 --reporter=verbose` -> 14 tests passed.
 - `npx vitest run tests/serverShutdown.test.ts --testTimeout=20000 --reporter=dot` -> 29 tests passed (unchanged).
 - `npx tsc --noEmit` -> clean.
 - `npm run build` -> clean.
@@ -114,7 +121,8 @@ No skipped/ignored/disabled or removed tests. No `// TODO`/`// FIXME`.
 10. `createApp()` without a tracker is unaffected;
 11. `runTrackedOperation()` fails closed when no tracker is present -> outcome `{ ran: false, reason: 'untracked' }`, operation not executed;
 12. after `tracker.beginShutdown()` -> outcome `{ ran: false, reason: 'shutdown' }`, no execution, `getActiveCount()` stays 0;
-13. operation rejects -> rejection carries original error, `tracker.getActiveCount()` returns to 0, no unhandled rejection.
+13. operation rejects -> rejection carries original error, `tracker.getActiveCount()` returns to 0, no unhandled rejection;
+14. post-response deferred operation via `runDetachedTrackedOperation()` rejects -> `onError` receives original error, `onOutcome` is not called, `tracker.getActiveCount()` returns to 0, no unhandled rejection, and SQLite closes cleanly.
 
 `tests/serverShutdown.test.ts` now demonstrates, with a real HTTP server and a real SQLite database:
 - normal handler completion -> SQLite closes after the handler ends;
@@ -138,7 +146,7 @@ Tests verify event ordering and that SQLite cannot be used after close. No test 
 - Engine cancellation is cooperative at checkpoints; a provider call already in flight may complete until the next checkpoint.
 - Job retries are capped by `maxAttempts`; long jobs rely on the lease heartbeat.
 - API contract change: `POST /validate` is asynchronous `202` (was synchronous `200`); clients must poll.
-- GitHub state vs. AI Studio working-tree state (P0-03 R1): GitHub `origin/main` == local HEAD == `40b4969bccad44cd241c78196d2be683af2ba7b3` (corrective R1 commit present and verified; supersedes Ticket 2 at `2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d`). The working tree at R1 was clean; the follow-up corrective hardening (fail-closed `untracked` branch, integration tests 11-13, and this report correction) remains UNCOMMITTED in this environment's working tree awaiting CTO review; no commit or push was performed for it.
+- GitHub state vs. local working-tree state (P0-03 R3): All three prior steps are committed in GitHub history (`origin/main` == `0111a9dd2596df671c888e89417e1281620a00d2`): Ticket 2 (`2d3262db9fa3352d27c2f988a2cf0e2dea9ae69d`), R1 (`40b4969bccad44cd241c78196d2be683af2ba7b3`), and Hardening (`0111a9dd2596df671c888e89417e1281620a00d2`). The R3 changes (this report correction, `runDetachedTrackedOperation` convention/helper, and test 14) remain uncommitted in the local working tree awaiting review; no commit or push was performed.
 ## Verdict
 
-Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety) implemented: operation tracking, strict shutdown order, refusal to close SQLite on timeout/error, idempotent signals, and 29 shutdown tests; committed and pushed as `2d3262d` (origin/main verified). Corrective task P0-03 R1 (commit `40b4969bccad44cd241c78196d2be683af2ba7b3`) closed the integration gap: the injected tracker is now exposed to handlers on `req.operationTracker`, deferred post-response DB work is tracked through `runTrackedOperation()` until actual completion, tracking failures fail closed (absent tracker -> `{ ran: false, reason: 'untracked' }`; shutdown in progress -> `{ ran: false, reason: 'shutdown' }`), and the real `createApp()` middleware is covered by 13 dedicated integration tests (up from 10). Full suite (47 files / 650 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review. The R1 commit at `40b4969` includes the original corrective work; the follow-up hardening (`untracked` branch, tests 11-13, this report correction) remains uncommitted in the working tree, awaiting CTO review, with no commit or push performed.
+Ticket 1 (worker crash recovery) retained. Ticket 2 (HTTP shutdown safety, `2d3262d`), R1 (`40b4969`), and Hardening (`0111a9d`) are all committed and present in GitHub history (`origin/main` == `0111a9d`). Corrective task P0-03 R3 (uncommitted in the local working tree) corrects the report's git-history state and secures post-response fire-and-forget usage via `runDetachedTrackedOperation(req, operation, onError, onOutcome?)` with explicit error handling, fail-closed tracking, `finally` handle release, and 14 integration tests in `tests/appOperationTracking.test.ts`. Full suite (47 files / 651 tests), typecheck, and build are green. P0-03 is NOT declared closed; awaiting CTO review.

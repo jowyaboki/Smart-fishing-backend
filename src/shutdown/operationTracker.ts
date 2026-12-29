@@ -136,6 +136,15 @@ export type TrackedOperationOutcome<T> =
  * Exécute une opération différée susceptible d'utiliser SQLite après l'envoi
  * de la réponse HTTP. Le handle d'opération est libéré dans un finally.
  *
+ * Convention d'utilisation sûre :
+ * - Lorsqu'un appelant attend le résultat avec `await`, les rejets de
+ *   `operation()` sont propagés tels quels après la libération du handle.
+ * - Pour un lancement différé sans `await` après la réponse HTTP (fire-and-forget),
+ *   NE PAS écrire `void runTrackedOperation(req, op)` sans gestionnaire de rejet,
+ *   sous peine de provoquer un `unhandledRejection`. Utiliser plutôt
+ *   `runDetachedTrackedOperation(req, op, onError, onOutcome?)` ou attacher
+ *   explicitement `.catch(onError)`.
+ *
  * Comportements possibles (fail-closed) :
  * - `req.operationTracker` absent : l'opération N'EST PAS exécutée et le
  *   résultat signale explicitement l'absence de tracking disponible
@@ -170,4 +179,32 @@ export async function runTrackedOperation<T>(
   } finally {
     handle.release();
   }
+}
+
+/**
+ * Lance une opération différée suivie après l'envoi de la réponse HTTP en
+ * imposant un gestionnaire d'erreur explicite `onError`.
+ *
+ * Évite les rejets non gérés (`unhandledRejection`) liés aux appels
+ * `void runTrackedOperation(...)` tout en conservant :
+ * - le comportement fail-closed (`'untracked'` / `'shutdown'` sans exécution),
+ * - la libération garantie du handle dans `finally`,
+ * - la transmission intacte de l'erreur d'origine à `onError` (sans masquer
+ *   l'échec ni le transformer en succès ; `onOutcome` n'est pas appelé si
+ *   `operation()` rejette).
+ */
+export function runDetachedTrackedOperation<T = void>(
+  req: Request,
+  operation: () => Promise<T>,
+  onError: (error: unknown) => void,
+  onOutcome?: (outcome: TrackedOperationOutcome<T>) => void
+): void {
+  void runTrackedOperation(req, operation).then(
+    (outcome) => {
+      onOutcome?.(outcome);
+    },
+    (error: unknown) => {
+      onError(error);
+    }
+  );
 }
