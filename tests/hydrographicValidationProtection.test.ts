@@ -479,4 +479,266 @@ expect(run.id).toBeDefined();
       expect(res.body.stack).toBeUndefined();
     });
   });
+
+  describe('7. Pre-validation for partial and unbounded periods', () => {
+    function insertObservations(
+      count: number,
+      startUtc: string,
+      stepMinutes: number,
+      prefix: string
+    ): void {
+      const startMs = Date.parse(startUtc);
+      const stmt = db.prepare(`
+        INSERT INTO hydrographic_observations (
+          id, station_id, timestamp_utc, water_level_meters, vertical_datum,
+          raw_value, raw_unit, quality_tier, data_status, provenance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const provenance = JSON.stringify({
+        provider: 'ANP',
+        retrievedAt: startUtc,
+        quality: 'observed',
+        status: 'observation',
+        coordinates: { latitude: 33.6, longitude: -7.6 },
+        units: { waterLevel: 'm', rawUnit: 'm' },
+        isSimulatedFallback: false,
+      });
+      const insertMany = db.transaction(
+        (rows: Array<{ id: string; timestampUtc: string; waterLevelMeters: number }>) => {
+          for (const row of rows) {
+            stmt.run(
+              row.id,
+              'casablanca-port',
+              row.timestampUtc,
+              row.waterLevelMeters,
+              'ZH',
+              row.waterLevelMeters,
+              'm',
+              'observed',
+              'observation',
+              provenance
+            );
+          }
+        }
+      );
+      const rows = Array.from({ length: count }, (_, index) => ({
+        id: `${prefix}-${index}`,
+        timestampUtc: new Date(
+          startMs + index * stepMinutes * 60_000
+        ).toISOString(),
+        waterLevelMeters: 2.0,
+      }));
+      insertMany(rows);
+    }
+
+    function countJobs(): number {
+      return (
+        db.prepare('SELECT COUNT(*) AS count FROM hydrographic_validation_jobs').get() as {
+          count: number;
+        }
+      ).count;
+    }
+
+    function assertNoJobSideEffects(
+      beforeJobs: number,
+      enqueueSpy: ReturnType<typeof vi.spyOn>,
+      providerSpy: ReturnType<typeof vi.spyOn>
+    ): void {
+      expect(countJobs()).toBe(beforeJobs);
+      expect(enqueueSpy).not.toHaveBeenCalled();
+      expect(providerSpy).not.toHaveBeenCalled();
+    }
+
+    it('preserves {} for a small series and uses effective min/max bounds', async () => {
+      const { token } = await registerAdmin('preflight-small-omitted');
+      insertObservations(3, '2026-11-01T00:00:00Z', 60, 'small-obs');
+
+      const { run } = await submitAndWait(token, {});
+
+      expect(run.suitability.observationCount).toBe(3);
+      expect(Date.parse(run.periodStartUtc)).toBe(
+        Date.parse('2026-11-01T00:00:00.000Z')
+      );
+      expect(Date.parse(run.periodEndUtc)).toBe(
+        Date.parse('2026-11-01T02:00:00.000Z')
+      );
+    });
+
+    it('rejects {} with more than 50,000 relevant observations before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-heavy-omitted');
+      insertObservations(50001, '2020-01-01T00:00:00Z', 10, 'heavy-omitted');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({});
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+
+    it('rejects endDateUtc-only past with excessive historical period before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-end-past');
+      insertObservations(3, '2020-01-01T00:00:00Z', 10, 'end-past-obs');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ endDateUtc: '2020-12-31T00:00:00Z' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+
+    it('rejects endDateUtc-only future with excessive load before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-end-future');
+      insertObservations(3, '2026-01-01T00:00:00Z', 10, 'end-future-obs');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ endDateUtc: '2030-01-01T00:00:00Z' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+
+    it('rejects startDateUtc-only past with excessive historical period before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-start-past');
+      insertObservations(3, '2026-01-01T00:00:00Z', 10, 'start-past-obs');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDateUtc: '2019-01-01T00:00:00Z' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+
+    it('accepts startDateUtc-only future with no relevant observations in a coherent zero-length run', async () => {
+      const { token } = await registerAdmin('preflight-start-future');
+      insertObservations(3, '2026-01-01T00:00:00Z', 10, 'start-future-obs');
+
+      const { run } = await submitAndWait(token, {
+        startDateUtc: '2030-01-01T00:00:00Z',
+      });
+
+      expect(run.suitability.observationCount).toBe(0);
+      expect(Date.parse(run.periodStartUtc)).toBe(
+        Date.parse('2030-01-01T00:00:00.000Z')
+      );
+      expect(Date.parse(run.periodEndUtc)).toBe(
+        Date.parse('2030-01-01T00:00:00.000Z')
+      );
+    });
+
+    it('accepts a complete 50,000-point period and creates exactly one job', async () => {
+      const { token } = await registerAdmin('preflight-50k-ok');
+      const start = new Date('2020-01-01T00:00:00Z');
+      const end = new Date(start.getTime() + 49999 * 10 * 60 * 1000).toISOString();
+      insertObservations(3, start.toISOString(), 10, 'ok-obs');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDateUtc: start.toISOString(), endDateUtc: end });
+
+      expect(res.status).toBe(202);
+      expect(countJobs()).toBe(beforeJobs + 1);
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+
+      const job = await waitForJobToTerminate(token, res.body.jobId);
+      expect(job.status).toBe('SUCCEEDED');
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a complete 50,001-point period before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-50k-ng');
+      const start = new Date('2020-01-01T00:00:00Z');
+      const end = new Date(start.getTime() + 50000 * 10 * 60 * 1000).toISOString();
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDateUtc: start.toISOString(), endDateUtc: end });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Validation failed');
+      expect(res.body.details).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            field: 'endDateUtc',
+            message: 'Validation period exceeds maximum allowed workload of 50000 prediction points',
+          }),
+        ])
+      );
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+
+    it('rejects a short fully-bounded period holding more than 50,000 observations before job/enqueue/provider', async () => {
+      const { token } = await registerAdmin('preflight-bounded-heavy');
+      const start = '2020-01-01T00:00:00Z';
+      const end = '2020-01-01T03:00:00Z';
+      insertObservations(50001, start, 0.001, 'bounded-heavy');
+
+      const enqueueSpy = vi.spyOn(worker, 'enqueue');
+      const providerSpy = vi.spyOn(
+        MoroccanHarmonicTideProvider.prototype,
+        'getTidePrediction'
+      );
+      const beforeJobs = countJobs();
+
+      const res = await request(app)
+        .post('/api/v1/hydrographic/stations/casablanca-port/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDateUtc: start, endDateUtc: end });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid validation period or excessive workload');
+      assertNoJobSideEffects(beforeJobs, enqueueSpy, providerSpy);
+    });
+  });
 });

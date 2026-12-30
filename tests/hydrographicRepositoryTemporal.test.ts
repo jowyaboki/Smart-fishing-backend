@@ -436,4 +436,82 @@ describe('SF-P2.13-T13-T3-3 — F004 Cohérence temporelle SQLite (HydrographicR
     expect(Number.isFinite(report.averageWaterLevelMeters)).toBe(true);
     expect(report.calibrationReadiness.isCalibrationEnabled).toBe(false);
   });
+
+  it('9. getObservationWorkloadBounds returns inclusive count and chronological min/max across mixed ISO formats', () => {
+    repo.saveObservationsBatch([
+      makeValidObs('wlb-after', '2026-01-15T12:00:01Z'),
+      makeValidObs('wlb-500', '2026-01-15T12:00:00.500Z'),
+      makeValidObs('wlb-z', '2026-01-15T12:00:00Z'),
+      makeValidObs('wlb-100', '2026-01-15T12:00:00.100Z'),
+      makeValidObs('wlb-001', '2026-01-15T12:00:00.001Z'),
+      makeValidObs('wlb-10', '2026-01-15T12:00:00.10Z'),
+      makeValidObs('wlb-before', '2026-01-15T11:59:59.999Z'),
+      makeValidObs('wlb-000', '2026-01-15T12:00:00.000Z'),
+      makeValidObs('wlb-1', '2026-01-15T12:00:00.1Z'),
+    ]);
+
+    const bounds = repo.getObservationWorkloadBounds({
+      stationId: 'casablanca-port',
+      fromTimestampUtc: '2026-01-15T12:00:00Z',
+      toTimestampUtc: '2026-01-15T12:00:03Z',
+    });
+
+    expect(bounds.observationCount).toBe(8);
+    expect(parseValidCalendarUtcIsoMs(bounds.firstTimestampUtc)).toBe(
+      Date.parse('2026-01-15T12:00:00Z')
+    );
+    expect(parseValidCalendarUtcIsoMs(bounds.lastTimestampUtc)).toBe(
+      Date.parse('2026-01-15T12:00:01Z')
+    );
+  });
+
+  it('10. getObservationWorkloadBounds returns all rows and chronological bounds when unbounded', () => {
+    repo.saveObservationsBatch([
+      makeValidObs('wlb-all-end', '2026-02-01T00:00:00Z'),
+      makeValidObs('wlb-all-start', '2026-01-01T00:00:00.500Z'),
+      makeValidObs('wlb-all-mid', '2026-01-15T12:00:00.001Z'),
+    ]);
+
+    const bounds = repo.getObservationWorkloadBounds({
+      stationId: 'casablanca-port',
+    });
+
+    expect(bounds.observationCount).toBe(3);
+    expect(parseValidCalendarUtcIsoMs(bounds.firstTimestampUtc)).toBe(
+      Date.parse('2026-01-01T00:00:00.500Z')
+    );
+    expect(parseValidCalendarUtcIsoMs(bounds.lastTimestampUtc)).toBe(
+      Date.parse('2026-02-01T00:00:00Z')
+    );
+  });
+
+  it('11. getObservationWorkloadBounds returns zero/null for an empty or reversed range', () => {
+    repo.saveObservationsBatch([
+      makeValidObs('wlb-empty', '2026-01-01T00:00:00Z'),
+    ]);
+
+    expect(
+      repo.getObservationWorkloadBounds({
+        stationId: 'casablanca-port',
+        fromTimestampUtc: '2027-01-01T00:00:00Z',
+        toTimestampUtc: '2027-01-02T00:00:00Z',
+      })
+    ).toEqual({
+      observationCount: 0,
+      firstTimestampUtc: null,
+      lastTimestampUtc: null,
+    });
+
+    expect(
+      repo.getObservationWorkloadBounds({
+        stationId: 'casablanca-port',
+        fromTimestampUtc: '2027-01-02T00:00:00Z',
+        toTimestampUtc: '2027-01-01T00:00:00Z',
+      })
+    ).toEqual({
+      observationCount: 0,
+      firstTimestampUtc: null,
+      lastTimestampUtc: null,
+    });
+  });
 });

@@ -19,9 +19,10 @@ import {
   ValidationJobListFilters,
 } from '../domain/validationJob';
 import { isValidCalendarUtcIso } from '../services/hydrographic/validationStatistics';
-
-const DEFAULT_PREDICTION_RESOLUTION_MINUTES = 10;
-const MAX_PREDICTION_POINTS = 50000;
+import {
+  MAX_PREDICTION_POINTS,
+  PREDICTION_RESOLUTION_MINUTES,
+} from '../services/hydrographic/validationWorkload';
 
 function getHydroService(): HydrographicService {
   return new HydrographicService();
@@ -51,7 +52,7 @@ const validateTideSchema = z
         return;
       }
 
-      const stepMs = DEFAULT_PREDICTION_RESOLUTION_MINUTES * 60 * 1000;
+      const stepMs = PREDICTION_RESOLUTION_MINUTES * 60 * 1000;
       const estimatedPoints = Math.floor((endMs - startMs) / stepMs) + 1;
       if (!Number.isFinite(estimatedPoints) || estimatedPoints > MAX_PREDICTION_POINTS) {
         ctx.addIssue({
@@ -187,12 +188,13 @@ export function createHydrographicRouter(options?: {
         const { stationId } = req.params;
         const { startDateUtc, endDateUtc, allowMarginalData } = req.body;
 
-        const station = getHydroService().getStation(stationId);
+        const hydroService = getHydroService();
+        const station = hydroService.getStation(stationId);
         if (!station) {
           return res.status(404).json({ error: `Station not found: '${stationId}'` });
         }
 
-if (!jobWorker) {
+        if (!jobWorker) {
           return res.status(503).json({ error: 'Hydrographic validation job worker is unavailable' });
         }
 
@@ -200,23 +202,17 @@ if (!jobWorker) {
           return res.status(503).json({ error: 'Hydrographic validation job worker is shutting down' });
         }
 
-        const hasStart = startDateUtc !== undefined;
-        const hasEnd = endDateUtc !== undefined;
-        if (hasStart !== hasEnd) {
-          const nowMs = Date.now();
-          const startMs = hasStart ? new Date(startDateUtc as string).getTime() : nowMs;
-          const endMs = hasEnd ? new Date(endDateUtc as string).getTime() : nowMs;
-          const stepMs = DEFAULT_PREDICTION_RESOLUTION_MINUTES * 60 * 1000;
-          const estimatedPoints =
-            startMs <= endMs ? Math.floor((endMs - startMs) / stepMs) + 1 : 0;
-          if (
-            startMs <= endMs &&
-            (!Number.isFinite(estimatedPoints) || estimatedPoints > MAX_PREDICTION_POINTS)
-          ) {
-            return res
-              .status(400)
-              .json({ error: 'Invalid validation period or excessive workload' });
-          }
+        const workloadPlan = hydroService.planValidationWorkload({
+          stationId,
+          startDateUtc,
+          endDateUtc,
+          nowMs: Date.now(),
+          predictionResolutionMinutes: PREDICTION_RESOLUTION_MINUTES,
+        });
+        if (workloadPlan.excessive) {
+          return res.status(400).json({
+            error: 'Invalid validation period or excessive workload',
+          });
         }
 
         const jobRepository =
