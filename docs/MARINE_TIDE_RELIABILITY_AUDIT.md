@@ -1,9 +1,9 @@
 # MARINE-TIDES-01 — Audit scientifique et spécification de fiabilité des marées
 
-**Ticket :** `MARINE-TIDES-01` (Issue GitHub `#40`)  
+**Ticket :** `MARINE-TIDES-01` (correctif documentaire `MARINE-TIDES-01-CORR`, Issue GitHub `#40`)  
 **Dépôt :** `jowyaboki/Smart-fishing-backend`  
 **Branche de base :** `main`  
-**Baseline de référence :** `82209d91630735d88d2af67a24075c6403073364`  
+**Baseline initiale :** `82209d91630735d88d2af67a24075c6403073364` | **Commit audité :** `9dfa4b73ccf588c9ba0391604b812e1be37a4494`  
 **Nature du livrable :** Audit scientifique et spécification technique Backend (lecture seule sur le code applicatif ; aucune modification de code, de schéma SQLite, de constantes ou de configuration).  
 **Statut de validation empirique du moteur :** `EMPIRICAL_VALIDATION_STATUS = 'NOT_VERIFIED'` | `isCalibrationEnabled = false`
 
@@ -11,12 +11,12 @@
 
 ## 1. Synthèse exécutive et contradiction critique identifiée
 
-Le moteur de prédiction des marées actuellement en production dans `Smart-fishing-backend` repose sur deux implémentations purement algorithmiques sans aucune série temporelle observée ni jeu officiel de constantes harmoniques multi-composantes :
+Le moteur de prédiction des marées actuellement en production dans `Smart-fishing-backend` repose sur deux implémentations purement algorithmiques sans aucune série temporelle marégraphique observée ni jeu officiel de constantes harmoniques multi-composantes :
 
-1. `MoroccanHarmonicTideProvider` (`src/services/marine/tides/harmonicTideProvider.ts`) : modèle mono-périodique semi-diurne simplifié ($M_2$ seul) adossé à 5 stations théoriques statiques (`MOROCCAN_TIDE_STATIONS` dans `src/services/marine/tides/moroccanTideStations.ts`).
-2. `SimulatedTideProvider` (`src/services/marine/providers/simulatedTideProvider.ts`) : modèle de repli purement heuristique utilisé lorsque la distance au plus proche des 5 ports de référence dépasse `250 km`.
+1. `MoroccanHarmonicTideProvider` (`src/services/marine/tides/harmonicTideProvider.ts`) : **approximation périodique basée sur la période de $M_2$** (`12.4206 h`), sans synthèse harmonique de Fourier, adossée à 5 stations théoriques statiques (`MOROCCAN_TIDE_STATIONS` dans `src/services/marine/tides/moroccanTideStations.ts`).
+2. `SimulatedTideProvider` (`src/services/marine/providers/simulatedTideProvider.ts`) : générateur heuristique de repli utilisé lorsque la distance Haversine au plus proche des 5 ports de référence dépasse `250 km`.
 
-### Contradiction explicite dans `src/services/marineService.ts:34`
+### Contradiction explicite dans `src/services/marineService.ts:34` *(fait établi dans le code)*
 
 À la ligne 34 de `src/services/marineService.ts`, le commentaire de câblage du provider par défaut affirme :
 
@@ -30,15 +30,15 @@ Cette affirmation **contredit frontalement l'état réel du code, des contrats d
 - `src/services/marine/tides/moroccanTideStations.ts:2-4,26-28,43-100` déclare explicitement `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'` et `isEmpiricallyCalibrated: false` pour les 5 stations, en précisant que les paramètres sont des approximations statiques non calibrées empiriquement.
 - `src/services/marine/tides/harmonicTideProvider.ts:16-17,162-166` omet délibérément `confidenceScore`, expose `isEmpiricallyCalibrated: false`, et avertit que les calculs ne sont ni calibrés empiriquement ni vérifiés par marégraphe physique.
 - `src/data/hydrographicRepository.ts:755-779` initialise les 5 mêmes stations avec `status: 'INACTIVE'`, `provenanceType: 'THEORETICAL_REFERENCE'`, `datumVerificationStatus: 'CONFIGURED'`, `isReferenceOffsetVerified: false`, `isSensorVerified: false` et `isEmpiricallyValidated: false`.
-- `src/services/hydrographic/empiricalValidationService.ts:622,637` verrouille `status = 'NOT_VERIFIED'` et `isCalibrationEnabled = false`.
+- `src/services/hydrographic/empiricalValidationService.ts:622,637` et `src/domain/hydrographicModels.ts:269` verrouillent `status = 'NOT_VERIFIED'` et `isCalibrationEnabled = false`.
 
-**Conclusion immédiate :** Le moteur par défaut n'est **ni calibré** (aucun ajustement sur observations marégraphiques ni constantes SHOM/ANP/SHOMAR certifiées), **ni harmonique multi-composantes** au sens océanographique du terme. Le commentaire de `src/services/marineService.ts:34` est trompeur et doit être corrigé dans un futur ticket dédié.
+**Conclusion immédiate :** Le moteur par défaut n'est **ni calibré** (aucun ajustement sur observations marégraphiques ni constantes hydrographiques certifiées), **ni un modèle harmonique multi-composantes** au sens océanographique du terme : il s'agit d'une **approximation périodique basée sur la période de $M_2$**, dont le commentaire de `src/services/marineService.ts:34` est trompeur et devra être rectifié dans un futur ticket dédié.
 
 ---
 
 ## 2. Cartographie bout-en-bout du moteur actuel (API -> Provider)
 
-### 2.1 Chaîne d'appel HTTP publique (`GET /api/v1/marine/tides`)
+### 2.1 Chaîne d'appel HTTP publique (`GET /api/v1/marine/tides`) *(faits établis dans le code)*
 
 ```text
 Client (Android / Web / API)
@@ -67,7 +67,7 @@ src/services/marineService.ts:187-226
         └─ TTL = 12h (TIDES_MS) sinon
 ```
 
-### 2.2 Routage interne du provider et repli géographique
+### 2.2 Routage interne du provider et repli géographique *(faits établis dans le code)*
 
 ```text
 MoroccanHarmonicTideProvider.getTidePrediction(params)
@@ -80,45 +80,45 @@ MoroccanHarmonicTideProvider.getTidePrediction(params)
   │     └─ Délégation intégrale -> SimulatedTideProvider.getTidePrediction(params) (lines 45-47)
   │        (quality='simulated', isSimulatedFallback=true, confidenceScore=0.3, TTL 60s)
   └─ 4. Si minDistance <= 250 km :
-        ├─ Calcul éphéméride synodique à targetMidnightUtc (00:00:00Z)
-        ├─ Modulation linéaire spring/neap entre neapRangeMeters et springRangeMeters
+        ├─ Calcul d'éphéméride synodique à targetMidnightUtc (00:00:00Z)
+        ├─ Modulation cosinusoïdale sur phase synodique entre neapRangeMeters et springRangeMeters
         ├─ Génération de 4 événements (Low/High alternés) espacés de 6.2103 h
         ├─ Détermination currentTide par interpolation linéaire + seuils plats aux bornes
-        ├─ SolunarRating (phase lunaire calculée, périodes majeures/mineures codées en dur)
+        ├─ SolunarRating (phase lunaire calculée à 00:00Z, périodes majeures/mineures codées en dur)
         └─ Provenance : quality='astronomical_forecast', parameterOrigin='STATIC_THEORETICAL_REFERENCE',
            isEmpiricallyCalibrated=false, confidenceScore=undefined (omis)
 ```
 
-### 2.3 Consommateurs secondaires dans le backend
+### 2.3 Consommateurs secondaires dans le backend *(faits établis dans le code)*
 
 1. **Moteur de validation hydrographique (`src/services/hydrographic/empiricalValidationService.ts:138,412,593`) :**
    - `EmpiricalValidationEngine` instancie directement `new MoroccanHarmonicTideProvider()`.
    - À la ligne 412, il interroge `getTidePrediction` pour chaque observation valide afin de calculer les résidus $e_i = \hat{y}_i - y_i$.
-   - Aux lignes 587-612, il interroge `getTidePrediction` sur une grille indépendante (par défaut toutes les 10 minutes) pour détecter les extrema prédits et calculer les métriques de pics (`PeakValidationMetrics`).
-   - Ce couplage signifie que tout défaut géométrique ou de continuité de `MoroccanHarmonicTideProvider` (saut à minuit UTC, plateaux plats aux bornes, inversion de phase) contamine directement les séries prédictives utilisées pour évaluer la précision du modèle.
+   - Aux lignes 587–612, il interroge `getTidePrediction` sur une grille temporelle indépendante (par défaut toutes les 10 minutes) pour détecter les extrema prédits et calculer les métriques de pics (`PeakValidationMetrics`).
+   - Ce couplage implique que tout défaut géométrique ou de continuité de `MoroccanHarmonicTideProvider` (saut à minuit UTC, plateaux plats aux bornes, inversion `High`/`Low`) contamine directement la série prédictive servant à évaluer la précision du moteur.
 2. **Moteur de scoring pêche (`src/domain/scoringEngine.ts:44-45,126-151`) :**
-   - `POST /api/v1/fishing/score` (`src/routes/fishingRoutes.ts`) reçoit explicitement `tideType` (`'Rising' | 'High' | 'Falling' | 'Low'`) et `solunarRating` (`0..100`) fournis par le client (qui s'appuie côté Android sur `GET /api/v1/marine/tides`).
-   - `evaluateTide` pondère `tideType` à **20 %** du score final (`Rising=95`, `High=85`, `Falling=65`, `Low=45`, et bonus/malus d'espèce `+15/-10` dans `evaluateSpecies` à 15 %).
-   - Une inversion `High <-> Low` ou `Rising <-> Falling` dans `MoroccanHarmonicTideProvider` inverse donc directement le score halieutique retourné à l'utilisateur final.
+   - `POST /api/v1/fishing/score` (`src/routes/fishingRoutes.ts`) reçoit explicitement `tideType` (`'Rising' | 'High' | 'Falling' | 'Low'`) et `solunarRating` (`0..100`) fournis par le client.
+   - `evaluateTide` pondère `tideType` à **20 %** du score final (`Rising=95`, `High=85`, `Falling=65`, `Low=45`, plus bonus/malus d'espèce `+15/-10` dans `evaluateSpecies` à 15 %).
+   - Une inversion `High <-> Low` ou `Rising <-> Falling` dans `MoroccanHarmonicTideProvider` inverse donc directement le score halieutique calculé en aval.
 
 ---
 
 ## 3. Audit scientifique et algorithmique détaillé
 
-### 3.1 Formules astronomiques et éphémérides lunaires
+### 3.1 Formules astronomiques, constante $M_2$ et limites du modèle mono-périodique
 
-| Élément | Implémentation actuelle (`fichier:ligne`) | Analyse physique et mathématique |
+| Élément | Implémentation actuelle (`fichier:ligne`) | Analyse physique, mathématique et confrontation aux sources |
 | :--- | :--- | :--- |
-| **Époque de nouvelle lune** | `harmonicTideProvider.ts:51` : `2000-01-06T18:14:00Z` ; `simulatedTideProvider.ts:13` : `Date.UTC(2000, 0, 6, 18, 14, 0, 0)` | Correspond à la Lunaison 0 ($LN=0$) de Jean Meeus (première nouvelle lune de janvier 2000). Référence moyenne valide pour l'âge moyen de la lune, mais sans termes perturbatifs d'excentricité orbitale (anomalie solaire et lunaire pouvant décaler une syzygie réelle de $\pm 12$ à $\pm 15$ heures). |
-| **Mois synodique moyen** | `harmonicTideProvider.ts:52` : `29.530588` jours ; `simulatedTideProvider.ts:14` : `29.53058770576` jours | Conforme à la valeur moyenne astronomique du mois synodique (Meeus / NASA, ~29,530588853 j à J2000). Note mineure : légère divergence de constante entre les deux providers (`29.530588` vs `29.53058770576`). |
-| **Échantillonnage de phase à 00:00 UTC** | `harmonicTideProvider.ts:53-55` : `normalizedPhase` calculé uniquement sur `targetMidnightUtc` (`${isoDate}T00:00:00Z`) | L'amplitude vives-eaux/mortes-eaux et la phase lunaire solunaire restent figées sur toute la journée UTC au lieu d'évoluer continûment avec `targetDate.getTime()`. Sur 24 h, la phase lunaire avance de $1/29.53 \approx 0.0339$ cycle ($\approx 12.2^\circ$). |
-| **Absence de synthèse harmonique multi-composantes** | `harmonicTideProvider.ts:57-66` | **Écart architectural majeur :** malgré le nom `MoroccanHarmonicTideProvider`, **aucune série harmonique de Fourier** $h(t) = Z_0 + \sum_k f_k H_k \cos(\omega_k t + (V_0 + u)_k - g_k)$ n'est calculée. Le modèle ignore totalement : (1) la séparation $M_2 / S_2 / N_2 / K_2$ (inégalités de parallaxe périgée/apogée), (2) les composantes diurnes $K_1, O_1, P_1, Q_1$ (inégalité diurne entre deux marées consécutives), (3) les composantes quart-diurnes/petits fonds $M_4, MS_4$ (asymétrie flot/jusant dans les baies peu profondes comme Dakhla), (4) les corrections nodales $(f, u)$ sur 18,61 ans, (5) les effets météorologiques/barométriques. |
-| **Période semi-diurne fixe** | `harmonicTideProvider.ts:58-59` : `12.4206 h` (demi-période `6.2103 h`) | `12.4206 h` correspond exactement à la demi-période du jour lunaire moyen ($M_2 = 24.8412 / 2\text{ h}$, vitesse angulaire $28.9841042^\circ/\text{h}$). En réalité, l'intervalle entre deux pleines mers varie continuellement autour de 12h25m (entre ~11h50m et ~13h00m selon la quadrature/syzygie et le rapport $S_2/M_2$, phénomène d'*établissement variable* / *priming and lagging*). |
-| **Modulation vives-eaux / mortes-eaux** | `harmonicTideProvider.ts:63-65` : `springNeapFactor = (1 + Math.cos(normalizedPhase * 4 * Math.PI)) / 2` | **Défaut physique majeur : âge de la marée nul.** La formule impose le maximum exact de vives-eaux à `normalizedPhase = 0` (nouvelle lune) et `0.5` (pleine lune). Or en océanographie physique (Pugh, Schureman), la réponse hydrodynamique de l'Atlantique Nord-Est présente un **âge de la marée** (*age of the tide*, retard de phase $g_{S_2} - g_{M_2}$) typiquement de **1 à 2,5 jours** après la syzygie. De plus, l'interpolation linéaire entre `neapRangeMeters` et `springRangeMeters` ne restitue pas la superposition vectorielle $\sqrt{H_{M_2}^2 + H_{S_2}^2 + 2 H_{M_2} H_{S_2} \cos(\Delta\phi)}$ ni l'influence elliptique lunaire ($N_2$). |
+| **Époque de nouvelle lune** | `harmonicTideProvider.ts:51` : `2000-01-06T18:14:00Z` ; `simulatedTideProvider.ts:13` : `Date.UTC(2000, 0, 6, 18, 14, 0, 0)` | **Constante historique vérifiée** : le catalogue NASA GSFC (*Phases of the Moon: 1901 to 2000*) indique exactement `2000 Jan 6 18:14` UT pour la première nouvelle lune de 2000. **Limite d'implémentation** : une progression uniforme depuis cette origine ignore les perturbations orbitales solaires et lunaires qui font varier la durée réelle d'un mois synodique de `29.26` à `29.80` jours (NASA `phasecat.html`). |
+| **Mois synodique moyen** | `harmonicTideProvider.ts:52` : `29.530588` jours ; `simulatedTideProvider.ts:14` : `29.53058770576` jours | **Constante théorique vérifiée** : NASA GSFC (`phasecat.html` / `phases2001.html`, basé sur Meeus, 1998) donne explicitement `29.530588 days (= 29d 12h 44m 03s)` pour l'an 2000. **Écart mineur d'implémentation** : deux constantes légèrement différentes coexistent dans les deux providers. |
+| **Échantillonnage de phase à 00:00 UTC** | `harmonicTideProvider.ts:53-55` : `normalizedPhase` calculé uniquement sur `targetMidnightUtc` (`${isoDate}T00:00:00Z`) | **Défaut d'implémentation** : l'amplitude vives-eaux/mortes-eaux et la phase lunaire solunaire demeurent figées pendant toute la journée UTC au lieu d'évoluer continûment avec `targetDate.getTime()`. Sur 24 h, le cycle synodique moyen avance de $1 / 29.530588 \approx 0.03386$ cycle ($\approx 12.19^\circ$), créant une marche discrète à `00:00:00Z`. |
+| **Absence de synthèse harmonique multi-composantes** | `harmonicTideProvider.ts:57-66` | **Écart architectural majeur** : contrairement au nom `MoroccanHarmonicTideProvider`, le code **n'effectue aucune synthèse harmonique** $h = H_0 + \sum f H \cos[at + (V_0 + u) - K]$ (NOAA `about_harmonic_constituents.html`, `NOS CO-OPS 3`). Il s'agit d'une **approximation périodique basée sur la période de $M_2$**, qui ignore : (1) la superposition des composantes semi-diurnes ($S_2, N_2, K_2$), (2) les composantes diurnes ($K_1, O_1, P_1, Q_1$) responsables de l'inégalité diurne, (3) les composantes de petits fonds ($M_4, MS_4$, asymétrie flot/jusant, `NOS CO-OPS 3` pp. 2, 11, 58–60), (4) les facteurs nodaux $(f, u)$ sur 18,6 ans (`NOS CO-OPS 3` Fig. 2.18, pp. 41–42), et (5) les effets météorologiques/barométriques. |
+| **Période semi-diurne fixe** | `harmonicTideProvider.ts:58-59` : `12.4206 h` (demi-période `6.2103 h`) | **Constante théorique vérifiée** : `NOS CO-OPS 3` (Sec. 3.1, p. 83 ; Table A.2, p. 339) confirme exactement `12.4206 hours` pour la période de $M_2$ (vitesse angulaire $28.9841042^\circ/\text{h}$, fréquence $1.9323\text{ cpd}$). **Limite d'implémentation** : fixer un espacement constant de `6.2103 h` entre toutes les pleines et basses mers ignore le décalage périodique produit par la superposition $M_2 + S_2$ et les autres composantes (variation des intervalles de marée autour de la période moyenne de $M_2$). |
+| **Modulation vives-eaux / mortes-eaux** | `harmonicTideProvider.ts:63-65` : `springNeapFactor = (1 + Math.cos(normalizedPhase * 4 * Math.PI)) / 2` | **Modèle heuristique non vérifié** : la formule force le maximum exact de vives-eaux à `normalizedPhase = 0` (nouvelle lune) et `0.5` (pleine lune), ce qui suppose un **âge de la marée nul**. Or `NOS CO-OPS 3` (Sec. 2.1.3, pp. 47–48) rappelle que l'amplitude de vives-eaux/mortes-eaux dépend des amplitudes et différences d'époque entre $M_2$ et $S_2$ (Doodson & Warburg, 1941 ; Zetler, 1959) et présente en général un décalage de phase (*age of the tide* / *age of phase inequality*). *(Hypothèse océanographique non vérifiée dans cet audit : un retard typique de l'ordre de 1 à 2,5 jours est fréquemment évoqué pour l'Atlantique Nord-Est, mais aucune valeur chiffrée pour les côtes marocaines n'a été vérifiée dans une source primaire consultée ; cet élément reste classé `NOT VERIFIED` et devra être mesuré empiriquement sur marégraphes.)* |
 
 ### 3.2 Décalage lunaire, intervalles lunaires et anomalie critique d'inversion de phase (`t0`)
 
-Les lignes 70 à 86 de `src/services/marine/tides/harmonicTideProvider.ts` implémentent la séquence suivante :
+Les lignes 70 à 86 de `src/services/marine/tides/harmonicTideProvider.ts` exécutent la logique suivante :
 
 ```ts
 const daysSinceEpoch = Math.floor((targetMidnightUtc - knownNewMoonMs) / (86400 * 1000));
@@ -133,36 +133,51 @@ let currentEventHour = t0;
 let currentType: TideType = 'Low';
 ```
 
-Trois anomalies mathématiques majeures sont démontrées dans ce bloc :
+Trois défauts mathématiques et algorithmiques sont démontrés dans ce bloc :
 
-1. **Bug critique d'inversion Pleine Mer / Basse Mer (180° de déphasage sur ~50 % des jours) :**
-   - Lorsque `firstHighWaterHours >= halfPeriodHours` (soit $\in [6.2103, 12.4206)\text{ h}$), `t0 = firstHighWaterHours - 6.2103` est positif et représente correctement l'heure de la Basse Mer précédente, donc `currentType = 'Low'` en `t0` place la Pleine Mer à `t0 + 6.2103 = firstHighWaterHours`.
-   - **En revanche, lorsque `firstHighWaterHours < halfPeriodHours` (soit $\in [0, 6.2103)\text{ h}$, ce qui survient environ 50 % du temps)**, `firstHighWaterHours - halfPeriodHours` est négatif, si bien que `while (t0 < 0) t0 += halfPeriodHours` **ramène `t0` exactement à `firstHighWaterHours`**. Comme la ligne 83 force inconditionnellement `currentType = 'Low'`, **l'engine étiquette l'heure exacte de la première Pleine Mer (`firstHighWaterHours`) comme étant une Basse Mer (`'Low'`)**, et décale toutes les marées de la journée de **6 h 12 min (180°)** !
-   - **Vérification numérique directe sur la formule pour `casablanca-port` :**
-     - `2026-11-06` : `firstHighWaterHours = 11.663 h` $\implies$ `t0 = 5.452 h (Low)`, `High` à `11.663 h` (`11:39:46Z`), `Low` à `17.873 h`, puis le 4e événement est `High` le **`2026-11-07T00:05:00.240Z`** à **`3.38 m`**.
-     - `2026-11-07` : `firstHighWaterHours = 0.082 h` (< `6.2103`) $\implies$ `t0 = 0.082 h` mais étiqueté **`Low`** au lieu de **`High`** ! Le 1er événement est **`2026-11-07T00:04:55.920Z`** en **`Low` (`0.60 m`)**.
-     - À 4,3 secondes d'intervalle autour de minuit UTC, la prédiction pour le même instant passe brutalement d'une Pleine Mer de **`3.38 m`** (requête datée du 6 nov.) à une Basse Mer de **`0.60 m`** (requête datée du 7 nov.), soit une **discontinuité physique de 2,78 m** qui perdure sur toute la fenêtre `2026-11-07` -> `2026-11-14` jusqu'au prochain franchissement de `6.2103 h` le `2026-11-15`.
-2. **Dérive systématique de l'approximation `0.84` h/jour et troncature `Math.floor` :**
-   - Le retard moyen d'un jour lunaire est $24.8412 - 24 = 0.84120\text{ h/jour}$ (pour le cycle $M_2$ pur : $2 \times 12.4206012 - 24 = 0.8412024\text{ h/jour}$). L'utilisation de `0.84` introduit une dérive de `-0.0012 h/jour`, soit **~4,4 heures cumulées sur 10 ans** (`2000` -> `2026` $\approx 9800$ jours $\implies \sim 11,76\text{ heures}$ de décalage accumulé par rapport à $M_2$ moyen !).
-   - En outre, `knownNewMoonMs` est fixé à `18:14:00Z` mais `targetMidnightUtc` est à `00:00:00Z` ; l'usage de `Math.floor((targetMidnightUtc - knownNewMoonMs) / 86400000)` attribue à l'instant `00:00Z` un nombre entier de jours écoulés depuis `18:14Z` avec une discontinuité de $0.76\text{ j}$ par rapport au passage réel du méridien.
-3. **Absence de référence méridienne et de définition de l'intervalle lunaire :**
-   - `station.lunitidalIntervalHours` est défini comme « high water lunitidal interval in decimal hours » (`moroccanTideStations.ts:23-24`), mais le code l'additionne directement à un décalage depuis `knownNewMoonMs` à Greenwich (`18:14Z`) sans prise en compte de la **longitude locale** de la station (qui décale le transit lunaire local de $+22\text{ min}$ à Tanger $-5.5^\circ$ jusqu'à $+64\text{ min}$ à Dakhla $-15.93^\circ$) ni de l'instant du transit réel de la Lune.
+1. **Bug critique d'inversion Pleine Mer / Basse Mer (`180°` de déphasage sur ~50 % des jours) :** *(conséquence démontrée du code)*
+   - Lorsque `firstHighWaterHours >= halfPeriodHours` (soit $\in [6.2103, 12.4206)\text{ h}$), `t0 = firstHighWaterHours - 6.2103` est positif et représente correctement l'heure de la Basse Mer précédente : `currentType = 'Low'` en `t0` place ensuite la Pleine Mer à `t0 + 6.2103 = firstHighWaterHours`.
+   - **Lorsque `firstHighWaterHours < halfPeriodHours` (soit $\in [0, 6.2103)\text{ h}$, environ 50 % des jours)**, `firstHighWaterHours - halfPeriodHours` est négatif ; la boucle `while (t0 < 0) t0 += halfPeriodHours` ramène donc **`t0` exactement à `firstHighWaterHours`**. Comme la ligne 83 force inconditionnellement `currentType = 'Low'`, **le code étiquette l'heure exacte calculée pour la première Pleine Mer (`firstHighWaterHours`) comme une Basse Mer (`'Low'`)**, inversant `High` et `Low` sur toute la journée (déphasage de `6.2103 h`, soit `180°` du cycle `12.4206 h`).
+   - **Reproduction directe sur le provider pour `casablanca-port` (`33.6, -7.6`) autour du `2026-11-07T00:00:00Z` :**
+     Il convient de distinguer rigoureusement les **événements générés sur deux fenêtres journalières distinctes (`tideEvents`)** et l'**état instantané (`currentTide`)** évalué à 1 milliseconde d'intervalle :
+     - **A. Comparaison des `tideEvents` générés pour deux requêtes calendaires consécutives :**
+       - Requête `2026-11-06T23:59:59.999Z` (`daysSinceEpoch = 9800`, `dailyLunarLagHours = 9.5628 h`, `firstHighWaterHours = 11.6628 h >= 6.2103 h`, `t0 = 5.4525 h`) $\implies$ le 4e événement généré (`tideEvents[3]`, qui déborde après minuit UTC) est **`2026-11-07T00:05:00.240Z` (`type: 'High'`, `heightMeters: 3.38`)**.
+       - Requête `2026-11-07T00:00:00.000Z` (`daysSinceEpoch = 9801`, `dailyLunarLagHours = 10.4028 h`, `firstHighWaterHours = 0.0822 h < 6.2103 h`, `t0 = 0.0822 h` forcé `'Low'`) $\implies$ le 1er événement généré (`tideEvents[0]`) est **`2026-11-07T00:04:55.920Z` (`type: 'Low'`, `heightMeters: 0.60`)**.
+       - Il s'agit de **deux événements discrets issus de deux journées UTC consécutives** (`J` débordant sur `J+1` vs `J+1`), distants de **`4,32 secondes`**, mais avec **polarité inversée (`High` vs `Low`) et un écart de `2,78 m`** (`3.38 m` vs `0.60 m`) dû à la fois au bug d'inversion sur `t0` et au saut journalier du facteur vives-eaux.
+     - **B. Discontinuité de l'état instantané `currentTide` à la frontière de minuit UTC (`1 ms` d'écart) :**
+       - À `2026-11-06T23:59:59.999Z`, l'exécution du code retourne `currentTide = { type: 'Rising', heightMeters: 3.35 }` (interpolation linéaire vers `tideEvents[3]` = `High 3.38 m`).
+       - À `2026-11-07T00:00:00.000Z` (`1 ms` plus tard), l'exécution du code retourne `currentTide = { type: 'Falling', heightMeters: 0.60 }` (figé sur `tideEvents[0]` = `Low 0.60 m`), puis à `2026-11-07T00:05:00.000Z`, `currentTide = { type: 'Rising', heightMeters: 0.60 }`.
+       - La série instantanée `currentTide(t)` subit donc à `00:00:00.000Z` une **discontinuité réelle de `-2,75 m` et un renversement instantané `Rising -> Falling` en `1 ms`**, et l'inversion `High <-> Low` persiste sur toute la séquence `2026-11-07` $\to$ `2026-11-14` jusqu'à ce que `firstHighWaterHours` repasse au-dessus de `6.2103 h` le `2026-11-15` (`6.8022 h`).
+
+2. **Dérive systématique de `0.84 h/j` et effet exact de `Math.floor` avec l'époque `18:14:00Z` :** *(conséquence démontrée du code)*
+   - Avec la période `12.4206 h` utilisée dans le code (`2 * 12.4206 - 24 = 0.8412 h/j`, ou `0.8412024 h/j` pour $M_2$ à `12.4206012 h`), la constante tronquée `0.84` introduit une erreur systématique de **`-0.0012 h/jour`**, soit environ **`4,4 heures` de dérive cumulée par décennie** (`11,76 heures` cumulées après `daysSinceEpoch = 9800` le `2026-11-06`, correspondant modulo `12.4206 h` à un déphasage résiduel de `~0.66 h`, soit `~40 min` à cette date précise tout en dérivant continuellement à travers tout le cycle).
+   - Par ailleurs, `knownNewMoonMs` étant fixé à `2000-01-06T18:14:00Z` et `targetMidnightUtc` étant toujours `00:00:00Z`, le quotient `(targetMidnightUtc - knownNewMoonMs) / 86400000` vaut pour chaque date UTC **`k + 0.240278` jour** (car le reste fractionnaire constant vaut `(24h - 18h14m) / 24h = 5h46m / 24h ≈ 0.240278 j`, ex. `9800.240278` le `2026-11-06` et `9801.240278` le `2026-11-07`). L'appel `Math.floor(...)` produit donc deux effets distincts :
+     - *(a) Décalage initial constant :* la suppression systématique du reste fixe de `0.240278 j` (`5 h 46 min`) décale uniformément le calcul d'environ `0.240278 × 0.84 = 0.2018 h` ($\approx 12,1\text{ min}$) par rapport à la formule continue utilisant l'époque réelle `18:14:00Z`.
+     - *(b) Quantification journalière discrète :* `dailyLunarLagHours` progresse par **sauts discrets de `+0.84 h` à `00:00:00Z`** au lieu de varier continûment avec `targetDate` (ce qui explique le décalage de `4,32 s` entre `2026-11-07T00:05:00.240Z` et `2026-11-07T00:04:55.920Z` : `0.84 h - (12.4206 h - 12 h) = 0.84 - 0.8412 = -0.0012 h = -4.32 s`).
+
+3. **Absence de référence méridienne et de définition physique de l'intervalle lunaire :** *(fait établi dans le code)*
+   - `station.lunitidalIntervalHours` (`moroccanTideStations.ts:23-24`) est défini comme « high water lunitidal interval in decimal hours », mais `harmonicTideProvider.ts:70-72` l'additionne directement à un décalage calculé depuis l'époque de nouvelle lune à Greenwich (`18:14:00Z`) sans prise en compte du **méridien local** (la longitude variant de `-5.50°` à Tanger-Med jusqu'à `-15.93°` à Dakhla, soit de `+22 min` à `+64 min` d'écart solaire moyen avec Greenwich) ni de l'instant réel du passage de la Lune au méridien local.
 
 ### 3.3 Génération des événements, bornes de hauteur et interpolations
 
-- **Plancher artificiel à `0.2 m` (`harmonicTideProvider.ts:90`) :** `Math.max(0.2, ...)` empêche toute hauteur de basse mer sous `0.20 m`. Même si les 5 stations actuelles donnent théoriquement des minima en vives-eaux de `0.25 m` (Casablanca) à `0.425 m` (Tanger-Med), ce plancher fausse physiquement les très grandes vives-eaux ou décotes barométriques négatives (alors que `MOROCCAN_WATER_LEVEL_BOUNDS.MIN_METERS` dans `hydrographicModels.ts:278` prévoit jusqu'à `-2.0 m` au-dessous du zéro).
-- **Nombre fixe de 4 événements et débordement sur `J+1` (`lines 85-101`) :** Le modèle génère exactement 4 extrema espacés de `6.2103 h`, couvrant `18.6309 h` après `t0`. Dès que `t0 > 5.3691 h`, le 4e événement tombe **le lendemain UTC (`J+1`)** (observé sur `2026-11-06` : 4e événement à `2026-11-07T00:05:00.240Z`). Inversement, si un jour calendaire contient réellement 3 ou 5 extrema (période semi-diurne de 12h25m), le format fixe à 4 événements ne capture pas la réalité calendaire.
-- **Interpolation linéaire de la hauteur d'eau (`lines 126-135`) :** Entre deux extrema $(t_1, h_1)$ et $(t_2, h_2)$, la hauteur est calculée par droite linéaire $h(t) = h_1 + (h_2 - h_1)\frac{t - t_1}{t_2 - t_1}$. Physiquement, une marée semi-diurne suit une courbe sinusoïdale $h(t) = h_1 + \frac{h_2 - h_1}{2}\left(1 - \cos\left(\pi \frac{t - t_1}{t_2 - t_1}\right)\right)$ (d'où la règle hydrographique des douzièmes : $1/12, 2/12, 3/12, 3/12, 2/12, 1/12$). L'interpolation linéaire crée une erreur systématique maximale à $1/4$ et $3/4$ de demi-cycle ($\frac{1}{\pi} - \frac{1}{4} \approx 6.8\%$? Plus exactement $|\frac{1}{4} - \frac{1-\cos(\pi/4)}{2}| = |0.25 - 0.1464| = 10.36\%$ du marnage ! Sur un marnage de `3.70 m` à Casablanca, cela représente **$\pm 0.38\text{ m}$ d'erreur purement géométrique**, indépendamment de toute calibration), et rend la dérivée discontinue (pointes triangulaires au lieu d'étales arrondies).
-- **Blocage plat aux extrémités de journée (`lines 115-124`) :**
-  - Pour tout `targetDate` antérieur à `eventsRaw[0].timeMs` (jusqu'à `6h 12m` en début de journée, ex. `00:00Z`–`05:27Z` le `2026-11-06`), `currentHeightMeters` est figé à `eventsRaw[0].height`.
-  - Pour tout `targetDate` postérieur à `eventsRaw[3].timeMs` (jusqu'à `5h 22m` en fin de journée, ex. `18:42Z`–`23:59Z` le `2026-11-07`), `currentHeightMeters` est figé à `eventsRaw[3].height`.
-  - **Conséquence grave sur la validation empirique :** Lorsque `EmpiricalValidationEngine` génère sa série prédictive indépendante toutes les 10 minutes (`empiricalValidationService.ts:587-612`), ces segments plats de plusieurs heures créent des plateaux constants suivis de sauts verticaux à `00:00Z` sur lesquels `detectLocalExtrema` applique des règles de plateau (`validationStatistics.ts:241-265`), faussant la détection des pics prédits et les métriques de timing.
+- **Plancher artificiel à `0.2 m` (`harmonicTideProvider.ts:90`) :** `Math.max(0.2, ...)` empêche toute hauteur de basse mer inférieure à `0.20 m`. Bien que les 5 stations statiques actuelles produisent en vives-eaux des minima théoriques compris entre `0.25 m` (Casablanca) et `0.425 m` (Tanger-Med), ce plancher tronquerait artificiellement toute basse mer négative ou décote barométrique alors même que `MOROCCAN_WATER_LEVEL_BOUNDS.MIN_METERS` dans `hydrographicModels.ts:278` prévoit jusqu'à `-2.0 m`.
+- **Nombre fixe de 4 événements et débordement sur `J+1` (`lines 85-101`) :** Le moteur génère exactement 4 extrema espacés de `6.2103 h`, couvrant `18.6309 h` à partir de `t0`. Dès que `t0 > 5.3691 h`, le 4e événement déborde sur **le lendemain UTC (`J+1`)** (vérifié le `2026-11-06` : `tideEvents[3]` = `2026-11-07T00:05:00.240Z`). Inversement, un jour calendaire réel pouvant comporter 3 ou 5 extrema selon la période semi-diurne, un tableau fixe de 4 événements ne reflète pas toujours le calendrier civil.
+- **Interpolation linéaire de la hauteur d'eau (`lines 126-135`) :**
+  Entre deux extrema consécutifs $(t_1, h_1)$ et $(t_2, h_2)$, la hauteur est interpolée linéairement : $L(u) = u$ avec $u = \frac{t - t_1}{t_2 - t_1} \in [0, 1]$. Pour une onde semi-diurne sinusoïdale idéale $C(u) = \frac{1 - \cos(\pi u)}{2}$, l'écart normalisé $f(u) = u - \frac{1 - \cos(\pi u)}{2}$ atteint son maximum analytique exact là où $f'(u) = 1 - \frac{\pi}{2}\sin(\pi u) = 0$, soit en :
+  $$u_1 = \frac{\arcsin(2/\pi)}{\pi} \approx 0.219668 \quad \text{et} \quad u_2 = 1 - u_1 \approx 0.780332$$
+  La valeur maximale absolue de cet écart vaut :
+  $$\max_{u \in [0, 1]} \left| u - \frac{1 - \cos(\pi u)}{2} \right| = 0.105257 \quad (\mathbf{10{,}53\,\%\text{ du marnage}})$$
+  Sur le marnage de vives-eaux déclaré pour `casablanca-port` (`springRangeMeters = 3.70 m`), cette approximation linéaire produit donc une **erreur purement géométrique pouvant atteindre $\pm 0{,}3895\text{ m}$ ($\approx \pm 0{,}39\text{ m}$)**, indépendamment de toute calibration des constantes de port, tout en créant une dérivée discontinue aux extrema (pointes triangulaires au lieu d'étales arrondies ; `NOS CO-OPS 3`, Sec. 9.3.1, p. 299 rappelle d'ailleurs l'usage de schémas cosinusoïdaux entre extrema).
+- **Blocage plat (*clamping*) aux extrémités de journée (`lines 115-124`) :**
+  - Pour tout `targetDate` antérieur à `eventsRaw[0].timeMs` (ex. `00:00Z`–`05:27Z` le `2026-11-06`), `currentHeightMeters` est figé à `eventsRaw[0].height`.
+  - Pour tout `targetDate` postérieur à `eventsRaw[3].timeMs` (ex. `18:42Z`–`23:59Z` le `2026-11-07`), `currentHeightMeters` est figé à `eventsRaw[3].height`.
+  - **Impact sur la validation empirique :** lorsque `EmpiricalValidationEngine` échantillonne `getTidePrediction` toutes les 10 minutes (`empiricalValidationService.ts:587-612`), ces segments constants de plusieurs heures puis les sauts verticaux à `00:00Z` déclenchent la logique de détection de plateaux de `detectLocalExtrema` (`validationStatistics.ts:241-265`), faussant l'identification des extrema prédits et les métriques de timing.
 
-### 3.4 Module solunaire (`calculateSolunar`)
+### 3.4 Module solunaire (`calculateSolunar`) *(faits établis dans le code)*
 
-Dans `harmonicTideProvider.ts:170-211` (et à l'identique pour les périodes dans `simulatedTideProvider.ts:120-163`) :
-- L'illumination lunaire (`((1 - cos(phaseRatio * 2 * PI)) / 2) * 100`) et la qualification de phase (`New Moon`, ..., `Waning Crescent`) dérivent du mois synodique moyen à `00:00Z` (pour `MoroccanHarmonicTideProvider`) ou à l'instant courant (pour `SimulatedTideProvider`).
-- Les fenêtres **`majorPeriods` (`['06:15 - 08:15', '18:45 - 20:45']`) et `minorPeriods` (`['00:30 - 01:30', '12:30 - 13:30']`) sont strictement codées en dur**. Astronomiquement, les périodes solunaires majeures sont centrées sur les transits lunaires supérieur et inférieur (qui avancent d'environ ~50 min/jour et dépendent de la longitude), et les périodes mineures sur le lever et le coucher de la Lune. Des chaînes fixes invariantes dans le temps et l'espace sont scientifiquement fausses.
+Dans `harmonicTideProvider.ts:170-211` (et de façon identique pour les plages horaires dans `simulatedTideProvider.ts:120-163`) :
+- L'illumination lunaire (`((1 - cos(phaseRatio * 2 * PI)) / 2) * 100`) et l'étiquette de phase dérivent uniquement du mois synodique moyen évalué à `00:00:00Z` (pour `MoroccanHarmonicTideProvider`) ou à `targetDate` (pour `SimulatedTideProvider`).
+- Les fenêtres **`majorPeriods` (`['06:15 - 08:15', '18:45 - 20:45']`) et `minorPeriods` (`['00:30 - 01:30', '12:30 - 13:30']`) sont strictement codées en dur**, totalement indépendantes de la date et des coordonnées géographiques. Elles n'ont donc aucun fondement astronomique (les transits, levers et couchers lunaires réels avancent d'environ 50 minutes par jour et varient avec la latitude et la longitude).
 
 ---
 
@@ -178,76 +193,80 @@ Dans `harmonicTideProvider.ts:170-211` (et à l'identique pour les périodes dan
 | `agadir-port` | `Atlantic South` | `30.42, -9.62` | `1.95` | `1.20` | `3.20` | `1.40` | `2.45` |
 | `dakhla-bay` | `Sahara` | `23.72, -15.93` | `1.70` | `1.00` | `2.70` | `1.20` | `2.80` |
 
-Observations critiques :
-1. **Champ mort `meanAmplitudeMeters` :** Déclaré sur `MoroccanTideStation` (`moroccanTideStations.ts:18`), il n'est **jamais lu** par `harmonicTideProvider.ts`, qui calcule `currentAmplitude = currentRangeMeters / 2` à partir de `neapRangeMeters` et `springRangeMeters`. De plus, pour plusieurs stations, `2 * meanAmplitudeMeters` ne correspond même pas à la moyenne `(springRange + neapRange) / 2` (ex. Tanger : `2 * 0.50 = 1.00` vs `(1.35 + 0.70)/2 = 1.025` ; Dakhla : `2 * 1.00 = 2.00` vs `(2.70 + 1.20)/2 = 1.95`).
-2. **Incohérence de phase géographique sur Dakhla vs Casablanca :** Les valeurs `lunitidalIntervalHours` croissent artificiellement du nord au sud (`1.25 -> 2.10 -> 2.30 -> 2.45 -> 2.80`). Or les fiches portuaires publiques de l'Agence Nationale des Ports (ANP) indiquent que **le port de Dakhla est rattaché à Casablanca avec une avance horaire d'environ `1h35` sur Casablanca** (propagation de l'onde de marée atlantique du sud vers le nord le long de la côte nord-ouest africaine), et un marnage usuel de `0,25 m` à `2,50 m` (jusqu'à `3 m` en grandes marées). Le modèle actuel place donc Dakhla **en retard** (+42 min sur `lunitidalIntervalHours`) alors que la marée réelle y est en avance.
-3. **Absence de datum vertical typé sur `MoroccanTideStation` :** Le commentaire (`line 15`) mentionne « relative to reference datum » sans préciser s'il s'agit de `ZH` (Zéro Hydrographique), `LAT`, `CD` ou `MSL`. C'est seulement lors du seed dans `hydrographicRepository.ts:761` que `'ZH'` est attribué sans preuve de nivellement (`CONFIGURED`).
+Observations critiques vérifiées dans le code :
+1. **Champ mort `meanAmplitudeMeters` :** Déclaré sur `MoroccanTideStation` (`moroccanTideStations.ts:18`), il n'est **jamais lu** par `harmonicTideProvider.ts`, qui calcule `currentAmplitude = currentRangeMeters / 2` entre `neapRangeMeters` et `springRangeMeters`. De plus, `2 * meanAmplitudeMeters` diffère de `(springRangeMeters + neapRangeMeters) / 2` sur toutes les stations (ex. Tanger : `1.00` vs `1.025` ; Casablanca : `2.80` vs `2.65` ; Dakhla : `2.00` vs `1.95`).
+2. **Progression artificielle des valeurs `lunitidalIntervalHours` et hypothèse non vérifiée sur Dakhla vs Casablanca :**
+   - *Fait établi dans le code :* Les 5 valeurs `lunitidalIntervalHours` augmentent monotonement du nord vers le sud (`1.25 -> 2.10 -> 2.30 -> 2.45 -> 2.80`), sans aucune source hydrographique associée (`STATIC_THEORETICAL_REFERENCE`) ni distinction entre intervalle moyen de haute mer (*MHWI*) et fuseau/méridien de référence.
+   - *Hypothèse océanographique externe non vérifiée directement (`NOT VERIFIED`) :* Des résumés secondaires attribués aux fiches nautiques de l'Agence Nationale des Ports (ANP) suggèrent que le port de Dakhla serait rattaché à Casablanca avec une avance horaire d'environ `1 h 35` et un marnage usuel de `0,25 m` à `2,50 m` (jusqu'à `3 m`). **Toutefois, lors de la vérification directe dans le cadre de cet audit, les pages `anp.org.ma` et `maree.shom.fr` se sont révélées être des applications JavaScript client (*SPA*) ne livrant aucune donnée marégraphique exploitable en HTML brut.** Cette avance de `1 h 35` et ces marnages ne peuvent donc pas être présentés comme vérifiés à la source ; l'ensemble des constantes des 5 stations (`MOROCCAN_TIDE_STATIONS`) demeure **`NOT VERIFIED`** jusqu'à confrontation avec des tables officielles ANP/SHOM/SHOMAR ou des séries marégraphiques réelles.
+3. **Absence de datum vertical typé sur `MoroccanTideStation` :** Le commentaire (`line 15`) mentionne « relative to reference datum » sans préciser s'il s'agit de `ZH` (Zéro Hydrographique), `LAT`, `CD` ou `MSL`. C'est uniquement lors du seed dans `hydrographicRepository.ts:761` que `'ZH'` est affecté avec `datumVerificationStatus: 'CONFIGURED'`.
 
 ### 4.2 Limites géographiques (`250 km` vs `isMoroccanCoastalRegion`) et zones aveugles
 
-La sélection géographique (`moroccanTideStations.ts:130-149`) calcule la distance orthodromique Haversine ($R = 6371\text{ km}$, arrondi à `0.1 km`) vers les 5 stations et bascule vers `SimulatedTideProvider` si `minDistance > 250 km`. Or, dans `src/domain/marineModels.ts:267-273`, la boîte englobante `isMoroccanCoastalRegion` couvre `latitude ∈ [20.0, 36.5]`, `longitude ∈ [-18.0, -1.0]`.
+La sélection géographique (`moroccanTideStations.ts:130-149`) calcule la distance Haversine ($R = 6371\text{ km}$, arrondi à `0.1 km`) vers les 5 stations et bascule vers `SimulatedTideProvider` dès que `minDistance > 250 km`. Or, dans `src/domain/marineModels.ts:267-273`, l'enveloppe côtière `isMoroccanCoastalRegion` couvre `latitude ∈ [20.0, 36.5]`, `longitude ∈ [-18.0, -1.0]`.
 
-Calculs Haversine exacts (exécutés sur la fonction `calculateDistanceKm` réelle) pour des ports et zones côtières marocaines représentatives :
+Calculs Haversine exacts exécutés sur la fonction `calculateDistanceKm` réelle pour des localités côtières marocaines représentatives :
 
-| Localité côtière marocaine | Coordonnées | Station la plus proche | Distance exacte | Couvert (`<= 250 km`) ? | Observations physiques |
+| Localité côtière marocaine | Coordonnées | Station la plus proche | Distance exacte | Couvert (`<= 250 km`) ? | Observations physiques et de couverture |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| **Saïdia (Méditerranée Est)** | `35.09, -2.23` | `tanger-med` | **`309.1 km`** | **Non (Simulated)** | Côtes méditerranéennes marocaines basculées sur le fallback simulé à marnage atlantique (`~2.2 m`) ! |
-| **Nador / Beni Enzar (Méditerranée)** | `35.27, -2.93` | `tanger-med` | `242.4 km` | Oui | Rattaché au détroit de Gibraltar (`1.35 m` vives-eaux), alors que Nador est en régime micro-tidal méditerranéen (`< 0.5 m`). |
-| **Al Hoceïma (Méditerranée)** | `35.25, -3.93` | `tanger-med` | `158.8 km` | Oui | Même biais de régime détroit vs Méditerranée occidentale. |
+| **Saïdia (Méditerranée Est)** | `35.09, -2.23` | `tanger-med` | **`309.1 km`** | **Non (Simulated)** | Littoral méditerranéen oriental basculé sur le fallback simulé générique. |
+| **Nador / Beni Enzar (Méditerranée)** | `35.27, -2.93` | `tanger-med` | `242.4 km` | Oui | Rattaché au régime du détroit de Gibraltar (`tanger-med`, `1.35 m` vives-eaux déclarées). |
+| **Al Hoceïma (Méditerranée)** | `35.25, -3.93` | `tanger-med` | `158.8 km` | Oui | Même rattachement au détroit de Gibraltar faute de station méditerranéenne dédiée. |
 | **Rabat (Atlantique Nord)** | `34.03, -6.84` | `casablanca-port` | `84.9 km` | Oui | Aucune station n'existe pour `'Atlantic North'` malgré la présence de cette valeur dans le type `region`. |
-| **Sidi Ifni (Atlantique Sud)** | `29.38, -10.17` | `agadir-port` | `127.2 km` | Oui | Zone côtière sud rattachée à Agadir. |
+| **Sidi Ifni (Atlantique Sud)** | `29.38, -10.17` | `agadir-port` | `127.2 km` | Oui | Littoral sud rattaché à Agadir. |
 | **Tan-Tan Plage / El Ouatia** | `28.50, -11.33` | `agadir-port` | **`270.2 km`** | **Non (Simulated)** | Angle mort côtier marocain. |
-| **Tarfaya** | `27.94, -12.92` | `agadir-port` | **`422.7 km`** | **Non (Simulated)** | Angle mort majeur (~660 km de façade Agadir–Dakhla non couverte). |
+| **Tarfaya** | `27.94, -12.92` | `agadir-port` | **`422.7 km`** | **Non (Simulated)** | Angle mort majeur (~660 km de façade entre Agadir et Dakhla non couverts). |
 | **Laâyoune / El Marsa** | `27.10, -13.42` | `dakhla-bay` | **`452.5 km`** | **Non (Simulated)** | Port majeur du littoral saharien renvoyé vers `SimulatedTideProvider`. |
 | **Boujdour** | `26.13, -14.49` | `dakhla-bay` | **`304.8 km`** | **Non (Simulated)** | Angle mort côtier marocain. |
-| **Lagouira / Cap Blanc** | `20.83, -17.09` | `dakhla-bay` | **`342.8 km`** | **Non (Simulated)** | Extrême sud de la zone côtière marocaine renvoyé vers `SimulatedTideProvider`. |
+| **Lagouira / Cap Blanc** | `20.83, -17.09` | `dakhla-bay` | **`342.8 km`** | **Non (Simulated)** | Extrême sud de `isMoroccanCoastalRegion` renvoyé vers `SimulatedTideProvider`. |
 
-### 4.3 Comportement du fallback simulé (`SimulatedTideProvider`) et cache (`MarineService`)
+### 4.3 Comportement du fallback simulé (`SimulatedTideProvider`) et cache (`MarineService`) *(faits établis dans le code)*
 
 - **`SimulatedTideProvider` (`src/services/marine/providers/simulatedTideProvider.ts`) :**
-  - `baseHour = Math.abs(Math.sin(day)) * 4 + 1` (`line 52`) : dépend **uniquement du quantième du mois (`1..31`)** ! Le `8` de n'importe quel mois et de n'importe quelle année produit exactement les mêmes heures de marée (`04:15`, `10:28`, `16:40`, `22:55` UTC) et les mêmes hauteurs fixes (`0.65 m`, `2.85 m`, `0.72 m`, `2.90 m`) partout sur Terre (y compris en Méditerranée micro-tidale).
-  - `currentTide` (`lines 81-91`) dépend exclusivement de `targetDate.getUTCHours()` selon 4 plages horaires statiques (`4..8 Rising 2.1`, `9..12 High 2.8`, `13..17 Falling 1.5`, sinon `Low 0.7`), complètement **décorrélé** des `tideEvents` du jour !
-  - `confidenceScore: 0.3` (`line 112`) est arbitraire (aucune méthode statistique ne le fonde), bien que `provenance.quality === 'simulated'` et `isSimulatedFallback === true` assurent la transparence contractuelle et limitent le cache à `60 s`.
+  - `baseHour = Math.abs(Math.sin(day)) * 4 + 1` (`line 52`) : dépend **uniquement du quantième du mois (`1..31`)**. Un même jour du mois produit exactement les mêmes heures de marée et les mêmes hauteurs fixes (`0.65 m`, `2.85 m`, `0.72 m`, `2.90 m`) en toute année et en tout lieu.
+  - `currentTide` (`lines 81-91`) dépend exclusivement de `targetDate.getUTCHours()` selon 4 plages horaires statiques (`4..8 Rising 2.1`, `9..12 High 2.8`, `13..17 Falling 1.5`, sinon `Low 0.7`), totalement **décorrélé** des `tideEvents` du jour.
+  - `confidenceScore: 0.3` (`line 112`) est arbitraire (aucune validation statistique), même si `provenance.quality === 'simulated'` et `isSimulatedFallback === true` assurent la transparence contractuelle et limitent le TTL cache à `60 s`.
 - **Comportement du cache `MarineService.getTides` (`src/services/marineService.ts:187-226`) :**
-  - La clé `tides:<providerId>:<lat>:<lon>:<ISO>` (`cacheKey.ts:37`) utilise les coordonnées et l'instant exacts à la milliseconde près (évite les collisions d'arrondi, mais limite la réutilisation entre requêtes voisines à 500 entrées LRU).
-  - Note de conception : si le cache est servi, l'objet cloné voit `cached.location` et `cached.provenance.coordinates` réassignés, ce qui est sans effet tant que la clé contient déjà `lat`/`lon` exacts.
+  - La clé `tides:<providerId>:<lat>:<lon>:<ISO>` (`cacheKey.ts:37`) utilise les coordonnées et l'horodatage exacts à la milliseconde près (évite les collisions d'arrondi, mais limite la réutilisation entre requêtes voisines à 500 entrées LRU).
 
 ---
 
 ## 5. Matrice de provenance scientifique et classification de vérification
 
-Règle stricte : seules les sources effectivement consultées dans le dépôt ou via recherche documentaire vérifiée dans le cadre de cet audit sont citées ci-dessous.
+Règle stricte appliquée dans ce tableau :
+1. Aucune constante n'est classée `VERIFIED` sur la seule foi de sa réputation générale : chaque statut `VERIFIED` ou `PARTIALLY VERIFIED` est justifié par une source externe **effectivement ouverte et lue** (détaillée en Section 8).
+2. La **validité théorique d'une constante** est explicitement séparée de la **validité de son implémentation dans le code**.
+3. Tout élément insuffisamment sourcé ou dont la source primaire s'est révélée techniquement inaccessible/illisible reste classé **`NOT VERIFIED`**.
 
-| Élément audité | Valeur / Formule dans le code | Sources consultées | Classification | Justification détaillée |
+| Élément audité | Valeur / Formule dans le code | Sources effectivement consultées | Classification | Justification (constante théorique vs implémentation) |
 | :--- | :--- | :--- | :---: | :--- |
-| **Mois synodique moyen** | `29.530588 j` (`harmonicTideProvider.ts:52`) / `29.53058770576 j` (`simulatedTideProvider.ts:14`) | Meeus (*Astronomical Algorithms*) / NASA Eclipse Web Site / NOAA | **`VERIFIED`** | Valeur moyenne astronomique reconnue du mois synodique à J2000 (~29,530588853 j). |
-| **Époque Nouvelle Lune** | `2000-01-06T18:14:00Z` (`harmonicTideProvider.ts:51`, `simulatedTideProvider.ts:13`) | Ephemerides / Meeus Lunation 0 (`LN=0`) | **`VERIFIED`** | Instant historique exact de la première nouvelle lune de 2000 utilisé comme origine de lunaison. |
-| **Période semi-diurne $M_2$** | `12.4206 h` (`harmonicTideProvider.ts:58`) | NOAA CO-OPS / Tidal harmonic theory ($24.8412 / 2\text{ h}$) | **`VERIFIED`** | Période exacte à 4 décimales de la composante lunaire semi-diurne principale $M_2$ (`12.4206012 h`). |
-| **Rayon terrestre Haversine** | `R = 6371 km` (`moroccanTideStations.ts:108`) | IUGG (*International Union of Geodesy and Geophysics*) | **`VERIFIED`** | Rayon moyen volumique/surfacique standard IUGG pour calculs orthodromiques sphériques. |
-| **Avance journalière lunaire** | `0.84 h/j` (`harmonicTideProvider.ts:71`) | Dérivée du jour lunaire moyen ($0.8412\text{ h/j}$) | **`PARTIALLY VERIFIED`** | Ordre de grandeur correct (~50,4 min vs 50,47 min/j), mais troncature causant une dérive de ~4,4 h par décennie et évaluation uniquement à 00:00Z. |
-| **Modulation vives-eaux / mortes-eaux** | `(1 + cos(phase * 4 * PI)) / 2` linéaire (`harmonicTideProvider.ts:63-65`) | Pugh (*Tides, Surges and Mean Sea-Level*), Schureman (NOAA *SP 98*) | **`NOT VERIFIED`** | Modèle heuristique ignorant l'âge de la marée (retard syzygie -> vives-eaux) et la synthèse vectorielle $M_2+S_2+N_2$. |
-| **Calcul de `t0` et séquence `High/Low`** | `t0 = (firstHW - 6.2103) mod 6.2103` + `Low` forcé (`harmonicTideProvider.ts:75-86`) | Analyse mathématique directe du code | **`NOT VERIFIED`** | Défaut algorithmique prouvé : inverse `High` et `Low` de 180° (~6,21 h) lorsque `firstHighWaterHours < 6.2103` (~50 % des jours). |
-| **Interpolation linéaire & clamping bornes** | Interpolation droite + valeurs figées aux bornes (`harmonicTideProvider.ts:115-136`) | Hydrographie standard (courbe sinusoïdale / règle des douzièmes) | **`NOT VERIFIED`** | Erreur géométrique jusqu'à ~10,4 % du marnage (~0,38 m à Casablanca) et plateaux artificiels aux bornes de la journée UTC. |
-| **Plancher basse mer `>= 0.2 m`** | `Math.max(0.2, ...)` (`harmonicTideProvider.ts:90`) | `MOROCCAN_WATER_LEVEL_BOUNDS` (`-2.0m..+12.0m`) ; SHOM/ANP | **`NOT VERIFIED`** | Seuil arbitraire non sourcé contredisant les décotes possibles sous le zéro. |
-| **Périodes solunaires majeures/mineures** | `['06:15 - 08:15', '18:45 - 20:45']`, `['00:30 - 01:30', '12:30 - 13:30']` (`harmonicTideProvider.ts:208-209`) | Astronomie sphérique (transits/levers/couchers lunaires) | **`NOT VERIFIED`** | Chaînes statiques codées en dur, totalement indépendantes de la date et des coordonnées. |
-| **Constantes des 5 stations (`MOROCCAN_TIDE_STATIONS`)** | `meanLevel`, `springRange`, `neapRange`, `lunitidalIntervalHours` (`moroccanTideStations.ts:31-102`) | Documentation publique ANP (Casablanca, Dakhla, Agadir, Tanger), SHOM, UHSLC/GLOSS | **`NOT VERIFIED`** | Valeurs statiques non sourcées (`STATIC_THEORETICAL_REFERENCE`) ; `lunitidalIntervalHours` à Dakhla (`2.80` > `2.10` Casablanca) contredit l'avance d'1h35 documentée par l'ANP ; marnages proches de l'ordre de grandeur régional mais non certifiés par station ni rattachés à un datum vérifié. |
-| **Seuil `<= 250 km` / couverture nationale** | Rayon `250 km` (`moroccanTideStations.ts:143`) vs `isMoroccanCoastalRegion` (`marineModels.ts:267-273`) | Calcul géodésique Haversine exact sur littoral marocain | **`NOT VERIFIED`** | Exclut Tan-Tan, Tarfaya, Laâyoune, Boujdour, Lagouira et Saïdia vers le fallback simulé ; assimile Nador/Al Hoceïma au détroit de Gibraltar. |
-| **Fallback simulé (`SimulatedTideProvider`)** | `sin(day)`, paliers `getUTCHours()`, `confidenceScore=0.3` (`simulatedTideProvider.ts`) | Analyse directe du code | **`NOT VERIFIED`** | Générateur synthétique de secours (sans valeur physique/locale) ; correctement étiqueté `quality: 'simulated'`. |
-| **Moteur de validation statistique (`validationStatistics.ts`)** | Bias, MAE, RMSE, StdDev, extrema 3 pts, règle $\Delta t_{\text{obs}} \le 15\text{ min}$ | NOAA CO-OPS, `docs/P2.4_STATISTICAL_METHODOLOGY.md` | **`VERIFIED`** *(formules mathématiques)* | Formules statistiques exactes et conformes aux pratiques CO-OPS ; toutefois, les résultats dépendent de la série prédictive défectueuse du provider actuel et manquent de mesures réelles en base. |
-| **Critères de durée `720 obs / 29.53 j`** | `CALIBRATION_REQUIREMENTS` (`hydrographicModels.ts:285-288`) | Critère de Rayleigh (NOAA CO-OPS / DFO / Pugh) | **`PARTIALLY VERIFIED`** | `29.53 j` (1 lunaison) suffit pour une analyse harmonique de base et séparation $M_2/S_2$ et $K_1/O_1$, mais est **insuffisant** pour une calibration opérationnelle annuelle (369 j requis pour séparer $S_2/K_2$, $K_1/P_1$, $S_a/S_{sa}$ sans inférence). |
+| **Mois synodique moyen** | `29.530588 j` (`harmonicTideProvider.ts:52`) / `29.53058770576 j` (`simulatedTideProvider.ts:14`) | NASA GSFC (`phasecat.html`, `phases2001.html`, d'après Meeus 1998) | **`VERIFIED`** *(constante)* / **`PARTIALLY VERIFIED`** *(usage)* | La constante `29.530588 j` est exactement confirmée par NASA GSFC pour J2000. Toutefois, le code ignore les variations réelles (`29.26–29.80 j` selon NASA), fige la phase à `00:00:00Z` et utilise deux flottants distincts entre providers. |
+| **Époque Nouvelle Lune** | `2000-01-06T18:14:00Z` (`harmonicTideProvider.ts:51`, `simulatedTideProvider.ts:13`) | NASA GSFC (`phases1901.html`, ligne `2000 Jan 6 18:14` UT) | **`VERIFIED`** *(constante)* / **`NOT VERIFIED`** *(usage horaire)* | L'instant `2000-01-06 18:14 UT` est directement vérifié dans la table NASA GSFC. En revanche, son usage via `Math.floor((targetMidnightUtc - knownNewMoonMs)/86400000)` supprime un reste constant de `0.2403 j` (`5h 46m`) et quantifie le décalage par sauts journaliers à `00:00Z`. |
+| **Période semi-diurne $M_2$** | `12.4206 h` (`harmonicTideProvider.ts:58`) | NOAA `NOS CO-OPS 3` (Sec. 3.1 p. 83 ; Table A.2 p. 339) | **`VERIFIED`** *(constante)* / **`NOT VERIFIED`** *(modèle mono-périodique)* | La période `12.4206 h` (vitesse `28.9841042°/h`) est directement vérifiée dans NOAA `NOS CO-OPS 3`. Mais réduire la marée à une période fixe `12.4206 h` sans $S_2, N_2, K_1, O_1, M_4$ ni facteurs nodaux ne constitue pas une prédiction harmonique valide. |
+| **Rayon terrestre Haversine** | `R = 6371 km` (`moroccanTideStations.ts:108`) | IAG / IUGG — Moritz, *Geodetic Reference System 1980* (Sec. 4, pp. 131–132) | **`VERIFIED`** | Arrondi exact au kilomètre des rayons sphériques moyens GRS80 ($R_1 = 6\,371.009\text{ km}$, $R_2 = 6\,371.007\text{ km}$, $R_3 = 6\,371.001\text{ km}$). L'approximation sphérique vs ellipsoïde reste marginale devant le seuil de `250 km`. |
+| **Avance journalière lunaire** | `0.84 h/j` (`harmonicTideProvider.ts:71`) | NOAA `about_harmonic_constituents.html` (~50 min/j) ; dérivée de `12.4206 h` dans NOAA `NOS CO-OPS 3` | **`PARTIALLY VERIFIED`** | Cohérent en ordre de grandeur avec l'allongement moyen du jour lunaire ($2 \times 12.4206 - 24 = 0.8412\text{ h/j}$, ~50,5 min/j), mais la troncature à `0.84` introduit une dérive de `-0.0012 h/j` (`~4,4 h`/décennie, `11,76 h` cumulés après `9 800` j) combinée au saut discret à `00:00Z`. |
+| **Modulation vives-eaux / mortes-eaux** | `(1 + cos(phase * 4 * PI)) / 2` linéaire (`harmonicTideProvider.ts:63-65`) | NOAA `NOS CO-OPS 3` (Sec. 2.1.3, pp. 47–48) | **`NOT VERIFIED`** | `NOS CO-OPS 3` montre que les marnages de vives/mortes-eaux dépendent de $M_2, S_2$ et d'un âge de phase non nul. Le modèle suppose à tort un âge de marée nul et un couplage cosinusoïdal pur sur la phase moyenne. *(L'hypothèse spécifique d'un âge de la marée de `1 à 2,5 jours` au Maroc n'est pas vérifiée dans une source ouverte.)* |
+| **Calcul de `t0` et séquence `High/Low`** | `t0 = (firstHW - 6.2103) mod 6.2103` + `Low` forcé (`harmonicTideProvider.ts:75-86`) | Inspection du code et exécution reproductible (`npx tsx`) | **`NOT VERIFIED`** *(défaut prouvé)* | Défaut algorithmique démontré : inverse `High` et `Low` de `180°` (`6.2103 h`) dès que `firstHighWaterHours < 6.2103 h` (~50 % des jours), et provoque une discontinuité sur `currentTide` à `00:00:00Z` (`-2.75 m` en `1 ms` le `2026-11-07`). |
+| **Interpolation linéaire & clamping bornes** | Droite linéaire + valeurs figées aux bornes (`harmonicTideProvider.ts:115-136`) | Calcul analytique exact ; NOAA `NOS CO-OPS 3` (Sec. 9.3.1, p. 299 sur interpolation cosinusoïdale) | **`NOT VERIFIED`** | Erreur géométrique analytique maximale de `10,53 %` du marnage en $u \approx 0.2197$ et $0.7803$ (`±0,3895 m` sur `3,70 m`) et plateaux artificiels aux bornes de journée UTC. |
+| **Plancher basse mer `>= 0.2 m`** | `Math.max(0.2, ...)` (`harmonicTideProvider.ts:90`) | `MOROCCAN_WATER_LEVEL_BOUNDS` (`-2.0m..+12.0m`) ; aucune norme externe ne l'étaye | **`NOT VERIFIED`** | Seuil arbitraire non sourcé contredisant les basses mers ou décotes pouvant descendre sous `0.20 m` voire sous `0.0 m` (ZH). |
+| **Périodes solunaires majeures/mineures** | `['06:15 - 08:15', '18:45 - 20:45']`, `['00:30 - 01:30', '12:30 - 13:30']` (`harmonicTideProvider.ts:208-209`) | Inspection directe du code | **`NOT VERIFIED`** | Chaînes statiques codées en dur, indépendantes de la date, de la longitude et de la déclinaison lunaire. |
+| **Constantes des 5 stations (`MOROCCAN_TIDE_STATIONS`)** | `meanLevel`, `springRange`, `neapRange`, `lunitidalIntervalHours` (`moroccanTideStations.ts:31-102`) | Vérification de `anp.org.ma` et `maree.shom.fr` (SPA JS sans texte exploitable) | **`NOT VERIFIED`** | Valeurs statiques non sourcées (`STATIC_THEORETICAL_REFERENCE`), champ mort `meanAmplitudeMeters` incohérent, datum vertical non typé sur `MoroccanTideStation`, et aucune donnée primaire ANP/SHOM directement extractible pour vérifier les marnages ni l'hypothèse d'une avance de `1h35` à Dakhla. |
+| **Seuil `<= 250 km` / couverture nationale** | Rayon `250 km` (`moroccanTideStations.ts:143`) vs `isMoroccanCoastalRegion` (`marineModels.ts:267-273`) | Calcul géodésique Haversine exact sur littoral marocain | **`NOT VERIFIED`** | Exclut Saïdia (`309.1 km`), Tan-Tan (`270.2 km`), Tarfaya (`422.7 km`), Laâyoune (`452.5 km`), Boujdour (`304.8 km`) et Lagouira (`342.8 km`) vers le fallback simulé ; rattache Nador (`242.4 km`) et Al Hoceïma (`158.8 km`) au détroit de Gibraltar. |
+| **Fallback simulé (`SimulatedTideProvider`)** | `sin(day)`, paliers `getUTCHours()`, `confidenceScore=0.3` (`simulatedTideProvider.ts`) | Inspection directe du code | **`NOT VERIFIED`** | Générateur synthétique de secours sans valeur physique/locale (`currentTide` décorrélé des `tideEvents`), mais honnêtement signalé par `quality: 'simulated'`. |
+| **Moteur statistique (`validationStatistics.ts`)** | Bias, MAE, RMSE, StdDev, extrema 3 pts, règle $\Delta t_{\text{obs}} \le 15\text{ min}$ | Inspection directe de `validationStatistics.ts` et `docs/P2.4_STATISTICAL_METHODOLOGY.md` | **`PARTIALLY VERIFIED`** *(formules mathématiques internes)* / **`NOT VERIFIED`** *(seuil `15 min` comme norme externe)* | Les définitions algébriques de Bias, MAE, RMSE et StdDev (`lines 15-157`) sont exactes par analyse mathématique ; en revanche, la règle d'échantillonnage $\le 15\text{ min}$ et la détection 3 points avec gestion de plateaux relèvent de règles internes P2.4 (non rattachées à une norme NOAA/SHOM ouverte ici) et souffrent en amont des plateaux de `MoroccanHarmonicTideProvider`. |
+| **Critères de durée `720 obs / 29.53 j`** | `CALIBRATION_REQUIREMENTS` (`hydrographicModels.ts:285-288`) | NOAA `about_harmonic_constituents.html` ; NOAA `NOS CO-OPS 3` (Sec. 3.1–3.3, pp. 83–86) | **`PARTIALLY VERIFIED`** | NOAA confirme qu'un minimum de **30 jours** (~`29.53 j`) permet d'observer la majorité des cycles lunaires/solaires et de séparer $M_2/S_2$ (`14.765 j`), $K_1/O_1$ (`13.66 j`) et $M_2/N_2$ (`27.560 j`), mais **1 an complet** (`365 j` en moindres carrés, ou `369 j` selon Schureman 1958 cité p. 85) est nécessaire pour observer directement tous les constituants (ex. $K_1/P_1$ `182.6 j`, $S_2/K_2$ ~6 mois, $P_1/S_1$ `365.243 j`). |
 | **Allégation « Calibrated » (`marineService.ts:34`)** | Commentaire `// Calibrated Moroccan Harmonic Tide engine...` | Audit du code (`moroccanTideStations.ts`, `harmonicTideProvider.ts`, `empiricalValidationService.ts`) | **`NOT VERIFIED`** *(Faux)* | Contredit explicitement `isEmpiricallyCalibrated: false` et `EMPIRICAL_VALIDATION_STATUS = 'NOT_VERIFIED'`. |
 
 ---
 
 ## 6. Stratégie de validation empirique et spécification de fiabilisation par station
 
-L'infrastructure P2.2/P2.4 existante (`HydrographicRepository`, `CsvIngestionEngine`, `EmpiricalValidationEngine`, `validationStatistics.ts`) fournit déjà les mécanismes de persistance SQLite WAL, d'audit de complétude horaire et de calcul statistique, mais **elle ne dispose d'aucun endpoint HTTP d'ingestion ni de séries marégraphiques réelles certifiées**.
+L'infrastructure P2.2/P2.4 existante (`HydrographicRepository`, `CsvIngestionEngine`, `EmpiricalValidationEngine`, `validationStatistics.ts`) fournit déjà les mécanismes de persistance SQLite WAL, d'audit de complétude horaire et de calcul statistique, mais **elle ne dispose ni d'endpoint HTTP d'ingestion ni de séries marégraphiques réelles certifiées**.
 
 ### 6.1 Exigences de données et de références verticales (par station)
 
-1. **Sources officielles cibles :**
+1. **Sources officielles cibles (à acquérir lors des campagnes `MARINE-TIDES-05/06`) :**
    - Données marégraphiques physiques certifiées issues des réseaux institutionnels (**ANP**, **DPDPM**, **DMN**, **SHOMAR**) ou d'archives hydrographiques internationales reconnues (**SHOM**, **UHSLC / GLOSS**, **IHM** pour la zone du détroit).
-   - Aucune série issue de modèle numérique ou de repli simulé ne doit entrer dans la validation (`qualityTier === 'observed'`, `dataStatus === 'observation'`, `isSimulatedFallback === false`, déjà contrôlé par `empiricalValidationService.ts:396-409`).
+   - Aucune série issue de modèle numérique ou de repli simulé ne doit entrer dans la validation (`qualityTier === 'observed'`, `dataStatus === 'observation'`, `isSimulatedFallback === false`, contrôle déjà codé dans `empiricalValidationService.ts:396-409`).
 2. **Référentiel vertical obligatoire et nivellement (`ZH` / `LAT` / `CD` / `MSL`) :**
    - Chaque station physique doit disposer d'un datum vertical déclaré et relié au **Nivellement Général du Maroc (NGM)** ou au **Zéro Hydrographique (ZH)** local via `referenceOffsetMeters` et un `DatumVerificationBenchmarkProof` complet à 5 champs (`tideValidationModels.ts:34-40`).
    - Tant que `datumVerificationStatus !== 'INDEPENDENTLY_VERIFIED'`, la classification de jeu de données reste plafonnée à `MARGINAL` (règle déjà implémentée dans `empiricalValidationService.ts:859,901-911`) et **aucune calibration ne peut être activée**.
@@ -255,31 +274,30 @@ L'infrastructure P2.2/P2.4 existante (`HydrographicRepository`, `CsvIngestionEng
 
 ### 6.2 Exigences de couverture temporelle et de résolution
 
-Il faut distinguer **deux niveaux d'exigence** selon l'objectif scientifique :
+Il faut distinguer **deux niveaux d'exigence** en cohérence avec les durées documentées par NOAA (`about_harmonic_constituents.html` et `NOS CO-OPS 3`, Sec. 3.1–3.3, pp. 83–86) :
 
-| Niveau | Durée minimale | Résolution temporelle | Complétude | Justification (Critère de Rayleigh & NOAA CO-OPS) |
+| Niveau | Durée minimale | Résolution temporelle | Complétude | Fondement vérifié vs cible d'ingénierie |
 | :--- | :--- | :--- | :--- | :--- |
-| **Niveau A — Audit de conformité court-terme (existant P2.4)** | $\ge 29.53\text{ j}$ (`CALIBRATION_REQUIREMENTS.MIN_SPAN_DAYS`, $\ge 720$ paires) | $\le 15\text{ min}$ pour valider les heures d'étale (`validationStatistics.ts:345`) ; $60\text{ min}$ acceptable uniquement pour les niveaux horaires | $\ge 85.0\%$ de créneaux horaires couverts (fenêtre $\pm 30\text{ min}$, `empiricalValidationService.ts:850`) | Couvre un cycle synodique complet (vives-eaux / mortes-eaux) et permet d'évaluer $M_2, S_2, K_1, O_1$ sous réserve d'inférence pour les paires proches ($S_2/K_2$, $K_1/P_1$). |
-| **Niveau B — Calibration harmonique opérationnelle (cible future)** | $\ge 369\text{ jours}$ continus (1 an complet + marge Rayleigh) | $\le 10\text{ min}$ ou $6\text{ min}$ (standard NOAA NWLON / marégraphes radar) | $\ge 90.0\%$ sur chaque mois calendaire et aucune lacune continue $> 72\text{ h}$ | Résout séparément les composantes proches ($S_2/K_2$, $K_1/P_1$, $M_2/N_2$) ainsi que les ondes saisonnières $S_a, S_{sa}$ et l'âge réel de la marée, tout en permettant le calcul des facteurs nodaux $(f, u)$. |
+| **Niveau A — Audit court-terme (existant P2.4)** | $\ge 29.53\text{ j}$ (`CALIBRATION_REQUIREMENTS.MIN_SPAN_DAYS`, $\ge 720$ paires) | $\le 15\text{ min}$ pour les heures d'étale (`validationStatistics.ts:345`, *règle interne P2.4*) ; $60\text{ min}$ pour niveaux horaires | $\ge 85.0\%$ de créneaux horaires couverts (`empiricalValidationService.ts:850`, *règle interne P2.4*) | **Durée NOAA vérifiée pour analyse courte :** NOAA (`about_harmonic_constituents.html` ; `NOS CO-OPS 3` pp. 83–86) confirme qu'un mois (~`29.53–30 j`) résout $M_2/S_2$ (`14.765 j`), $M_2/N_2$ (`27.560 j`) et $K_1/O_1$ (`13.66 j`), mais laisse $K_1$ affecté par $P_1$ (`182.6 j`) et $S_2$ par $K_2$ (~6 mois) sans inférence. |
+| **Niveau B — Calibration harmonique opérationnelle (cible future)** | $\ge 365\text{ j}$ (moindres carrés) à $369\text{ j}$ (standard historique de Schureman) | $\le 10\text{ min}$ ou $6\text{ min}$ *(cible d'ingénierie proposée)* | $\ge 90.0\%$ mensuel et aucune lacune continue $> 72\text{ h}$ *(cible d'ingénierie proposée)* | **Durée annuelle vérifiée par NOAA :** `about_harmonic_constituents.html` indique qu'**1 an de données est nécessaire pour observer directement les 37 constituants** ; `NOS CO-OPS 3` (Sec. 3.3, p. 85) cite `369 j` (Schureman 1958) et précise qu'en moindres carrés `365 j` conviennent. Les seuils `90 %` / `72 h` / `6–10 min` sont des **cibles d'ingénierie internes** *(NOT VERIFIED en tant que norme externe unique)*. |
 
-*Note critique sur l'infrastructure actuelle :* Le garde-fou `MAX_PREDICTION_POINTS = 50_000` (`validationWorkload.ts:6`) permet exactement $50\,000 \times 10\text{ min} \approx 347,2\text{ jours}$ à résolution `10 min`, ce qui est **légèrement inférieur à 369 jours** (369 j à 10 min = `53 136` points). Une validation annuelle à résolution `10 min` nécessitera donc un découpage fenêtré ou un relèvement maîtrisé de ce plafond dans le futur ticket dédié.
+*Note critique sur l'infrastructure actuelle :* Le garde-fou `MAX_PREDICTION_POINTS = 50_000` (`validationWorkload.ts:6`) permet au maximum $50\,000 \times 10\text{ min} \approx 347,2\text{ jours}$ à résolution `10 min`, ce qui est **inférieur à `365–369` jours** (`369 j` à pas de `10 min` = `53 136` points). Une validation annuelle à résolution `10 min` exigera donc un découpage fenêtré ou un relèvement maîtrisé de ce plafond dans le ticket dédié.
 
-### 6.3 Protocole statistique et critères d'acceptation recommandés (distingués de l'existant)
+### 6.3 Protocole statistique et cibles d'acceptation internes proposées (distinguées des normes externes)
 
-1. **Métriques déjà calculées par le moteur (`validationStatistics.ts` — `VERIFIED` mathématiquement) :**
-   - Niveaux horaires/instantanés ($e_i = \hat{y}_i - y_i$) : `biasMeters`, `maeMeters`, `rmseMeters`, `standardDeviationMeters`, `maxAbsoluteErrorMeters`, `minAbsoluteErrorMeters`.
-   - Extrema (`High` / `Low` dans $\pm 180\text{ min}$) : `meanPeakHeightErrorMeters`, `peakHeightRmseMeters`, `meanPeakTimingErrorMinutes`, `peakTimingRmseMinutes`, compteurs `unmatchedObservedPeaks` / `unmatchedPredictedPeaks`, indicateur `isTimingResolutionScientificallyDefensible` ($\Delta t_{\text{obs}} \le 15\text{ min}$).
+1. **Métriques déjà calculées par le moteur (`validationStatistics.ts`) :**
+   - Niveaux ($e_i = \hat{y}_i - y_i$) : `biasMeters`, `maeMeters`, `rmseMeters`, `standardDeviationMeters`, `maxAbsoluteErrorMeters`, `minAbsoluteErrorMeters`.
+   - Extrema (`High` / `Low` dans $\pm 180\text{ min}$) : `meanPeakHeightErrorMeters`, `peakHeightRmseMeters`, `meanPeakTimingErrorMinutes`, `peakTimingRmseMinutes`, `unmatchedObservedPeaks`, `unmatchedPredictedPeaks`, `isTimingResolutionScientificallyDefensible` ($\Delta t_{\text{obs}} \le 15\text{ min}$).
    - Traçabilité stricte des rejets : 9 compteurs mutuellement exclusifs (`DATUM_MISMATCH`, `DATUM_NOT_VERIFIED`, `INVALID_PROVENANCE`, `INVALID_UNIT`, `INVALID_COORDINATES`, `INVALID_TIMESTAMP`, `DUPLICATE_TIMESTAMP`, `OUT_OF_BOUNDS`, `INSUFFICIENT_COVERAGE`).
-
-2. **Seuils de validation cibles proposés *(non présents dans le code — à ratifier avant activation de la calibration)* :**
-   - **Validation hors-échantillon obligatoire (*out-of-sample*) :** séparation stricte entre période de calibration (ex. année $N$, ou premiers 80 % / 369 j) et période de test aveugle (ex. mois/année $N+1$ couvrant au minimum une syzygie d'équinoxe et une quadrature).
-   - **Critères d'acceptation par station côtière ouverte (ordre de grandeur hydrographique proposé à titre d'objectif d'ingénierie, à confirmer selon le bruit météorologique local) :**
-     - Biais résiduel $|\text{Bias}| \le 0.05\text{ m}$ (vérifie l'absence de décalage de datum `ZH`/`MSL`).
-     - RMSE global des niveaux d'eau (hors surcotes météorologiques majeures, ou sur marée astronomique reconstruite) : $\text{RMSE} \le 0.15\text{ m}$ en façade atlantique, $\le 0.08\text{ m}$ en Méditerranée micro-tidale.
+2. **Objectifs d'ingénierie internes proposés *(non présents dans le code et NON issus d'un standard NOAA/SHOM consulté — classés `NOT VERIFIED` comme normes externes, à ratifier avant activation)*** :
+   - **Validation hors-échantillon obligatoire (*out-of-sample*) :** séparation stricte entre période de calibration ($\ge 365\text{–}369\text{ j}$) et période de test indépendante (couvrant au minimum une syzygie d'équinoxe et une quadrature).
+   - **Seuils d'acceptation cibles par station côtière ouverte (objectifs d'ingénierie internes à confirmer selon le bruit météorologique local) :**
+     - Biais résiduel $|\text{Bias}| \le 0.05\text{ m}$ (contrôle de cohérence de datum `ZH`/`MSL`).
+     - RMSE global des niveaux d'eau (sur signal astronomique ou hors surcote météorologique majeure documentée) : $\text{RMSE} \le 0.15\text{ m}$ en façade atlantique, $\le 0.08\text{ m}$ en Méditerranée micro-tidale.
      - Erreur de hauteur aux pleines/basses mers : $|\Delta h| \le 0.20\text{ m}$ sur $\ge 90\%$ des extrema appariés (`peakHeightRmseMeters` $\le 0.15\text{ m}$).
-     - Erreur temporelle aux pleines/basses mers (uniquement si $\Delta t_{\text{obs}} \le 15\text{ min}$) : `peakTimingRmseMinutes` $\le 15\text{ min}$, `|meanPeakTimingErrorMinutes|` $\le 10\text{ min}$, et `unmatchedObservedPeaks === 0` sur série continue.
-     - Taux d'exclusion observé (hors données météorologiques extrêmes documentées) $< 2\%$ sur les séries certifiées.
-   - **Gouvernance de promotion :** tant qu'une station ne satisfait pas ces seuils sur jeu de test indépendant avec `suitability.classification === 'SUITABLE'` et `datumVerificationStatus === 'INDEPENDENTLY_VERIFIED'`, `isEmpiricallyCalibrated` doit rester `false` et `EMPIRICAL_VALIDATION_STATUS` à `'NOT_VERIFIED'`.
+     - Erreur temporelle aux pleines/basses mers (si $\Delta t_{\text{obs}} \le 15\text{ min}$) : `peakTimingRmseMinutes` $\le 15\text{ min}$, `|meanPeakTimingErrorMinutes|` $\le 10\text{ min}$, et `unmatchedObservedPeaks === 0` sur série continue.
+     - Taux d'exclusion observé (hors épisodes météorologiques extrêmes documentés) $< 2\%$ sur les séries certifiées.
+   - **Gouvernance de promotion :** tant qu'une station ne satisfait pas les seuils ratifiés sur jeu de test indépendant avec `suitability.classification === 'SUITABLE'` et `datumVerificationStatus === 'INDEPENDENTLY_VERIFIED'`, `isEmpiricallyCalibrated` doit rester `false` et `EMPIRICAL_VALIDATION_STATUS` à `'NOT_VERIFIED'`.
 
 ---
 
@@ -289,17 +307,76 @@ Les tickets ci-dessous sont strictement atomiques, non chevauchants, bornés au 
 
 | Ordre | Ticket proposé | Périmètre exact et livrables | Dépendances | Critère de sortie |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **`MARINE-TIDES-02` — Correction critique des défauts mathématiques du provider actuel** | Corriger `marineService.ts:34` (commentaire mensonger) ; corriger le bug d'inversion `t0` / `High↔Low` (`harmonicTideProvider.ts:75-86`) ; remplacer l'interpolation linéaire + clamping plat aux bornes par une courbe sinusoïdale continue sur fenêtre élargie `[J-1, J+1]` ; supprimer le plancher arbitraire `Math.max(0.2, ...)` ; nettoyer le champ mort `meanAmplitudeMeters` ; corriger les périodes solunaires codées en dur par un calcul astronomique réel du transit lunaire local (ou marquer explicitement non calculé sans casser le DTO Android). | Aucune (`MARINE-TIDES-01`) | Zéro discontinuité à `00:00Z`, zéro inversion `High/Low`, `currentTide` cohérent avec les `tideEvents`, tests unitaires de continuité sur 365 jours. |
-| **2** | **`MARINE-TIDES-03` — Couverture côtière marocaine, bassins hydrodynamiques et normalisation des stations** | Ajouter le `verticalDatum` explicite sur `MoroccanTideStation` ; ajouter des stations de référence manquantes (`Atlantic North` : Rabat/Kénitra ; `Mediterranean` : Al Hoceïma/Nador ; `Sahara` : Tarfaya/Laâyoune/Boujdour) et corriger l'incohérence d'ordre de phase sur Dakhla vs Casablanca ; réviser le rayon/algorithme d'affectation côtière pour éviter le basculement des ports marocains dans `SimulatedTideProvider`. | `MARINE-TIDES-02` | Couverture complète de `isMoroccanCoastalRegion` le long du littoral sans bascule involontaire sur `SimulatedTideProvider`, schéma DTO Android inchangé. |
-| **3** | **`MARINE-TIDES-04` — Moteur harmonique multi-composantes réel (synthèse de Fourier + facteurs nodaux)** | Remplacer l'équation mono-périodique ($M_2$ seul) par un véritable synthétiseur harmonique ($Z_0, M_2, S_2, N_2, K_2, K_1, O_1, P_1, Q_1, M_4, MS_4$ + arguments d'équilibre astronomique $V_0$ + corrections nodales $f, u$ + âge de la marée naturel par superposition vectorielle). Conserver `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'` / `isEmpiricallyCalibrated: false` tant que les constantes ne sont pas validées empiriquement. | `MARINE-TIDES-02`, `MARINE-TIDES-03` | Synthèse harmonique multi-composantes vérifiable sur jeux de référence théoriques (ex. comparaison analytique avec composantes connues), interface `ITidePredictionProvider` inchangée. |
-| **4** | **`MARINE-TIDES-05` — Pipeline d'ingestion ADMIN sécurisé et gestion des preuves hydrographiques** | Exposer des endpoints ADMIN sécurisés (RBAC + rate-limit + validation Zod) autour de `CsvIngestionEngine` (`POST /api/v1/hydrographic/stations/:stationId/observations/import`), de l'enregistrement de `DatumVerificationBenchmarkProof` et de la gestion des lots (`GET /batches/:batchId`) ; ajuster si nécessaire le fenêtrage ou la limite `MAX_PREDICTION_POINTS` pour autoriser des validations sur 369 jours à pas de 10 min. | Aucune bloquante (parallélisable après `01`, conseillé avant `06`) | Ingestion CSV authentifiée, traçabilité `ingestion_batches`, preuve de datum enregistrable et vérifiable, zéro régression P2.4. |
-| **5** | **`MARINE-TIDES-06` — Campagne d'ingestion et validation empirique par station (ANP / SHOM / UHSLC)** | Ingérer les séries historiques certifiées ($\ge 1$ an par station prioritaire, pas $\le 15\text{ min}$, datum `ZH` vérifié) ; exécuter les campagnes de validation `EmpiricalValidationEngine` en mode hors-échantillon ; analyser Bias, MAE, RMSE et PeakTimingRMSE par port et produire le rapport de conformité empirique. | `MARINE-TIDES-04`, `MARINE-TIDES-05` | Jeux `SUITABLE` persistés pour les stations cibles, métriques empiriques documentées, écarts résiduels quantifiés. |
-| **6** | **`MARINE-TIDES-07` — Porte de gouvernance et activation contrôlée de la calibration par station** | Implémenter un registre de jeux harmoniques versionnés par station conditionnant le passage à `parameterOrigin: 'EMPIRICALLY_CALIBRATED'`, `isEmpiricallyCalibrated: true` et `EMPIRICAL_VALIDATION_STATUS = 'EMPIRICALLY_VALIDATED'` uniquement lorsqu'un run `SUITABLE` vérifié hors-échantillon respecte tous les seuils hydrographiques ratifiés ; calculer un `confidenceScore` scientifiquement corrélé au RMSE validé (et le laisser omis pour toute station non certifiée). | `MARINE-TIDES-06` | Promotion par station traçable et réversible, rétrogradation automatique vers statut non vérifié en cas de dérive ou d'absence de preuve. |
+| **1** | **`MARINE-TIDES-02` — Correction critique des défauts mathématiques du provider actuel** | Corriger `marineService.ts:34` (commentaire mensonger) ; corriger le bug d'inversion `t0` / `High↔Low` (`harmonicTideProvider.ts:75-86`) ; remplacer l'interpolation linéaire + clamping plat aux bornes par une courbe sinusoïdale continue sur fenêtre élargie `[J-1, J+1]` ; corriger la constante `0.84` vers le taux exact du jour lunaire moyen et évaluer continûment avec `targetDate` (suppression du reste tronqué à `00:00Z`) ; supprimer le plancher arbitraire `Math.max(0.2, ...)` ; nettoyer le champ mort `meanAmplitudeMeters` ; remplacer les périodes solunaires codées en dur par un calcul astronomique réel ou un contrat explicite sans casser le DTO Android. | Aucune (`MARINE-TIDES-01`) | Zéro discontinuité à `00:00Z`, zéro inversion `High/Low`, `currentTide` cohérent avec les `tideEvents`, tests unitaires de continuité sur 365 jours. |
+| **2** | **`MARINE-TIDES-03` — Couverture côtière marocaine, bassins hydrodynamiques et normalisation des stations** | Ajouter le `verticalDatum` explicite sur `MoroccanTideStation` ; ajouter les stations de référence manquantes (`Atlantic North` : Rabat/Kénitra ; `Mediterranean` : Al Hoceïma/Nador ; `Sahara` : Tarfaya/Laâyoune/Boujdour) et corriger la cohérence géographique des intervalles lunaires (notamment Dakhla vs Casablanca après vérification ANP/SHOM) ; réviser le rayon/algorithme d'affectation côtière pour éviter le basculement des ports marocains dans `SimulatedTideProvider`. | `MARINE-TIDES-02` | Couverture complète de `isMoroccanCoastalRegion` le long du littoral sans bascule involontaire sur `SimulatedTideProvider`, schéma DTO Android inchangé. |
+| **3** | **`MARINE-TIDES-04` — Moteur harmonique multi-composantes réel (synthèse de Fourier + facteurs nodaux)** | Remplacer l'approximation mono-périodique ($M_2$) par un véritable synthétiseur harmonique ($H_0, M_2, S_2, N_2, K_2, K_1, O_1, P_1, Q_1, M_4, MS_4$ + arguments d'équilibre $(V_0+u)$ + facteurs nodaux $f$). Conserver `parameterOrigin: 'STATIC_THEORETICAL_REFERENCE'` / `isEmpiricallyCalibrated: false` tant que les constantes ne sont pas validées empiriquement. | `MARINE-TIDES-02`, `MARINE-TIDES-03` | Synthèse harmonique multi-composantes vérifiable sur jeux de référence analytiques, interface `ITidePredictionProvider` inchangée. |
+| **4** | **`MARINE-TIDES-05` — Pipeline d'ingestion ADMIN sécurisé et gestion des preuves hydrographiques** | Exposer des endpoints ADMIN sécurisés (RBAC + rate-limit + validation Zod) autour de `CsvIngestionEngine` (`POST /api/v1/hydrographic/stations/:stationId/observations/import`), de l'enregistrement de `DatumVerificationBenchmarkProof` et de la consultation des lots (`GET /batches/:batchId`) ; ajuster si nécessaire le fenêtrage ou la limite `MAX_PREDICTION_POINTS` pour autoriser des validations sur 365–369 jours à pas de 10 min. | Aucune bloquante (parallélisable après `01`, conseillé avant `06`) | Ingestion CSV authentifiée, traçabilité `ingestion_batches`, preuve de datum enregistrable et vérifiable, zéro régression P2.4. |
+| **5** | **`MARINE-TIDES-06` — Campagne d'ingestion et validation empirique par station (ANP / SHOM / UHSLC)** | Ingérer les séries historiques certifiées ($\ge 365\text{–}369\text{ j}$ par station prioritaire, pas $\le 15\text{ min}$, datum `ZH` vérifié) ; exécuter les campagnes de validation `EmpiricalValidationEngine` en mode hors-échantillon ; analyser Bias, MAE, RMSE et PeakTimingRMSE par port et produire le rapport de conformité empirique. | `MARINE-TIDES-04`, `MARINE-TIDES-05` | Jeux `SUITABLE` persistés pour les stations cibles, métriques empiriques documentées, écarts résiduels quantifiés. |
+| **6** | **`MARINE-TIDES-07` — Porte de gouvernance et activation contrôlée de la calibration par station** | Implémenter un registre de jeux harmoniques versionnés par station conditionnant le passage à `parameterOrigin: 'EMPIRICALLY_CALIBRATED'`, `isEmpiricallyCalibrated: true` et `EMPIRICAL_VALIDATION_STATUS = 'EMPIRICALLY_VALIDATED'` uniquement lorsqu'un run `SUITABLE` vérifié hors-échantillon respecte tous les seuils hydrographiques ratifiés ; calculer un `confidenceScore` corrélé au RMSE validé (et le laisser omis pour toute station non certifiée). | `MARINE-TIDES-06` | Promotion par station traçable et réversible, rétrogradation automatique vers statut non vérifié en cas de dérive ou d'absence de preuve. |
 
 ---
 
-## 8. Contraintes de non-modification et périmètre vérifié
+## 8. Traçabilité des références scientifiques externes
 
-- **Périmètre fichier :** Seul `docs/MARINE_TIDE_RELIABILITY_AUDIT.md` a été créé. Aucun fichier source (`src/`), de test (`tests/`), de migration SQLite ou de configuration (`package.json`, `metadata.json`) n'a été modifié.
-- **Verrous de production préservés :** `isCalibrationEnabled` demeure verrouillé à `false` dans `src/domain/hydrographicModels.ts`, `src/domain/tideValidationModels.ts` et `src/services/hydrographic/empiricalValidationService.ts` ; le statut empirique demeure `'NOT_VERIFIED'`.
-- **Tests applicatifs :** Aucune exécution de suite de tests applicatifs n'est revendiquée dans le cadre de cet audit documentaire.
+### 8.1 Sources effectivement consultées et vérifiées directement
+
+1. **NASA Goddard Space Flight Center (Fred Espenak) — *Phases of the Moon: 1901 to 2000***
+   - **Organisme / Auteur :** NASA GSFC / Fred Espenak (calculs basés sur Jean Meeus, *Astronomical Algorithms*, Willmann-Bell, Inc., Richmond, 1998).
+   - **URL directe :** `https://eclipse.gsfc.nasa.gov/phase/phases1901.html`
+   - **Édition / Date :** Table séculaire 1901–2000 (sans date de mise à jour affichée dans l'en-tête HTML ; page sœur `phases2001.html` datée `Last-Modified: 2026-08-06`).
+   - **Passage pertinent :** Ligne `2000 Jan 6 18:14` (temps universel UT, colonne Nouvelle Lune).
+   - **Affirmation soutenue :** Vérifie l'exactitude historique de la constante `2000-01-06T18:14:00Z` utilisée comme origine dans `harmonicTideProvider.ts:51` et `simulatedTideProvider.ts:13`.
+   - **Limites d'accès / vérification :** Ne justifie pas la propagation uniforme sans perturbations orbitales utilisée ensuite dans le code.
+
+2. **NASA Goddard Space Flight Center (Fred Espenak) — *Six Millennium Catalog of Phases of the Moon* & *Moon Phases: 2001 to 2100***
+   - **Organisme / Auteur :** NASA GSFC, Planetary Systems Laboratory / Fred Espenak (d'après Jean Meeus, *Astronomical Algorithms*, 1998).
+   - **URL directes :** `https://eclipse.gsfc.nasa.gov/phase/phasecat.html` et `https://eclipse.gsfc.nasa.gov/phase/phases2001.html`
+   - **Édition / Date :** Catalogue 6000 ans (`-1999` à `+4000`) ; `phases2001.html` (`Last-Modified: 2026-08-06`).
+   - **Passage pertinent :** Introduction textuelle (*« For the year 2000, the length of the mean synodic month (New Moon to New Moon) is 29.530588 days (=29d12h44m03s). However, the length of any one synodic month can vary from 29.26 to 29.80 days due to the perturbing effects of the Sun's gravity on the Moon's eccentric orbit. »*).
+   - **Affirmation soutenue :** Vérifie la valeur moyenne `29.530588 j` pour l'an 2000 et prouve l'existence d'une variabilité réelle de `29.26` à `29.80 j` ignorée par le modèle.
+   - **Limites d'accès / vérification :** Page d'éphémérides astronomiques ; ne traite pas des marées océaniques.
+
+3. **NOAA CO-OPS — *What are Harmonic Constituents?* (`About Harmonic Constituents - NOAA Tides & Currents`)**
+   - **Organisme :** National Oceanic and Atmospheric Administration (NOAA) / National Ocean Service (NOS) / Center for Operational Oceanographic Products and Services (CO-OPS).
+   - **URL directe :** `https://tidesandcurrents.noaa.gov/about_harmonic_constituents.html`
+   - **Édition / Date :** Page institutionnelle en ligne (aucune date de publication affichée dans la page HTML).
+   - **Passages pertinents :** Sections *« What are Harmonic Constituents? »*, *« How are Harmonic Constants generated? »* et *« How are Harmonic Constants used to calculate tide predictions? »* (formule $h = H_0 + \sum \{ f H \cos[at + (V_0 + u) - K] \}$, 37 constituants, $M_2$ à 2 pics par `24 hours and 50 minutes`, et mention : *« A minimum of 30 days of data is used in order to observe the majority of the lunar and solar cycles. A year of data is necessary to directly observe all of the 37 tidal harmonic constituents. »*).
+   - **Affirmation soutenue :** Vérifie la structure exacte d'une prédiction harmonique standard, le retard lunaire moyen d'environ `50 min/j`, la durée minimale de `30 jours` pour les cycles principaux et la nécessité d'**1 an** pour observer directement l'ensemble des 37 constituants.
+   - **Limites d'accès / vérification :** Document de vulgarisation technique sans référence spécifique aux côtes marocaines ni seuils de RMSE acceptables.
+
+4. **NOAA CO-OPS — *Tidal Analysis and Prediction* (`NOAA Special Publication NOS CO-OPS 3`)**
+   - **Organisme :** U.S. Department of Commerce / NOAA / National Ocean Service / CO-OPS (Silver Spring, MD).
+   - **URL directe :** `https://tidesandcurrents.noaa.gov/publications/Tidal_Analysis_and_Predictions.pdf`
+   - **Édition / Date :** Publication technique `NOS CO-OPS 3`, 378 pages numérotées (le texte extrait des pages liminaires du PDF ne mentionne pas explicitement le nom de l'auteur principal ni l'année d'édition en couverture ; des références internes citent des travaux jusqu'en 2004–2006).
+   - **Sections / Pages pertinentes consultées directement :**
+     - Sec. 1 & 2 (pp. 2, 11, 58–60) : distorsions non linéaires en petits fonds ($M_4, MS_4$).
+     - Sec. 2.2 (Fig. 2.18, pp. 41–42) : cycle nodal de `18.6 years` et facteurs nodaux.
+     - Sec. 2.1.3 (pp. 47–48) : formules d'âge d'inégalité et formules approchées des marnages ($2(M_2+S_2)$, $2(M_2-S_2)$ d'après Doodson & Warburg 1941, p. 95, et Zetler 1959).
+     - Sec. 3.1–3.3 (pp. 83–86, reproduisant Table 39 de Schureman 1958) : période exacte de $M_2$ (`12.4206 hours`), périodes synodiques ($M_2/S_2 = 14.765\text{ j}$ et `29.53 j`, $M_2/N_2 = 27.560\text{ j}$, $K_1/O_1 = 13.66\text{ j}$, $K_1/P_1 = 182.621\text{ j}$, $P_1/S_1 = 365.243\text{ j}$), règle de `369 days` de Schureman (Fourier) vs `365 days` en moindres carrés, et caveats sur le critère de Rayleigh (Munk & Hasselman 1964 ; Pugh 1987).
+     - Sec. 9.3.1 (p. 299) : interpolation cosinusoïdale entre extrema.
+     - Table A.2 (pp. 339–345) : `M2` = période `12.4206 h`, fréquence `1.9323 cpd`, vitesse angulaire `28.9841042°/h` ; `S2` = `12.0000 h`, `30.0000000°/h`.
+   - **Affirmation soutenue :** Vérifie rigoureusement la période et la vitesse angulaire de $M_2$, la nécessité d'environ 1 an (`365–369 j`) pour séparer les paires proches sans inférence, l'insuffisance de `29.53 j` pour $S_2/K_2$ et $K_1/P_1$, le rôle du cycle nodal 18,6 ans et la dépendance vives/mortes-eaux envers $M_2$ et $S_2$.
+   - **Limites d'accès / vérification :** Certaines équations encadrées ou symboles spéciaux de la page 47 (formule d'âge de phase $S_2^\circ - M_2^\circ$) n'ont pas été extraits intégralement par le décodeur texte Ghostscript ; ce manuel ne contient aucune constante ni seuil de validation spécifique au littoral marocain.
+
+5. **IAG / IUGG (Helmut Moritz) — *Geodetic Reference System 1980***
+   - **Organisme / Auteur :** International Union of Geodesy and Geophysics (IUGG, Résolution n° 7, XVIIe Assemblée générale, Canberra, décembre 1979) / International Association of Geodesy (IAG) / Helmut Moritz.
+   - **URL directe :** `https://ciencias.ulisboa.pt/sites/default/files/fcul/dep/dqb/doc/GRS80_Moritz.pdf`
+   - **Édition / Date :** Tiré à part d'après *The Geodesist's Handbook* (`Bulletin Géodésique`, Vol. 62, n° 3, 1988 corrigendum mentionné en p. 128).
+   - **Section / Pages pertinentes :** Sec. 4 *« Numerical Values »*, pp. 131–132 (*Derived Geometric Constants*).
+   - **Passage pertinent :** $R_1 = (2a+b)/3 = 6\,371\,008.7714\text{ m}$ (*mean radius*), $R_2 = 6\,371\,007.1810\text{ m}$ (*radius of sphere of same surface*), $R_3 = (a^2 b)^{1/3} = 6\,371\,000.7900\text{ m}$ (*radius of sphere of same volume*).
+   - **Affirmation soutenue :** Vérifie que `R = 6371 km` (`moroccanTideStations.ts:108`) correspond à l'arrondi kilométrique des rayons moyens sphériques standard IUGG/GRS80.
+   - **Limites d'accès / vérification :** Référentiel géodésique sphérique/ellipsoïdal ; ne valide ni la couverture à `250 km` ni l'écart entre distance sphérique et géodésique ellipsoïdale (négligeable ici).
+
+### 8.2 Sources vérifiées mais techniquement inexploitables en texte brut dans ce périmètre *(aucune affirmation soutenue)*
+
+- **`https://www.anp.org.ma/fr/port/dakhla/page/ConditionNautique` et `/casablanca/page/ConditionNautique` :** retournent un squelette HTML Angular client (`~3,1 Ko`, `<app-root></app-root>`, `fr/main.js?v=5`) sans données marégraphiques rendues côté serveur.
+- **`https://maree.shom.fr/harbor/DAKHLA` et `/CASABLANCA` :** retournent un squelette HTML SPA (`3 967 octets`) sans tables horaires ni constantes harmoniques accessibles en HTTP brut.
+- **`https://tidesandcurrents.noaa.gov/publications/SpecialPubNo98.pdf` (Paul Schureman) et `https://psmsl.org/train_and_info/training/reading/canadian_manual/chapter3.pdf` :** fichiers PDF numérisés sans couche texte OCR (`0` ligne extraite par `gs txtwrite`). Les références à Schureman (1958) présentes dans ce document proviennent exclusivement des citations et tables reproduites dans `NOAA Special Publication NOS CO-OPS 3`, qui a été lu directement.
+
+---
+
+## 9. Contraintes de non-modification et périmètre vérifié
+
+- **Périmètre fichier :** Seul `docs/MARINE_TIDE_RELIABILITY_AUDIT.md` a été créé/corrigé. Aucun fichier source (`src/`), de test (`tests/`), de migration SQLite ou de configuration (`package.json`, `metadata.json`) n'a été modifié.
+- **Verrous de production préservés :** `isCalibrationEnabled` demeure verrouillé à `false` dans `src/domain/hydrographicModels.ts:269`, `src/domain/tideValidationModels.ts:219` et `src/services/hydrographic/empiricalValidationService.ts:637` ; le statut empirique demeure `'NOT_VERIFIED'`.
+- **Tests applicatifs :** Aucune exécution de la suite de tests applicatifs n'est revendiquée dans le cadre de ce correctif documentaire.
