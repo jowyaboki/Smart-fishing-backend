@@ -1851,9 +1851,11 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
     expect(fishCols).toEqual(EXPECTED_FISH_SPECIES_COLUMNS);
 
     const expectedFishIndexes = [
+      'idx_tcn_candidate_lang_search_key',
       'idx_fish_species_scientific_name_nocase',
       'idx_fish_species_common_name_nocase',
       'idx_fish_species_moroccan_name_nocase',
+      'idx_fish_species_category_names',
     ];
     for (const indexName of expectedFishIndexes) {
       expect(
@@ -1982,9 +1984,11 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
     }
 
     for (const indexName of [
+      'idx_tcn_candidate_lang_search_key',
       'idx_fish_species_scientific_name_nocase',
       'idx_fish_species_common_name_nocase',
       'idx_fish_species_moroccan_name_nocase',
+      'idx_fish_species_category_names',
     ]) {
       expect(
         db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)
@@ -2001,9 +2005,11 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
       (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_sources').get() as { c: number }).c
     ).toBe(3);
     for (const indexName of [
+      'idx_tcn_candidate_lang_search_key',
       'idx_fish_species_scientific_name_nocase',
       'idx_fish_species_common_name_nocase',
       'idx_fish_species_moroccan_name_nocase',
+      'idx_fish_species_category_names',
     ]) {
       expect(
         db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)

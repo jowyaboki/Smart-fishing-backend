@@ -19,6 +19,8 @@ import { normalizeMultilingualName, normalizeScientificName } from '../src/servi
 import {
   LocalEncyclopediaSearchService,
   __compileSearchQueryForTesting,
+  buildFilteredFishSpeciesTokenQuery,
+  buildFilteredTaxonomyTokenQuery,
   buildHydratePublishedNamesBySpeciesIdsQuery,
   buildHydrateSpeciesByIdsQuery,
   buildIndexedFishSpeciesQuery,
@@ -653,6 +655,211 @@ describe('ENC-02-R1: Indexed SQL local search verification', () => {
 
     // Unpublished statuses remain completely hidden across the 150+ row catalog
     for (const secret of ['PendingFishToken', 'ApprovedFishToken', 'RejectedFishToken', 'DuplicateFishToken', 'WithdrawnFishToken']) {
+      expect(service.search({ q: secret }).count).toBe(0);
+    }
+  });
+});
+
+describe('ENC-02-R2: Secondary SQL scan audit, covering indexes, and large catalog guarantees', () => {
+  let db: DatabaseType;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    setDatabaseForTesting(db);
+    seedPublishedTaxonomyNames(db);
+
+    // Build a realistic large catalog: 2,000 published species, 6,000 published names,
+    // and 4,000 unpublished PENDING_REVIEW names (10,000 taxonomy_candidate_names total).
+    const insFs = db.prepare(
+      `INSERT INTO fish_species (
+        id, common_name, scientific_name, moroccan_name, category, preferred_bait,
+        optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh,
+        description, min_legal_size_cm
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insTc = db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, published_species_id,
+        published_at_utc, created_at_utc, updated_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insTcn = db.prepare(
+      `INSERT INTO taxonomy_candidate_names (
+        id, candidate_id, name_type, language_tag, script, raw_name, normalized_name,
+        search_key, translit_key, provenance_origin, created_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const descPadding = 'Published catalog record for ENC-02-R2 covering-index scan audit and determinism verification.';
+
+    db.transaction(() => {
+      for (let i = 0; i < 2000; i++) {
+        const id = `bulk-sp-${i}`;
+        const category = i % 3 === 0 ? 'rock' : i % 3 === 1 ? 'beach' : 'pelagic';
+        insFs.run(
+          id,
+          `Bulk Reef Fish ${i}`,
+          `Bulkgenus${i} epitheton${i}`,
+          `Bulklocal${i}`,
+          category,
+          '["Sardine"]',
+          'Rising',
+          15,
+          22,
+          25,
+          descPadding,
+          20
+        );
+        insTc.run(`bulk-tc-pub-${i}`, 'PUBLISHED', `Bulkgenus${i} epitheton${i}`, `bulkgenus${i} epitheton${i}`, id, TS, TS, TS);
+        insTcn.run(`bulk-tcn-1-${i}`, `bulk-tc-pub-${i}`, 'VERNACULAR', 'ary-Latn', 'LATN', `Bulklocal${i}`, `bulklocal${i}`, `bulklocal${i}`, `bulklukal${i}`, 'EDITORIAL_CURATED', TS);
+        insTcn.run(`bulk-tcn-2-${i}`, `bulk-tc-pub-${i}`, 'VERNACULAR', 'fr', 'LATN', `Poisson Atlantique ${i}`, `poisson atlantique ${i}`, `poisson atlantique ${i}`, null, 'EDITORIAL_CURATED', TS);
+        insTcn.run(`bulk-tcn-3-${i}`, `bulk-tc-pub-${i}`, 'VERNACULAR', 'ar', 'ARAB', `سمكة البحر ${i}`, `سمكة البحر ${i}`, `سمكه البحر ${i}`, null, 'EDITORIAL_CURATED', TS);
+      }
+
+      for (let i = 0; i < 4000; i++) {
+        insTc.run(`bulk-tc-pend-${i}`, 'PENDING_REVIEW', `Hiddenus secret${i}`, `hiddenus secret${i}`, null, null, TS, TS);
+        insTcn.run(`bulk-tcn-pend-${i}`, `bulk-tc-pend-${i}`, 'VERNACULAR', 'ary-Latn', 'LATN', `HiddenBulkToken${i}`, `hiddenbulktoken${i}`, `hiddenbulktoken${i}`, `hiddenbulktoken${i}`, 'EXTERNAL_SOURCE', TS);
+      }
+    })();
+
+    db.exec('ANALYZE');
+  });
+
+  afterEach(() => {
+    closeDatabase();
+  });
+
+  it('uses covering indexes in secondary taxonomy and category-scoped fish_species queries', () => {
+    // 1. Secondary taxonomy token query with lang='all' uses published index + covering index
+    const tcnAll = buildFilteredTaxonomyTokenQuery(__compileSearchQueryForTesting({ q: 'seabass' }), ['sea-bass']);
+    expect(tcnAll).not.toBeNull();
+    const tcnAllPlan = explainDetails(db, tcnAll!.sql, tcnAll!.params).join('\n');
+    expect(tcnAllPlan).toContain('uq_taxonomy_candidates_active_published_species');
+    expect(tcnAllPlan).toContain('COVERING INDEX idx_tcn_candidate_lang_search_key');
+    expect(tcnAllPlan).not.toMatch(/\bSCAN (?:tcn|taxonomy_candidate_names)\b/);
+
+    // 2. Secondary taxonomy token query with lang='ar' constrains language_tag inside the covering index
+    const tcnAr = buildFilteredTaxonomyTokenQuery(__compileSearchQueryForTesting({ q: 'قاروص', lang: 'ar' }), []);
+    expect(tcnAr).not.toBeNull();
+    const tcnArPlan = explainDetails(db, tcnAr!.sql, tcnAr!.params).join('\n');
+    expect(tcnArPlan).toContain('uq_taxonomy_candidates_active_published_species');
+    expect(tcnArPlan).toContain('COVERING INDEX idx_tcn_candidate_lang_search_key (candidate_id=? AND language_tag=?)');
+
+    // 3. Secondary taxonomy token query with lang='fr' AND category='rock' is 100% covering across all 3 tables
+    const tcnFrRock = buildFilteredTaxonomyTokenQuery(
+      __compileSearchQueryForTesting({ q: 'atlantique 1422', lang: 'fr', category: 'rock' }),
+      []
+    );
+    expect(tcnFrRock).not.toBeNull();
+    const tcnFrRockPlan = explainDetails(db, tcnFrRock!.sql, tcnFrRock!.params).join('\n');
+    expect(tcnFrRockPlan).toContain('COVERING INDEX idx_tcn_candidate_lang_search_key (candidate_id=? AND language_tag=?)');
+    expect(tcnFrRockPlan).toContain('COVERING INDEX idx_fish_species_category_names (category=? AND id=?)');
+
+    // 4. Secondary fish_species token query with category uses covering index seek (category=?)
+    const fsRock = buildFilteredFishSpeciesTokenQuery(
+      __compileSearchQueryForTesting({ q: 'corvina', category: 'beach' }),
+      []
+    );
+    expect(fsRock).not.toBeNull();
+    const fsRockPlan = explainDetails(db, fsRock!.sql, fsRock!.params).join('\n');
+    expect(fsRockPlan).toContain('COVERING INDEX idx_fish_species_category_names (category=?)');
+    expect(fsRockPlan).not.toMatch(/\bSCAN fish_species\b/);
+
+    // 5. Phase 1 pruning reduces redundant UNION branches on Latin transliteration queries
+    const loubinaPhase1 = buildIndexedFishSpeciesQuery(__compileSearchQueryForTesting({ q: 'loubina' }));
+    expect(loubinaPhase1).not.toBeNull();
+    const unionCount = (loubinaPhase1!.sql.match(/\bUNION\b/g) ?? []).length;
+    expect(unionCount).toBeLessThanOrEqual(15);
+  });
+
+  it('prevents mid-word false-positive SQL candidate hydrations via word-boundary predicates', () => {
+    const hydratedCounts: number[] = [];
+    const originalPrepare = db.prepare.bind(db);
+
+    const spyingDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const stmt = originalPrepare(sql);
+            return new Proxy(stmt, {
+              get(sTarget, sProp) {
+                if (sProp === 'all') {
+                  return (...args: unknown[]) => {
+                    const rows = sTarget.all(...args) as unknown[];
+                    if (sql.includes('SELECT * FROM fish_species WHERE id IN')) {
+                      hydratedCounts.push(rows.length);
+                    }
+                    return rows;
+                  };
+                }
+                const value = Reflect.get(sTarget, sProp, sTarget);
+                return typeof value === 'function' ? value.bind(sTarget) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as DatabaseType;
+
+    const service = new LocalEncyclopediaSearchService(spyingDb);
+
+    // Mid-word substrings ("ass" in "Seabass", "ina" in "Loubina"/"Corvina", "tlantique" in "Atlantique")
+    // MUST be rejected inside SQLite with zero hydrated fish_species rows.
+    for (const midWord of ['ass', 'ina', 'tlantique', 'HiddenBulkToken42']) {
+      hydratedCounts.length = 0;
+      const res = service.search({ q: midWord });
+      expect(res.count).toBe(0);
+      expect(res.results).toEqual([]);
+      expect(hydratedCounts).toEqual([]);
+    }
+  });
+
+  it('preserves exact, partial, alias, Arabic, Darija, deterministic ranking, and unpublished isolation at 10k-name scale', () => {
+    const service = new LocalEncyclopediaSearchService(db);
+
+    // Alias & token-partial matches across 2,000+ species
+    expect(service.search({ q: 'loup de mer' }).results[0].species.id).toBe('sea-bass');
+    expect(service.search({ q: 'corvina' }).results[0].species.id).toBe('meagre');
+    expect(service.search({ q: 'seabass' }).results[0].species.id).toBe('sea-bass');
+    expect(service.search({ q: 'haddad' }).results[0].species.id).toBe('two-banded-bream');
+
+    // Multi-word non-prefix French & Arabic tokens inside published taxonomy_candidate_names
+    const frRes = service.search({ q: 'atlantique 1422', lang: 'fr', category: 'rock' });
+    expect(frRes.count).toBe(1);
+    expect(frRes.results[0].species.id).toBe('bulk-sp-1422');
+
+    const arArticleLess = service.search({ q: 'سمكة بحر 1422', lang: 'ar' });
+    expect(arArticleLess.count).toBe(1);
+    expect(arArticleLess.results[0].species.id).toBe('bulk-sp-1422');
+
+    const arWithAl = service.search({ q: 'قاروص', lang: 'ar' });
+    expect(arWithAl.results[0].species.id).toBe('sea-bass');
+
+    // Exact / scientific / synonym / translit / open nomenclature
+    expect(service.search({ q: 'Dicentrarchus labrax (Linnaeus, 1758)', lang: 'la-x-taxon' }).results[0].match.kind).toBe('EXACT_SCIENTIFIC');
+    expect(service.search({ q: 'Morone labrax' }).results[0].match.kind).toBe('EXACT_SYNONYM');
+    expect(service.search({ q: 'lubina' }).results[0].match.kind).toBe('TRANSLITERATION');
+
+    const sar = service.search({ q: 'Sar' });
+    expect(sar.ambiguous).toBe(true);
+    expect(sar.results.map((r) => r.species.id)).toEqual([
+      'two-banded-bream',
+      'white-seabream',
+      'atlantic-bonito',
+    ]);
+
+    // Zero leakage from 4,000 unpublished PENDING_REVIEW candidates and all 5 blocked statuses
+    for (const secret of [
+      'PendingFishToken',
+      'ApprovedFishToken',
+      'RejectedFishToken',
+      'DuplicateFishToken',
+      'WithdrawnFishToken',
+      'HiddenBulkToken0',
+      'HiddenBulkToken3999',
+    ]) {
       expect(service.search({ q: secret }).count).toBe(0);
     }
   });

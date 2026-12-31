@@ -1745,6 +1745,9 @@ function createEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
     CREATE INDEX IF NOT EXISTS idx_tcn_source_record
       ON taxonomy_candidate_names(source_record_id);
 
+    CREATE INDEX IF NOT EXISTS idx_tcn_candidate_lang_search_key
+      ON taxonomy_candidate_names(candidate_id, language_tag, search_key);
+
     CREATE INDEX IF NOT EXISTS idx_fish_species_scientific_name_nocase
       ON fish_species(scientific_name COLLATE NOCASE);
 
@@ -1754,6 +1757,9 @@ function createEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
     CREATE INDEX IF NOT EXISTS idx_fish_species_moroccan_name_nocase
       ON fish_species(moroccan_name COLLATE NOCASE)
       WHERE moroccan_name IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_fish_species_category_names
+      ON fish_species(category, id, scientific_name, common_name, moroccan_name);
 
     CREATE TABLE IF NOT EXISTS taxonomy_review_events (
       id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
@@ -2059,10 +2065,12 @@ function rollbackEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
     DROP INDEX IF EXISTS idx_tre_candidate_created;
     DROP TABLE IF EXISTS taxonomy_review_events;
 
+    DROP INDEX IF EXISTS idx_fish_species_category_names;
     DROP INDEX IF EXISTS idx_fish_species_moroccan_name_nocase;
     DROP INDEX IF EXISTS idx_fish_species_common_name_nocase;
     DROP INDEX IF EXISTS idx_fish_species_scientific_name_nocase;
 
+    DROP INDEX IF EXISTS idx_tcn_candidate_lang_search_key;
     DROP INDEX IF EXISTS idx_tcn_source_record;
     DROP INDEX IF EXISTS idx_tcn_normalized_name;
     DROP INDEX IF EXISTS idx_tcn_translit_key;

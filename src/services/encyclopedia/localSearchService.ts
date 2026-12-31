@@ -476,7 +476,19 @@ function buildLatinTranslitPrefixProbes(rawQuery: string, searchKey: string, tra
     vowelSwap(translitKey, 'a', 'e');
   }
 
-  return probes;
+  // Prune redundant longer probes already covered by a shorter prefix of length >= 4
+  const pruned: string[] = [];
+  for (const probe of probes) {
+    const isSubsumed =
+      probe !== rawQuery.toLowerCase().trim() &&
+      probe !== searchKey &&
+      probes.some((other) => other.length >= 4 && other !== probe && probe.startsWith(other));
+    if (!isSubsumed) {
+      pruned.push(probe);
+    }
+  }
+
+  return pruned;
 }
 
 function buildTranslitExactProbes(translitKey: string): string[] {
@@ -737,10 +749,24 @@ export function buildIndexedFishSpeciesQuery(compiled: CompiledSearchQuery): Par
   };
 }
 
+function sqlWordBoundaryNormalizedExpr(column: string): string {
+  // Normalizes common catalog punctuation separators into spaces so "(' ' || expr) LIKE '% tok%'"
+  // enforces strict word-start matching inside SQLite without hydrating mid-word false positives.
+  return `(' ' || replace(replace(replace(replace(replace(replace(replace(${column}, '(', ' '), ')', ' '), '/', ' '), '-', ' '), '_', ' '), ',', ' '), '.', ' '))`;
+}
+
 /**
- * Secondary SQL-filtered query for non-prefix token/alias matches inside legacy fish_species
+ * Secondary SQL-filtered query for non-prefix word-start/alias matches inside legacy fish_species
  * text columns (e.g. "Loubina (Loup de mer)", "Meagre / Corvina", "European Seabass").
- * Filtering happens strictly inside SQLite before any row enters memory.
+ *
+ * Cost transparency (ENC-02-R2):
+ * Because SQLite B-tree indexes cannot accelerate non-leading word matches without FTS5 or an
+ * inverted token table:
+ * - When `category` is provided, SQLite seeks directly via the covering index
+ *   `idx_fish_species_category_names (category=?)` without reading main table heap pages.
+ * - When `category` is omitted, SQLite may perform a residual `SCAN fish_species` (or covering
+ *   index scan when row widths favor it) strictly inside SQLite before returning matched IDs.
+ * Word-boundary predicates prevent mid-word false-positive hydrations before entering JS.
  */
 export function buildFilteredFishSpeciesTokenQuery(
   compiled: CompiledSearchQuery,
@@ -765,18 +791,24 @@ export function buildFilteredFishSpeciesTokenQuery(
   const params: unknown[] = [];
 
   for (const col of columns) {
+    const wordExpr = sqlWordBoundaryNormalizedExpr(col);
     const tokenConds = tokens.map((tok) => {
-      const variants =
-        col === 'moroccan_name' && queryNorm.script !== 'ARAB' && tok.length >= 4
-          ? buildLatinTranslitPrefixProbes(tok, tok, toTranslitKey(tok)).slice(0, 8)
-          : [tok];
+      const variants: string[] = [];
+      if (col === 'moroccan_name' && queryNorm.script !== 'ARAB' && tok.length >= 4) {
+        variants.push(...buildLatinTranslitPrefixProbes(tok, tok, toTranslitKey(tok)).slice(0, 8));
+      } else if (col === 'moroccan_name' && queryNorm.script === 'ARAB' && !tok.startsWith('\u0627\u0644')) {
+        variants.push(tok, `\u0627\u0644${tok}`);
+      } else {
+        variants.push(tok);
+      }
+
       if (variants.length === 1) {
-        params.push(`%${escapeLikePattern(variants[0])}%`);
-        return `${col} LIKE ? ESCAPE '\\'`;
+        params.push(`% ${escapeLikePattern(variants[0])}%`);
+        return `${wordExpr} LIKE ? ESCAPE '\\'`;
       }
       const orParts = variants.map((v) => {
-        params.push(`%${escapeLikePattern(v)}%`);
-        return `${col} LIKE ? ESCAPE '\\'`;
+        params.push(`% ${escapeLikePattern(v)}%`);
+        return `${wordExpr} LIKE ? ESCAPE '\\'`;
       });
       return `(${orParts.join(' OR ')})`;
     });
@@ -784,7 +816,7 @@ export function buildFilteredFishSpeciesTokenQuery(
     colClauses.push(`(${nullGuard}${tokenConds.join(' AND ')})`);
   }
 
-  // Handle single-word translit query matching an alias inside moroccan_name (e.g. "kourbina" in "Sar (Courbine)")
+  // Handle single-word translit query matching a word inside moroccan_name (e.g. "kourbine" in "Sar (Courbine)")
   if (
     (lang === 'all' || lang === 'ary-Latn' || lang === 'fr') &&
     queryNorm.script !== 'ARAB' &&
@@ -792,18 +824,21 @@ export function buildFilteredFishSpeciesTokenQuery(
     queryTranslit.length >= 4 &&
     queryTranslit !== tokens[0]
   ) {
+    const moroccanExpr = sqlWordBoundaryNormalizedExpr('moroccan_name');
     const extraVariants = buildLatinTranslitPrefixProbes(queryTranslit, queryTranslit, queryTranslit).slice(0, 4);
     for (const v of extraVariants) {
-      params.push(`%${escapeLikePattern(v)}%`);
-      colClauses.push(`(moroccan_name IS NOT NULL AND moroccan_name LIKE ? ESCAPE '\\')`);
+      params.push(`% ${escapeLikePattern(v)}%`);
+      colClauses.push(`(moroccan_name IS NOT NULL AND ${moroccanExpr} LIKE ? ESCAPE '\\')`);
     }
   }
 
-  const whereParts: string[] = [`(${colClauses.join(' OR ')})`];
+  const whereParts: string[] = [];
   if (category) {
+    // Keep category equality first so SQLite seeks directly into idx_fish_species_category_names
     whereParts.push('category = ?');
-    params.push(category);
+    params.unshift(category);
   }
+  whereParts.push(`(${colClauses.join(' OR ')})`);
   if (excludeSpeciesIds.length > 0 && excludeSpeciesIds.length <= SQL_NOT_IN_MAX) {
     const placeholders = excludeSpeciesIds.map(() => '?').join(', ');
     whereParts.push(`id NOT IN (${placeholders})`);
@@ -817,9 +852,16 @@ export function buildFilteredFishSpeciesTokenQuery(
 }
 
 /**
- * Secondary SQL-filtered query for non-prefix token matches inside published taxonomy_candidate_names
- * (e.g. searching "قاروص" against "القاروص الاوروبي" or "seabass" against a multi-word vernacular name).
- * Filtering happens strictly inside SQLite with PUBLISHED visibility enforced.
+ * Secondary SQL-filtered query for non-prefix word-start matches inside published
+ * taxonomy_candidate_names (e.g. searching "قاروص" against "القاروص الاوروبي" or "seabass"
+ * against a multi-word vernacular name).
+ *
+ * Cost transparency (ENC-02-R2):
+ * Driven strictly from `uq_taxonomy_candidates_active_published_species` (so PENDING_REVIEW,
+ * APPROVED, REJECTED, DUPLICATE, and WITHDRAWN candidates are NEVER touched or scanned), joined
+ * to `fish_species` by primary key, and evaluated exclusively via the covering index
+ * `idx_tcn_candidate_lang_search_key` (scoped by `language_tag = ?` when `lang !== 'all'`).
+ * Word-boundary predicates prevent mid-word false-positive hydrations.
  */
 export function buildFilteredTaxonomyTokenQuery(
   compiled: CompiledSearchQuery,
@@ -836,8 +878,12 @@ export function buildFilteredTaxonomyTokenQuery(
 
   const params: unknown[] = [];
   const tokenConds = baseTokens.map((tok) => {
-    params.push(`%${escapeLikePattern(tok)}%`);
-    return `tcn.search_key LIKE ? ESCAPE '\\'`;
+    if (queryNorm.script === 'ARAB' && !tok.startsWith('\u0627\u0644')) {
+      params.push(`% ${escapeLikePattern(tok)}%`, `% \u0627\u0644${escapeLikePattern(tok)}%`);
+      return `((' ' || tcn.search_key) LIKE ? ESCAPE '\\' OR (' ' || tcn.search_key) LIKE ? ESCAPE '\\')`;
+    }
+    params.push(`% ${escapeLikePattern(tok)}%`);
+    return `(' ' || tcn.search_key) LIKE ? ESCAPE '\\'`;
   });
 
   const filters: string[] = [
@@ -861,9 +907,9 @@ export function buildFilteredTaxonomyTokenQuery(
 
   return {
     sql: `SELECT DISTINCT tc.published_species_id AS species_id
-          FROM taxonomy_candidate_names tcn
-          INNER JOIN taxonomy_candidates tc ON tc.id = tcn.candidate_id
+          FROM taxonomy_candidates tc
           INNER JOIN fish_species fs ON fs.id = tc.published_species_id
+          INNER JOIN taxonomy_candidate_names tcn ON tcn.candidate_id = tc.id
           WHERE ${filters.join(' AND ')}`,
     params,
   };
@@ -929,10 +975,15 @@ function hydratePublishedNamesBySpeciesIds(
 }
 
 /**
- * Deterministic, FTS5-free indexed SQL multilingual search over officially published species only.
- * Phase 1 uses B-tree indexes on taxonomy_candidate_names and fish_species.
- * Phase 2 executes SQL-filtered token/alias lookups strictly inside SQLite for non-prefix matches.
- * Phase 3 hydrates ONLY matched species rows by primary key.
+ * Deterministic, FTS5-free local multilingual search over officially published species only.
+ * - Phase 1 (`indexed_sql` primary path): B-tree index seeks on taxonomy_candidate_names
+ *   (`idx_tcn_normalized_name`, `idx_tcn_search_key`, `idx_tcn_translit_key`) and fish_species
+ *   (`idx_fish_species_*_nocase`).
+ * - Phase 2 (residual non-prefix word-start fallback without FTS5): covering-index scans scoped to
+ *   `category` / `language_tag` and strictly `PUBLISHED` candidates (`idx_fish_species_category_names`
+ *   and `uq_taxonomy_candidates_active_published_species` + `idx_tcn_candidate_lang_search_key`)
+ *   with SQL word-boundary predicates that prevent mid-word false-positive hydrations.
+ * - Phase 3: primary-key / unique-index hydration of matched candidate species rows only.
  * Never persists raw user queries and never exposes unpublished taxonomy candidates.
  */
 export class LocalEncyclopediaSearchService {
