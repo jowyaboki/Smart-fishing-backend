@@ -185,14 +185,14 @@ export const fishingProfileSchema = z
     commonName: safeText(2, 120, 'commonName'),
     moroccanName: safeText(1, 120, 'moroccanName').optional(),
     category: z.enum(['rock', 'beach', 'pelagic', 'deep_sea']),
-    preferredBait: z.array(safeText(1, 60, 'preferredBait')).min(1).max(12),
+    preferredBait: z.array(safeText(1, 80, 'preferredBait')).min(1).max(20),
     optimalTide: z.enum(['Rising', 'High', 'Falling', 'Low']),
-    optimalWaterTempMin: z.number().finite().min(0).max(40),
-    optimalWaterTempMax: z.number().finite().min(0).max(40),
-    optimalWindMaxKmh: z.number().finite().min(0).max(120),
-    description: safeText(10, 2000, 'description'),
-    minLegalSizeCm: z.number().finite().min(1).max(500).optional(),
-    minLegalSizeReference: safeText(3, 500, 'minLegalSizeReference').optional(),
+    optimalWaterTempMin: z.number().finite().min(-2).max(40),
+    optimalWaterTempMax: z.number().finite().min(-2).max(40),
+    optimalWindMaxKmh: z.number().finite().min(0).max(200),
+    description: safeText(20, 2000, 'description'),
+    minLegalSizeCm: z.number().finite().positive().max(500).optional(),
+    minLegalSizeReference: safeText(5, 300, 'minLegalSizeReference').optional(),
   })
   .strict()
   .superRefine((profile, ctx) => {
@@ -205,7 +205,7 @@ export const fishingProfileSchema = z
     }
     if (
       profile.minLegalSizeCm !== undefined &&
-      (!profile.minLegalSizeReference || profile.minLegalSizeReference.trim().length < 3)
+      (!profile.minLegalSizeReference || profile.minLegalSizeReference.trim().length < 5)
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

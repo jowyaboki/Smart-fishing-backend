@@ -715,4 +715,153 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
       ).toThrow();
     });
   });
+
+  describe('4. ENC-04-R1 — Contraintes exactes fishingProfileSchema (§8.3.8) et scénario de republication après retrait', () => {
+    async function seedApprovedCandidate(scientificName: string) {
+      const c = seedPendingCandidate(repo, { scientificName });
+      const res = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1 });
+      expect(res.status).toBe(200);
+      return c;
+    }
+
+    it('accepte les bornes exactes de la section 8.3.8 (temp -2, vent 200, 20 appâts, appât 80 car., minLegalSizeCm > 0)', async () => {
+      const c1 = await seedApprovedCandidate('Atherina boyeri');
+      const baits20 = Array.from({ length: 20 }, (_, i) =>
+        i === 0 ? 'a'.repeat(80) : `Appat ${i + 1}`
+      );
+      const res = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: 'boundary-valid-profile',
+          fishingProfile: {
+            ...VALID_PROFILE,
+            preferredBait: baits20,
+            optimalWaterTempMin: -2,
+            optimalWaterTempMax: 40,
+            optimalWindMaxKmh: 200,
+            description: 'D'.repeat(20),
+            minLegalSizeCm: 0.5,
+            minLegalSizeReference: 'Ref05',
+          },
+          editorialConfirmation: true,
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.species.optimalWaterTempMin).toBe(-2);
+      expect(res.body.species.optimalWindMaxKmh).toBe(200);
+      expect(res.body.species.preferredBait).toHaveLength(20);
+      expect(res.body.species.preferredBait[0]).toHaveLength(80);
+      expect(res.body.species.minLegalSizeCm).toBe(0.5);
+    });
+
+    it('rejette toutes les valeurs hors bornes et clés inconnues sur fishingProfile (§8.3.8)', async () => {
+      const c = await seedApprovedCandidate('Mullus surmuletus');
+      const publish = (fishingProfile: Record<string, unknown>) =>
+        request(app)
+          .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({
+            expectedVersion: 2,
+            speciesId: 'boundary-invalid-profile',
+            fishingProfile,
+            editorialConfirmation: true,
+          });
+
+      // 21 appâts
+      expect((await publish({ ...VALID_PROFILE, preferredBait: Array(21).fill('Crevette') })).status).toBe(400);
+      // appât de 81 caractères
+      expect((await publish({ ...VALID_PROFILE, preferredBait: ['x'.repeat(81)] })).status).toBe(400);
+      // température < -2
+      expect((await publish({ ...VALID_PROFILE, optimalWaterTempMin: -2.1 })).status).toBe(400);
+      // vent > 200
+      expect((await publish({ ...VALID_PROFILE, optimalWindMaxKmh: 200.1 })).status).toBe(400);
+      // description de 19 caractères
+      expect((await publish({ ...VALID_PROFILE, description: 'a'.repeat(19) })).status).toBe(400);
+      // référence légale de 4 caractères
+      expect((await publish({ ...VALID_PROFILE, minLegalSizeReference: 'Ref4' })).status).toBe(400);
+      // référence légale de 301 caractères
+      expect((await publish({ ...VALID_PROFILE, minLegalSizeReference: 'r'.repeat(301) })).status).toBe(400);
+      // minLegalSizeCm <= 0
+      expect((await publish({ ...VALID_PROFILE, minLegalSizeCm: 0 })).status).toBe(400);
+      // minLegalSizeCm sans référence légale
+      const { minLegalSizeReference: _omit, ...withoutLegalRef } = VALID_PROFILE;
+      expect((await publish(withoutLegalRef)).status).toBe(400);
+      // température min > max
+      expect(
+        (await publish({ ...VALID_PROFILE, optimalWaterTempMin: 18, optimalWaterTempMax: 17 })).status
+      ).toBe(400);
+      // propriété inconnue dans fishingProfile (.strict())
+      expect((await publish({ ...VALID_PROFILE, unexpectedKey: 'forbidden' })).status).toBe(400);
+    });
+
+    it('reproduit la réserve : un candidat retiré puis rouvert et approuvé peut actuellement publier une seconde ligne fish_species sous un autre speciesId', async () => {
+      const c = await seedApprovedCandidate('Lithognathus mormyrus');
+
+      // 1. Première publication sous speciesId A
+      const pubA = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: 'repub-species-a',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+        });
+      expect(pubA.status).toBe(201);
+
+      // 2. Retrait PUBLISHED -> WITHDRAWN
+      const withdraw = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/withdraw`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 3,
+          reasonCode: 'EDITORIAL_CORRECTION',
+          note: 'Retrait pour reproduction du scénario de republication.',
+        });
+      expect(withdraw.status).toBe(200);
+      expect(withdraw.body.candidate.publishedSpeciesId).toBe('repub-species-a');
+
+      // 3. Réouverture WITHDRAWN -> PENDING_REVIEW
+      const reopen = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 4,
+          reasonCode: 'CORRECTION',
+          note: 'Réouverture post-retrait pour reproduction.',
+        });
+      expect(reopen.status).toBe(200);
+      expect(reopen.body.candidate.publishedSpeciesId).toBe('repub-species-a');
+
+      // 4. Approbation PENDING_REVIEW -> APPROVED
+      const reapprove = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 5 });
+      expect(reapprove.status).toBe(200);
+      expect(reapprove.body.candidate.publishedSpeciesId).toBe('repub-species-a');
+
+      // 5. Seconde publication sous speciesId B (comportement actuel : autorisé sans blocage)
+      const pubB = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 6,
+          speciesId: 'repub-species-b',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+        });
+      expect(pubB.status).toBe(201);
+      expect(pubB.body.candidate.publishedSpeciesId).toBe('repub-species-b');
+
+      // Les deux lignes fish_species coexistent avec le même scientific_name
+      expect(repo.speciesExistsById('repub-species-a')).toBe(true);
+      expect(repo.speciesExistsById('repub-species-b')).toBe(true);
+    });
+  });
 });
