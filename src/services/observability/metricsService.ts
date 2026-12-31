@@ -60,6 +60,23 @@ export interface DatabaseMetricsSnapshot {
   ready: boolean;
 }
 
+export interface TaxonomyDiscoveryMetricsSnapshot {
+  totalSearches: number;
+  partialFailures: number;
+  unavailable: number;
+  latencyMs: LatencyBuckets;
+}
+
+export interface TaxonomyMetricsSnapshot {
+  cache: CacheMetricsSnapshot;
+  discovery: TaxonomyDiscoveryMetricsSnapshot;
+}
+
+export interface PassiveWormsMetricsReader {
+  getCircuitMetrics: () => CircuitBreakerMetricsSnapshot;
+  getCacheMetrics: () => CacheMetricsSnapshot;
+}
+
 export interface MetricsSnapshot {
   status: 'ok';
   uptimeSeconds: number;
@@ -68,10 +85,28 @@ export interface MetricsSnapshot {
   circuitBreakers: {
     'open-meteo': CircuitBreakerMetricsSnapshot;
     gemini: CircuitBreakerMetricsSnapshot;
+    worms: CircuitBreakerMetricsSnapshot;
   };
+  taxonomy: TaxonomyMetricsSnapshot;
   database: DatabaseMetricsSnapshot;
   timestamp: string;
 }
+
+const DEFAULT_CLOSED_BREAKER: CircuitBreakerMetricsSnapshot = {
+  state: 'CLOSED',
+  totalCalls: 0,
+  totalSuccesses: 0,
+  totalFailures: 0,
+  totalRejections: 0,
+  consecutiveFailures: 0,
+};
+
+const EMPTY_CACHE_METRICS: CacheMetricsSnapshot = {
+  hits: 0,
+  misses: 0,
+  size: 0,
+  evictions: 0,
+};
 
 function safeIncrement(current: number): number {
   if (current >= Number.MAX_SAFE_INTEGER) {
@@ -152,6 +187,47 @@ export class MetricsService {
     gte1000: 0,
   };
 
+  private taxonomyDiscoveryTotal = 0;
+  private taxonomyDiscoveryPartialFailures = 0;
+  private taxonomyDiscoveryUnavailable = 0;
+  private taxonomyDiscoveryLatencyBuckets: LatencyBuckets = {
+    lt10: 0,
+    lt50: 0,
+    lt100: 0,
+    lt500: 0,
+    lt1000: 0,
+    gte1000: 0,
+  };
+
+  private wormsMetricsReader: PassiveWormsMetricsReader | null = null;
+
+  /**
+   * Registers a passive, side-effect-free reader for WoRMS circuit breaker and cache metrics.
+   * Never triggers outbound network calls or circuit breaker state transitions.
+   */
+  public setWormsMetricsReader(reader: PassiveWormsMetricsReader | null): void {
+    this.wormsMetricsReader = reader;
+  }
+
+  /**
+   * Records a completed taxonomy discovery operation using bounded counters and buckets only.
+   * Never stores queries, user IDs, tokens, cache keys, or raw provider payloads.
+   */
+  public recordTaxonomyDiscovery(params: {
+    durationMs: number;
+    partialFailure?: boolean;
+    unavailable?: boolean;
+  }): void {
+    this.taxonomyDiscoveryTotal = safeIncrement(this.taxonomyDiscoveryTotal);
+    if (params.partialFailure) {
+      this.taxonomyDiscoveryPartialFailures = safeIncrement(this.taxonomyDiscoveryPartialFailures);
+    }
+    if (params.unavailable) {
+      this.taxonomyDiscoveryUnavailable = safeIncrement(this.taxonomyDiscoveryUnavailable);
+    }
+    assignLatencyBucket(params.durationMs, this.taxonomyDiscoveryLatencyBuckets);
+  }
+
   /**
    * Records a completed HTTP response once.
    * Method is strictly normalized against a fixed whitelist.
@@ -186,6 +262,12 @@ export class MetricsService {
     const marineCache = MarineService.getCacheMetrics();
     const openMeteoBreaker = MarineService.getPassiveForecastCircuitMetrics();
     const geminiBreaker = getPassiveGeminiCircuitMetrics();
+    const wormsBreaker = this.wormsMetricsReader
+      ? this.wormsMetricsReader.getCircuitMetrics()
+      : DEFAULT_CLOSED_BREAKER;
+    const wormsCache = this.wormsMetricsReader
+      ? this.wormsMetricsReader.getCacheMetrics()
+      : EMPTY_CACHE_METRICS;
     const dbReadiness = checkDatabaseReadiness();
 
     return {
@@ -220,6 +302,28 @@ export class MetricsService {
           totalRejections: geminiBreaker.totalRejections,
           consecutiveFailures: geminiBreaker.consecutiveFailures,
         },
+        worms: {
+          state: wormsBreaker.state,
+          totalCalls: wormsBreaker.totalCalls,
+          totalSuccesses: wormsBreaker.totalSuccesses,
+          totalFailures: wormsBreaker.totalFailures,
+          totalRejections: wormsBreaker.totalRejections,
+          consecutiveFailures: wormsBreaker.consecutiveFailures,
+        },
+      },
+      taxonomy: {
+        cache: {
+          hits: wormsCache.hits,
+          misses: wormsCache.misses,
+          size: wormsCache.size,
+          evictions: wormsCache.evictions,
+        },
+        discovery: {
+          totalSearches: this.taxonomyDiscoveryTotal,
+          partialFailures: this.taxonomyDiscoveryPartialFailures,
+          unavailable: this.taxonomyDiscoveryUnavailable,
+          latencyMs: { ...this.taxonomyDiscoveryLatencyBuckets },
+        },
       },
       database: {
         ready: dbReadiness.isReady,
@@ -229,7 +333,7 @@ export class MetricsService {
   }
 
   /**
-   * Resets all HTTP counters to zero.
+   * Resets all HTTP and taxonomy discovery counters to zero.
    * Primarily used for deterministic testing isolation.
    */
   public reset(): void {
@@ -252,6 +356,17 @@ export class MetricsService {
       OTHER: 0,
     };
     this.latencyBuckets = {
+      lt10: 0,
+      lt50: 0,
+      lt100: 0,
+      lt500: 0,
+      lt1000: 0,
+      gte1000: 0,
+    };
+    this.taxonomyDiscoveryTotal = 0;
+    this.taxonomyDiscoveryPartialFailures = 0;
+    this.taxonomyDiscoveryUnavailable = 0;
+    this.taxonomyDiscoveryLatencyBuckets = {
       lt10: 0,
       lt50: 0,
       lt100: 0,

@@ -440,6 +440,13 @@ export interface WormsCircuitMetrics {
   totalRejections: number;
 }
 
+export interface WormsCacheMetrics {
+  hits: number;
+  misses: number;
+  size: number;
+  evictions: number;
+}
+
 class WormsCircuitBreaker {
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
@@ -862,6 +869,9 @@ export class WormsProvider implements TaxonomyProvider {
   private readonly fetchVernaculars: boolean;
 
   private readonly l1Cache = new Map<string, L1CacheEntry>();
+  private l1CacheHits = 0;
+  private l1CacheMisses = 0;
+  private l1CacheEvictions = 0;
   private readonly inFlight = new Map<string, Promise<ProviderTaxonObservation[]>>();
   private readonly circuitBreaker: WormsCircuitBreaker;
   private readonly gate: AsyncConcurrencyGate;
@@ -895,6 +905,15 @@ export class WormsProvider implements TaxonomyProvider {
 
   public getPassiveCircuitMetrics(): WormsCircuitMetrics {
     return this.circuitBreaker.getPassiveMetrics();
+  }
+
+  public getPassiveCacheMetrics(): WormsCacheMetrics {
+    return {
+      hits: this.l1CacheHits,
+      misses: this.l1CacheMisses,
+      size: this.l1Cache.size,
+      evictions: this.l1CacheEvictions,
+    };
   }
 
   public clearL1Cache(): void {
@@ -1002,14 +1021,20 @@ export class WormsProvider implements TaxonomyProvider {
 
   private readL1Cache(key: string): ProviderTaxonObservation[] | null {
     const entry = this.l1Cache.get(key);
-    if (!entry) return null;
+    if (!entry) {
+      this.l1CacheMisses++;
+      return null;
+    }
     if (this.clock() >= entry.expiresAtMs) {
       this.l1Cache.delete(key);
+      this.l1CacheEvictions++;
+      this.l1CacheMisses++;
       return null;
     }
     // Refresh LRU order
     this.l1Cache.delete(key);
     this.l1Cache.set(key, entry);
+    this.l1CacheHits++;
     return entry.observations.map((obs) => ({ ...obs, fromCache: 'L1_MEMORY' }));
   }
 
@@ -1025,6 +1050,7 @@ export class WormsProvider implements TaxonomyProvider {
       const oldestKey = this.l1Cache.keys().next().value;
       if (oldestKey === undefined) break;
       this.l1Cache.delete(oldestKey);
+      this.l1CacheEvictions++;
     }
     this.l1Cache.set(key, {
       observations,

@@ -192,10 +192,12 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use('/api/v1/fishing', fishingRoutes);
   app.use('/api/v1/journal', journalRoutes);
   app.use('/api/v1/ai', aiRoutes);
+  const taxonomyDiscoveryService = options?.taxonomyDiscoveryService ?? new TaxonomyDiscoveryService();
+  metricsService.setWormsMetricsReader(taxonomyDiscoveryService.getPassiveWormsMetricsReader());
   app.use(
     '/api/v1/encyclopedia/admin',
     createEncyclopediaAdminRouter({
-      discoveryService: options?.taxonomyDiscoveryService ?? new TaxonomyDiscoveryService(),
+      discoveryService: taxonomyDiscoveryService,
     })
   );
   app.use('/api/v1/encyclopedia', encyclopediaRoutes);

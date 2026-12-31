@@ -22,6 +22,10 @@ import {
   TaxonomyConflictFlag,
   evaluateTaxonMatch,
 } from './taxonomyMatcher';
+import {
+  metricsService,
+  PassiveWormsMetricsReader,
+} from '../observability/metricsService';
 
 export interface DiscoverySearchRequest {
   query: string;
@@ -157,7 +161,38 @@ export class TaxonomyDiscoveryService {
     };
   }
 
+  public getPassiveWormsMetricsReader(): PassiveWormsMetricsReader {
+    const worms = this.providers.worms;
+    return {
+      getCircuitMetrics: () => {
+        if (worms instanceof WormsProvider) {
+          return worms.getPassiveCircuitMetrics();
+        }
+        return {
+          state: 'CLOSED',
+          totalCalls: 0,
+          totalSuccesses: 0,
+          totalFailures: 0,
+          totalRejections: 0,
+          consecutiveFailures: 0,
+        };
+      },
+      getCacheMetrics: () => {
+        if (worms instanceof WormsProvider) {
+          return worms.getPassiveCacheMetrics();
+        }
+        return {
+          hits: 0,
+          misses: 0,
+          size: 0,
+          evictions: 0,
+        };
+      },
+    };
+  }
+
   public async search(req: DiscoverySearchRequest): Promise<DiscoverySearchResponse> {
+    const searchStartedAt = Date.now();
     if (req.queryType === 'external_id' && !req.externalSource) {
       throw new DiscoveryValidationError(
         'externalSource is required when queryType is external_id'
@@ -208,6 +243,11 @@ export class TaxonomyDiscoveryService {
     );
 
     if (enabledResults.length > 0 && usableResults.length === 0) {
+      metricsService.recordTaxonomyDiscovery({
+        durationMs: Math.max(0, Date.now() - searchStartedAt),
+        partialFailure: false,
+        unavailable: true,
+      });
       throw new DiscoveryUnavailableError(sourceSummaries);
     }
 
@@ -328,6 +368,12 @@ export class TaxonomyDiscoveryService {
     });
 
     const boundedGroups = groups.slice(0, req.limit);
+
+    metricsService.recordTaxonomyDiscovery({
+      durationMs: Math.max(0, Date.now() - searchStartedAt),
+      partialFailure,
+      unavailable: false,
+    });
 
     return {
       query: req.query,
@@ -548,9 +594,9 @@ export class TaxonomyDiscoveryService {
       .prepare(
         `SELECT COUNT(DISTINCT id) AS count
          FROM fish_species
-         WHERE name_fr = ? COLLATE NOCASE
-            OR name_en = ? COLLATE NOCASE
-            OR name_darija = ? COLLATE NOCASE`
+         WHERE common_name = ? COLLATE NOCASE
+            OR scientific_name = ? COLLATE NOCASE
+            OR moroccan_name = ? COLLATE NOCASE`
       )
       .get(trimmed, trimmed, trimmed) as { count: number };
 

@@ -318,10 +318,136 @@ describe('TaxonomyRepository (ENC-02)', () => {
     ]);
   });
 
-  it('does not expose any fish_species publication method or audit mutation methods', () => {
+  it('exposes only controlled atomic publication and never exposes audit mutation methods', () => {
     const proto = Object.getOwnPropertyNames(TaxonomyRepository.prototype);
-    expect(proto.some((name) => /publish/i.test(name))).toBe(false);
+    expect(proto.filter((name) => /publish/i.test(name))).toEqual(['publishCandidateAtomically']);
     expect(proto.some((name) => /(update|delete).*event/i.test(name))).toBe(false);
+  });
+
+  it('supports escaped text search (q) across candidate names and scientific keys', () => {
+    const c1 = repo.createCandidateWithAudit({
+      candidate: {
+        canonicalScientificName: 'Sparus aurata',
+        scientificNameKey: 'sparus aurata',
+        primarySourceId: 'worms',
+        primaryExternalId: '127067',
+        createdAtUtc: TS,
+        updatedAtUtc: TS,
+      },
+      names: [
+        {
+          nameType: 'VERNACULAR',
+          languageTag: 'ary-Latn',
+          script: 'LATN',
+          rawName: 'Dorade_100%',
+          normalizedName: 'dorade_100%',
+          searchKey: 'dorade_100%',
+          provenanceOrigin: 'EDITORIAL_CURATED',
+        },
+      ],
+      actorType: 'SYSTEM_INGEST',
+    });
+
+    repo.createCandidate({
+      canonicalScientificName: 'Diplodus vulgaris',
+      scientificNameKey: 'diplodus vulgaris',
+      primarySourceId: 'worms',
+      primaryExternalId: '127053',
+      createdAtUtc: TS,
+      updatedAtUtc: TS,
+    });
+
+    expect(repo.listCandidates({ q: 'dorade_100%' }).candidates.map((c) => c.id)).toEqual([
+      c1.candidate.id,
+    ]);
+    expect(repo.listCandidates({ q: '100%' }).total).toBe(1);
+    expect(repo.listCandidates({ q: '_____' }).total).toBe(0);
+    expect(repo.listCandidates({ q: '127067' }).candidates.map((c) => c.id)).toEqual([
+      c1.candidate.id,
+    ]);
+  });
+
+  it('enforces optimistic locking on transitionCandidateStatusAtomic and rolls back failed publish', () => {
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, name, role, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run('admin-1', 'admin-1@example.com', 'hash', 'Admin One', 'ADMIN', TS);
+
+    const created = repo.createCandidateWithAudit({
+      candidate: {
+        canonicalScientificName: 'Dentex dentex',
+        scientificNameKey: 'dentex dentex',
+        primarySourceId: 'worms',
+        primaryExternalId: '127050',
+        createdAtUtc: TS,
+        updatedAtUtc: TS,
+      },
+      actorType: 'SYSTEM_INGEST',
+    });
+
+    // Wrong version returns null and leaves row untouched
+    expect(
+      repo.transitionCandidateStatusAtomic({
+        candidateId: created.candidate.id,
+        fromStatus: 'PENDING_REVIEW',
+        toStatus: 'APPROVED',
+        expectedVersion: 99,
+        eventType: 'APPROVED',
+        actorUserId: 'admin-1',
+        actorRoleSnapshot: 'ADMIN',
+      })
+    ).toBeNull();
+
+    const approved = repo.transitionCandidateStatusAtomic({
+      candidateId: created.candidate.id,
+      fromStatus: 'PENDING_REVIEW',
+      toStatus: 'APPROVED',
+      expectedVersion: 1,
+      eventType: 'APPROVED',
+      actorUserId: 'admin-1',
+      actorRoleSnapshot: 'ADMIN',
+      note: 'Validated by curator',
+    });
+    expect(approved).not.toBeNull();
+    expect(approved?.candidate.status).toBe('APPROVED');
+    expect(approved?.candidate.rowVersion).toBe(2);
+
+    // Force an audit insert failure via temporary trigger to verify full rollback of fish_species
+    db.exec(`
+      CREATE TRIGGER tmp_fail_publish_audit
+      BEFORE INSERT ON taxonomy_review_events
+      WHEN NEW.event_type = 'PUBLISHED'
+      BEGIN
+        SELECT RAISE(ABORT, 'SIMULATED_AUDIT_FAILURE');
+      END;
+    `);
+
+    expect(() =>
+      repo.publishCandidateAtomically({
+        candidateId: created.candidate.id,
+        expectedVersion: 2,
+        speciesId: 'dentex-dentex-rollback-test',
+        fishingProfile: {
+          commonName: 'Denti commun',
+          category: 'rock',
+          preferredBait: ['Calmar'],
+          optimalTide: 'Rising',
+          optimalWaterTempMin: 16,
+          optimalWaterTempMax: 22,
+          optimalWindMaxKmh: 20,
+          description: 'Espèce de roche méditerranéenne et atlantique.',
+        },
+        actorUserId: 'admin-1',
+        actorRoleSnapshot: 'ADMIN',
+      })
+    ).toThrow(/SIMULATED_AUDIT_FAILURE/);
+
+    db.exec('DROP TRIGGER tmp_fail_publish_audit;');
+
+    expect(repo.speciesExistsById('dentex-dentex-rollback-test')).toBe(false);
+    expect(repo.getCandidateById(created.candidate.id)?.status).toBe('APPROVED');
+    expect(repo.getCandidateById(created.candidate.id)?.publishedSpeciesId).toBeNull();
+    expect(repo.listReviewEventsByCandidate(created.candidate.id)).toHaveLength(2);
   });
 
   it('throws PersistedDataCorruptionError cleanly when persisted JSON fails structural expectation', () => {

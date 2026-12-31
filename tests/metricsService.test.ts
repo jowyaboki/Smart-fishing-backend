@@ -209,4 +209,80 @@ describe('MetricsService Unit Tests (SF-P2.13-T13-T5-3)', () => {
       expect(snap.http.latencyMs.lt50).toBe(0);
     });
   });
+
+  describe('7. Métriques taxonomiques passives et bornées (ENC-04)', () => {
+    it('expose circuitBreakers.worms et taxonomy.cache de manière passive sans clé ni requête', () => {
+      let circuitCalls = 0;
+      let cacheCalls = 0;
+      service.setWormsMetricsReader({
+        getCircuitMetrics: () => {
+          circuitCalls += 1;
+          return {
+            state: 'OPEN',
+            totalCalls: 10,
+            totalSuccesses: 7,
+            totalFailures: 3,
+            totalRejections: 2,
+            consecutiveFailures: 3,
+          };
+        },
+        getCacheMetrics: () => {
+          cacheCalls += 1;
+          return {
+            hits: 7,
+            misses: 4,
+            evictions: 1,
+            size: 5,
+          };
+        },
+      });
+
+      const snap1 = service.getMetricsSnapshot();
+      const snap2 = service.getMetricsSnapshot();
+
+      expect(circuitCalls).toBe(2);
+      expect(cacheCalls).toBe(2);
+      expect(snap1.circuitBreakers.worms).toEqual({
+        state: 'OPEN',
+        totalCalls: 10,
+        totalSuccesses: 7,
+        totalFailures: 3,
+        totalRejections: 2,
+        consecutiveFailures: 3,
+      });
+      expect(snap1.taxonomy.cache).toEqual({
+        hits: 7,
+        misses: 4,
+        evictions: 1,
+        size: 5,
+      });
+      expect(snap1.taxonomy).toEqual(snap2.taxonomy);
+      expect(Object.keys(snap1.circuitBreakers).sort()).toEqual(['gemini', 'open-meteo', 'worms']);
+    });
+
+    it('enregistre les compteurs et buckets de latence discovery et les réinitialise au reset', () => {
+      service.recordTaxonomyDiscovery({ durationMs: 5 });
+      service.recordTaxonomyDiscovery({ durationMs: 75, partialFailure: true });
+      service.recordTaxonomyDiscovery({ durationMs: 1200, unavailable: true });
+
+      const snap = service.getMetricsSnapshot();
+      expect(snap.taxonomy.discovery.totalSearches).toBe(3);
+      expect(snap.taxonomy.discovery.partialFailures).toBe(1);
+      expect(snap.taxonomy.discovery.unavailable).toBe(1);
+      expect(snap.taxonomy.discovery.latencyMs.lt10).toBe(1);
+      expect(snap.taxonomy.discovery.latencyMs.lt100).toBe(1);
+      expect(snap.taxonomy.discovery.latencyMs.gte1000).toBe(1);
+
+      const serialized = JSON.stringify(snap.taxonomy);
+      expect(serialized).not.toContain('query');
+      expect(serialized).not.toContain('token');
+
+      service.reset();
+      const afterReset = service.getMetricsSnapshot();
+      expect(afterReset.taxonomy.discovery.totalSearches).toBe(0);
+      expect(afterReset.taxonomy.discovery.partialFailures).toBe(0);
+      expect(afterReset.taxonomy.discovery.unavailable).toBe(0);
+      expect(afterReset.taxonomy.discovery.latencyMs.lt10).toBe(0);
+    });
+  });
 });

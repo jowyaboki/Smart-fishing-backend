@@ -39,9 +39,11 @@ export function runIdempotent<T>(
   operation: string,
   key: string | undefined,
   payload: unknown,
-  create: () => T
+  create: () => T,
+  options?: { responseStatus?: number }
 ): { idempotent: boolean; status: number; body: unknown } | null {
   if (!key) return null;
+  const responseStatus = options?.responseStatus ?? 201;
   const db = getDatabase();
   const hash = computeRequestHash(payload);
   const now = nowUtcIso();
@@ -71,8 +73,8 @@ export function runIdempotent<T>(
     const expires = new Date(new Date(now).getTime() + RETENTION_MS).toISOString();
     db.prepare(
       'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(userId, operation, key, hash, 201, JSON.stringify(body), now, expires);
-    return { created: true, status: 201, body };
+    ).run(userId, operation, key, hash, responseStatus, JSON.stringify(body), now, expires);
+    return { created: true, status: responseStatus, body };
   });
 
   try {

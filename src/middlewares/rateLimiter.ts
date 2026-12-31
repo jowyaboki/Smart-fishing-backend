@@ -301,4 +301,95 @@ export function createEncyclopediaAdminDiscoveryRateLimiter(options?: {
 
 export const encyclopediaAdminDiscoveryRateLimiter = createEncyclopediaAdminDiscoveryRateLimiter();
 
+export const ENCYCLOPEDIA_ADMIN_READ_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const ENCYCLOPEDIA_ADMIN_READ_RATE_LIMIT_MAX = 60; // 60 candidate reads per user per minute
+
+export const ENCYCLOPEDIA_ADMIN_REVIEW_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const ENCYCLOPEDIA_ADMIN_REVIEW_RATE_LIMIT_MAX = 30; // 30 review decisions per user per minute
+
+export const ENCYCLOPEDIA_ADMIN_PUBLISH_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const ENCYCLOPEDIA_ADMIN_PUBLISH_RATE_LIMIT_MAX = 15; // 15 publish/withdraw calls per user per minute
+
+function createUserScopedAdminRateLimiter(config: {
+  defaultWindowMs: number;
+  defaultMax: number;
+  errorMessage: string;
+  options?: {
+    windowMs?: number;
+    max?: number;
+    skipInTests?: boolean;
+  };
+}): RateLimitRequestHandler {
+  const windowMs = config.options?.windowMs ?? config.defaultWindowMs;
+  const max = config.options?.max ?? config.defaultMax;
+  const skipInTests = config.options?.skipInTests ?? false;
+
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
+    keyGenerator: (req: AuthenticatedRequest) => {
+      if (req.user?.id && typeof req.user.id === 'string' && req.user.id.trim() !== '') {
+        return `user:${req.user.id}`;
+      }
+      return ipKeyGenerator(req.ip || '127.0.0.1');
+    },
+    message: {
+      error: config.errorMessage,
+    },
+    skip: (_req: Request, _res: Response) => {
+      if (skipInTests && process.env.NODE_ENV === 'test') {
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+export function createEncyclopediaAdminReadRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  return createUserScopedAdminRateLimiter({
+    defaultWindowMs: ENCYCLOPEDIA_ADMIN_READ_RATE_LIMIT_WINDOW_MS,
+    defaultMax: ENCYCLOPEDIA_ADMIN_READ_RATE_LIMIT_MAX,
+    errorMessage: 'Too many taxonomy candidate read requests. Please try again shortly.',
+    options,
+  });
+}
+
+export function createEncyclopediaAdminReviewRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  return createUserScopedAdminRateLimiter({
+    defaultWindowMs: ENCYCLOPEDIA_ADMIN_REVIEW_RATE_LIMIT_WINDOW_MS,
+    defaultMax: ENCYCLOPEDIA_ADMIN_REVIEW_RATE_LIMIT_MAX,
+    errorMessage: 'Too many taxonomy review decision requests. Please try again shortly.',
+    options,
+  });
+}
+
+export function createEncyclopediaAdminPublishRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  return createUserScopedAdminRateLimiter({
+    defaultWindowMs: ENCYCLOPEDIA_ADMIN_PUBLISH_RATE_LIMIT_WINDOW_MS,
+    defaultMax: ENCYCLOPEDIA_ADMIN_PUBLISH_RATE_LIMIT_MAX,
+    errorMessage: 'Too many taxonomy publication or withdrawal requests. Please try again shortly.',
+    options,
+  });
+}
+
+export const encyclopediaAdminReadRateLimiter = createEncyclopediaAdminReadRateLimiter();
+export const encyclopediaAdminReviewRateLimiter = createEncyclopediaAdminReviewRateLimiter();
+export const encyclopediaAdminPublishRateLimiter = createEncyclopediaAdminPublishRateLimiter();
+
+
 

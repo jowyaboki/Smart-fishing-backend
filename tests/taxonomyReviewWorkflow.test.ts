@@ -1,0 +1,718 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import request from 'supertest';
+import Database, { Database as DatabaseType } from 'better-sqlite3';
+import express from 'express';
+import { createApp } from '../src/app';
+import { closeDatabase, setDatabaseForTesting } from '../src/data/database';
+import { TaxonomyRepository } from '../src/data/taxonomyRepository';
+import { metricsService } from '../src/services/observability/metricsService';
+
+const TS = '2026-12-31T10:00:00.000Z';
+
+const VALID_PROFILE = {
+  commonName: 'Sar commun test',
+  moroccanName: 'Sargo test',
+  category: 'rock' as const,
+  preferredBait: ['Calmar', 'Crevette'],
+  optimalTide: 'Rising' as const,
+  optimalWaterTempMin: 16,
+  optimalWaterTempMax: 22,
+  optimalWindMaxKmh: 20,
+  description: 'Espèce côtière fréquentant les zones rocheuses de l’Atlantique marocain.',
+  minLegalSizeCm: 23,
+  minLegalSizeReference: 'Arrêté ministériel réf. TEST-2026-01',
+};
+
+async function createUserAndToken(
+  app: express.Express,
+  db: DatabaseType,
+  email: string,
+  role: 'USER' | 'ADMIN'
+): Promise<{ userId: string; token: string }> {
+  const password = 'StrongReviewPass!123';
+  const reg = await request(app).post('/api/v1/auth/register').send({
+    email,
+    password,
+    name: role === 'ADMIN' ? 'Curator Admin' : 'Angler User',
+  });
+  expect(reg.status).toBe(201);
+  const userId = reg.body.user.id as string;
+  if (role === 'ADMIN') {
+    db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(userId);
+  }
+  const login = await request(app).post('/api/v1/auth/login').send({ email, password });
+  expect(login.status).toBe(200);
+  return { userId, token: login.body.token as string };
+}
+
+function seedPendingCandidate(
+  repo: TaxonomyRepository,
+  overrides: {
+    scientificName?: string;
+    externalId?: string;
+    hasProviderConflict?: boolean;
+    conflictFlags?: string[];
+  } = {}
+) {
+  const scientificName = overrides.scientificName ?? 'Diplodus sargus test';
+  const externalId =
+    overrides.externalId ?? `${Math.floor(100000 + Math.random() * 899999)}`;
+  return repo.createCandidateWithAudit({
+    candidate: {
+      canonicalScientificName: scientificName,
+      scientificNameKey: scientificName.toLowerCase(),
+      scientificAuthority: '(Linnaeus, 1758)',
+      taxonomicRank: 'Species',
+      taxonomicStatus: 'ACCEPTED',
+      primarySourceId: 'worms',
+      primaryExternalId: externalId,
+      classification: { kingdom: 'Animalia', family: 'Sparidae', genus: 'Diplodus' },
+      environmentFlags: { isMarine: true, isFreshwater: false },
+      matchScore: 88,
+      matchBreakdown: { finalScore: 88 },
+      hasProviderConflict: overrides.hasProviderConflict ?? false,
+      conflictFlags: overrides.conflictFlags ?? [],
+      createdAtUtc: TS,
+      updatedAtUtc: TS,
+    },
+    names: [
+      {
+        nameType: 'SCIENTIFIC_ACCEPTED',
+        languageTag: 'la-x-taxon',
+        script: 'LATN',
+        rawName: scientificName,
+        normalizedName: scientificName.toLowerCase(),
+        searchKey: scientificName.toLowerCase(),
+        isPreferred: true,
+        provenanceOrigin: 'EXTERNAL_SOURCE',
+      },
+    ],
+    actorType: 'SYSTEM_INGEST',
+    note: 'Seeded candidate for ENC-04 workflow test',
+  }).candidate;
+}
+
+describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', () => {
+  let db: DatabaseType;
+  let app: express.Express;
+  let repo: TaxonomyRepository;
+  let adminToken: string;
+  let adminUserId: string;
+
+  beforeEach(async () => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    setDatabaseForTesting(db);
+    metricsService.reset();
+    repo = new TaxonomyRepository(db);
+    app = createApp();
+    const admin = await createUserAndToken(app, db, 'curator@example.com', 'ADMIN');
+    adminToken = admin.token;
+    adminUserId = admin.userId;
+  });
+
+  afterEach(() => {
+    closeDatabase();
+    metricsService.reset();
+  });
+
+  describe('1. Matrice complète des transitions autorisées (11 transitions)', () => {
+    it('PENDING_REVIEW -> APPROVED -> PUBLISHED -> WITHDRAWN -> PENDING_REVIEW', async () => {
+      const c = seedPendingCandidate(repo, { scientificName: 'Pagellus erythrinus' });
+
+      // PENDING_REVIEW -> APPROVED (must NOT create fish_species yet)
+      const approveRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 1,
+          note: 'Taxonomie validée via WoRMS.',
+          editorialDraft: { commonName: 'Pageot commun' },
+        });
+      expect(approveRes.status).toBe(200);
+      expect(approveRes.body.candidate.status).toBe('APPROVED');
+      expect(approveRes.body.candidate.rowVersion).toBe(2);
+      expect(approveRes.body.candidate.editorialDraft).toEqual({ commonName: 'Pageot commun' });
+      expect(repo.speciesExistsById('pagellus-erythrinus')).toBe(false);
+
+      // APPROVED -> PUBLISHED (must use strictly canonicalScientificName)
+      const publishRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: 'pagellus-erythrinus',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+          note: 'Publication éditoriale validée.',
+        });
+      expect(publishRes.status).toBe(201);
+      expect(publishRes.body.species.id).toBe('pagellus-erythrinus');
+      expect(publishRes.body.species.scientificName).toBe('Pagellus erythrinus');
+      expect(publishRes.body.species.minLegalSizeCm).toBe(23);
+      expect(publishRes.body.candidate.status).toBe('PUBLISHED');
+      expect(publishRes.body.candidate.publishedSpeciesId).toBe('pagellus-erythrinus');
+      expect(publishRes.body.candidate.rowVersion).toBe(3);
+      expect(publishRes.body.event.metadata).toMatchObject({
+        editorialConfirmation: true,
+        minLegalSizeReference: VALID_PROFILE.minLegalSizeReference,
+      });
+
+      // Attach a user journal catch record linked by speciesName to verify WITHDRAWN preserves it
+      const user = await createUserAndToken(app, db, 'angler-catch@example.com', 'USER');
+      const sessionRes = await request(app)
+        .post('/api/v1/journal/sessions')
+        .set('Authorization', `Bearer ${user.token}`)
+        .send({
+          title: 'Session Pageot',
+          spotName: 'Agadir',
+          latitude: 30.4,
+          longitude: -9.6,
+          startTime: '2026-12-30T08:00:00Z',
+        });
+      expect(sessionRes.status).toBe(201);
+      const catchRes = await request(app)
+        .post('/api/v1/journal/catches')
+        .set('Authorization', `Bearer ${user.token}`)
+        .send({
+          sessionId: sessionRes.body.id,
+          speciesName: 'Pagellus erythrinus',
+          weightKg: 1.2,
+        });
+      expect(catchRes.status).toBe(201);
+
+      // PUBLISHED -> WITHDRAWN (curation-only: public species & catch record preserved!)
+      const withdrawRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/withdraw`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 3,
+          reasonCode: 'EDITORIAL_CORRECTION',
+          note: 'Correction éditoriale planifiée sur le texte descriptif.',
+        });
+      expect(withdrawRes.status).toBe(200);
+      expect(withdrawRes.body.candidate.status).toBe('WITHDRAWN');
+      expect(withdrawRes.body.candidate.withdrawnAtUtc).toBeTruthy();
+      expect(withdrawRes.body.candidate.publishedSpeciesId).toBe('pagellus-erythrinus');
+      expect(withdrawRes.body.candidate.rowVersion).toBe(4);
+
+      const publicSpecies = await request(app).get('/api/v1/encyclopedia/species/pagellus-erythrinus');
+      expect(publicSpecies.status).toBe(200);
+      expect(publicSpecies.body.scientificName).toBe('Pagellus erythrinus');
+
+      const catchesAfter = await request(app)
+        .get('/api/v1/journal/catches')
+        .set('Authorization', `Bearer ${user.token}`);
+      expect(catchesAfter.body.catches).toHaveLength(1);
+
+      // WITHDRAWN -> PENDING_REVIEW (reopen preserves historical publishedSpeciesId)
+      const reopenRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 4,
+          reasonCode: 'CORRECTION',
+          note: 'Réouverture pour réexamen complet.',
+        });
+      expect(reopenRes.status).toBe(200);
+      expect(reopenRes.body.candidate.status).toBe('PENDING_REVIEW');
+      expect(reopenRes.body.candidate.publishedSpeciesId).toBe('pagellus-erythrinus');
+      expect(reopenRes.body.candidate.rowVersion).toBe(5);
+      expect(reopenRes.body.event.eventType).toBe('REOPENED_FOR_REVIEW');
+      expect(reopenRes.body.event.actorUserId).toBe(adminUserId);
+      expect(reopenRes.body.event.actorRoleSnapshot).toBe('ADMIN');
+    });
+
+    it('PENDING_REVIEW -> REJECTED -> PENDING_REVIEW and APPROVED -> REJECTED', async () => {
+      const c1 = seedPendingCandidate(repo);
+
+      const reject1 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reject`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 1,
+          reasonCode: 'NON_MARINE',
+          note: 'Espèce strictement d’eau douce.',
+        });
+      expect(reject1.status).toBe(200);
+      expect(reject1.body.candidate.status).toBe('REJECTED');
+
+      const reopen1 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          note: 'Nouvelle preuve de présence estuarienne.',
+        });
+      expect(reopen1.status).toBe(200);
+      expect(reopen1.body.candidate.status).toBe('PENDING_REVIEW');
+
+      const approve1 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 3 });
+      expect(approve1.status).toBe(200);
+
+      // APPROVED -> PENDING_REVIEW
+      const reopenApproved = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 4, note: 'Retour en attente de vérification.' });
+      expect(reopenApproved.status).toBe(200);
+      expect(reopenApproved.body.candidate.status).toBe('PENDING_REVIEW');
+
+      const approve2 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 5 });
+      expect(approve2.status).toBe(200);
+
+      // APPROVED -> REJECTED
+      const rejectFromApproved = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reject`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 6,
+          reasonCode: 'OUT_OF_SCOPE',
+          note: 'Hors zone géographique marocaine.',
+        });
+      expect(rejectFromApproved.status).toBe(200);
+      expect(rejectFromApproved.body.candidate.status).toBe('REJECTED');
+    });
+
+    it('PENDING_REVIEW/APPROVED -> DUPLICATE -> PENDING_REVIEW (clears candidate target, keeps audit)', async () => {
+      const target = seedPendingCandidate(repo, { scientificName: 'Dentex gibbosus' });
+      const dup1 = seedPendingCandidate(repo, { scientificName: 'Dentex filosus' });
+      const dup2 = seedPendingCandidate(repo, { scientificName: 'Diplodus sp test' });
+
+      // Existing species id from seed
+      const existingSpeciesRes = await request(app).get('/api/v1/encyclopedia/species');
+      const existingSpeciesId = existingSpeciesRes.body.species[0].id as string;
+
+      // PENDING_REVIEW -> DUPLICATE (target candidate)
+      const markDup1 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${dup1.id}/duplicate`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 1,
+          duplicateOfCandidateId: target.id,
+          note: 'Synonyme du candidat principal.',
+        });
+      expect(markDup1.status).toBe(200);
+      expect(markDup1.body.candidate.status).toBe('DUPLICATE');
+      expect(markDup1.body.candidate.duplicateOfCandidateId).toBe(target.id);
+      expect(markDup1.body.candidate.duplicateOfSpeciesId).toBeNull();
+      expect(markDup1.body.event.duplicateTargetId).toBe(target.id);
+
+      // DUPLICATE -> PENDING_REVIEW clears target columns but preserves audit history
+      const reopenDup = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${dup1.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          note: 'Réexamen après mise à jour taxonomique.',
+        });
+      expect(reopenDup.status).toBe(200);
+      expect(reopenDup.body.candidate.duplicateOfCandidateId).toBeNull();
+      expect(reopenDup.body.candidate.duplicateOfSpeciesId).toBeNull();
+      const events = repo.listReviewEventsByCandidate(dup1.id);
+      const dupEvent = events.find((e) => e.eventType === 'MARKED_DUPLICATE');
+      expect(dupEvent?.duplicateTargetId).toBe(target.id);
+
+      // APPROVED -> DUPLICATE (target existing species)
+      const approve2 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${dup2.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1 });
+      expect(approve2.status).toBe(200);
+
+      const markDup2 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${dup2.id}/duplicate`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          duplicateOfSpeciesId: existingSpeciesId,
+          reasonCode: 'EXISTING_SPECIES',
+          note: 'Déjà présent dans le catalogue public.',
+        });
+      expect(markDup2.status).toBe(200);
+      expect(markDup2.body.candidate.duplicateOfSpeciesId).toBe(existingSpeciesId);
+      expect(markDup2.body.event.duplicateTargetId).toBe(existingSpeciesId);
+    });
+  });
+
+  describe('2. Transitions interdites (HTTP 409) et validations métier', () => {
+    it('rejette toutes les transitions non autorisées avec HTTP 409', async () => {
+      const c = seedPendingCandidate(repo);
+
+      // PENDING_REVIEW -> PUBLISHED forbidden
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 1,
+              speciesId: 'forbidden-direct-publish',
+              fishingProfile: VALID_PROFILE,
+              editorialConfirmation: true,
+            })
+        ).status
+      ).toBe(409);
+
+      // PENDING_REVIEW -> WITHDRAWN forbidden
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/withdraw`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 1,
+              reasonCode: 'TAXONOMIC_ERROR',
+              note: 'Tentative de retrait interdite.',
+            })
+        ).status
+      ).toBe(409);
+
+      // PENDING_REVIEW -> PENDING_REVIEW (reopen) forbidden
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/reopen`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ expectedVersion: 1, note: 'Tentative invalide.' })
+        ).status
+      ).toBe(409);
+
+      // Reject then verify REJECTED -> APPROVED and REJECTED -> PUBLISHED forbidden
+      await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/reject`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1, reasonCode: 'INVALID_TAXON', note: 'Taxon invalide.' });
+
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ expectedVersion: 2 })
+        ).status
+      ).toBe(409);
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 2,
+              speciesId: 'forbidden-after-reject',
+              fishingProfile: VALID_PROFILE,
+              editorialConfirmation: true,
+            })
+        ).status
+      ).toBe(409);
+    });
+
+    it('exige conflictResolutionNote >= 15 caractères si hasProviderConflict est vrai', async () => {
+      const conflicted = seedPendingCandidate(repo, {
+        hasProviderConflict: true,
+        conflictFlags: ['STATUS_DISAGREEMENT'],
+      });
+
+      // Missing note -> 409
+      const missingRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${conflicted.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1 });
+      expect(missingRes.status).toBe(409);
+
+      // Too short -> 400
+      const shortRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${conflicted.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1, conflictResolutionNote: 'trop court' });
+      expect(shortRes.status).toBe(400);
+
+      // Valid resolution note -> 200
+      const okRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${conflicted.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 1,
+          conflictResolutionNote: 'Conflit WoRMS/FAO arbitré après vérification bibliographique.',
+        });
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.event.reasonCode).toBe('CONFLICT_RESOLVED_AND_APPROVED');
+    });
+
+    it('valide XOR, auto-référence et existence des cibles sur /duplicate', async () => {
+      const c = seedPendingCandidate(repo);
+      const missingCandidateId = 'tc-00000000-0000-4000-8000-000000000099';
+
+      // Neither
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/duplicate`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ expectedVersion: 1, note: 'Cible manquante.' })
+        ).status
+      ).toBe(400);
+
+      // Both
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/duplicate`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 1,
+              duplicateOfCandidateId: missingCandidateId,
+              duplicateOfSpeciesId: 'valid-slug',
+              note: 'Double cible interdite.',
+            })
+        ).status
+      ).toBe(400);
+
+      // Self-reference
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/duplicate`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 1,
+              duplicateOfCandidateId: c.id,
+              note: 'Auto-référence interdite.',
+            })
+        ).status
+      ).toBe(400);
+
+      // Nonexistent target candidate -> 404
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/duplicate`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 1,
+              duplicateOfCandidateId: missingCandidateId,
+              note: 'Cible absente.',
+            })
+        ).status
+      ).toBe(404);
+    });
+
+    it('valide minLegalSizeReference, temp min<=max, editorialConfirmation et collision speciesId sur /publish', async () => {
+      const c = seedPendingCandidate(repo, { scientificName: 'Spondyliosoma cantharus' });
+      await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1 });
+
+      // editorialConfirmation false -> 400
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 2,
+              speciesId: 'black-seabream-test',
+              fishingProfile: VALID_PROFILE,
+              editorialConfirmation: false,
+            })
+        ).status
+      ).toBe(400);
+
+      // minLegalSizeCm without minLegalSizeReference -> 400
+      const { minLegalSizeReference: _omitRef, ...noRefProfile } = VALID_PROFILE;
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 2,
+              speciesId: 'black-seabream-test',
+              fishingProfile: noRefProfile,
+              editorialConfirmation: true,
+            })
+        ).status
+      ).toBe(400);
+
+      // optimalWaterTempMin > optimalWaterTempMax -> 400
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 2,
+              speciesId: 'black-seabream-test',
+              fishingProfile: { ...VALID_PROFILE, optimalWaterTempMin: 25, optimalWaterTempMax: 15 },
+              editorialConfirmation: true,
+            })
+        ).status
+      ).toBe(400);
+
+      // Unknown field scientificName in body rejected by .strict() -> 400
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+              expectedVersion: 2,
+              speciesId: 'black-seabream-test',
+              scientificName: 'Spoofed Name',
+              fishingProfile: VALID_PROFILE,
+              editorialConfirmation: true,
+            })
+        ).status
+      ).toBe(400);
+
+      // Optional fields omitted are not serialized as null in response
+      const profileWithoutOptionals = {
+        commonName: 'Dorade grise test',
+        category: 'rock' as const,
+        preferredBait: ['Couteau'],
+        optimalTide: 'Rising' as const,
+        optimalWaterTempMin: 15,
+        optimalWaterTempMax: 21,
+        optimalWindMaxKmh: 22,
+        description: 'Poisson de fond rocheux fréquent sur la côte atlantique.',
+      };
+      const existingSpecies = (await request(app).get('/api/v1/encyclopedia/species')).body
+        .species[0].id as string;
+
+      // Colliding speciesId -> 409
+      const collideRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: existingSpecies,
+          fishingProfile: profileWithoutOptionals,
+          editorialConfirmation: true,
+        });
+      expect(collideRes.status).toBe(409);
+
+      // Valid publish without optionals -> 201 and undefined keys omitted
+      const okRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: 'black-seabream-test',
+          fishingProfile: profileWithoutOptionals,
+          editorialConfirmation: true,
+        });
+      expect(okRes.status).toBe(201);
+      expect('moroccanName' in okRes.body.species).toBe(false);
+      expect('minLegalSizeCm' in okRes.body.species).toBe(false);
+    });
+  });
+
+  describe('3. Verrouillage optimiste, Idempotency-Key et unicité partielle', () => {
+    it('rejoue la même réponse sur Idempotency-Key identique et rejette un payload différent avec 409', async () => {
+      const c = seedPendingCandidate(repo, { scientificName: 'Boops boops' });
+      const other = seedPendingCandidate(repo, { scientificName: 'Oblada melanura' });
+
+      await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-approve-001')
+        .send({ expectedVersion: 1, note: 'Approuvé pour publication.' });
+
+      // Replay same key + same payload -> 200 without duplicating event
+      const replayApprove = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-approve-001')
+        .send({ expectedVersion: 1, note: 'Approuvé pour publication.' });
+      expect(replayApprove.status).toBe(200);
+      expect(replayApprove.body.candidate.status).toBe('APPROVED');
+      expect(repo.listReviewEventsByCandidate(c.id)).toHaveLength(2); // CREATED + APPROVED
+
+      // Same key + different note -> 409
+      const diffPayload = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-approve-001')
+        .send({ expectedVersion: 1, note: 'Note différente.' });
+      expect(diffPayload.status).toBe(409);
+
+      // Same key reused on different candidate -> 409
+      const diffCandidate = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${other.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-approve-001')
+        .send({ expectedVersion: 1, note: 'Approuvé pour publication.' });
+      expect(diffCandidate.status).toBe(409);
+
+      // Publish idempotent replay returns 201 and never creates a second species
+      const pubPayload = {
+        expectedVersion: 2,
+        speciesId: 'boops-boops-test',
+        fishingProfile: VALID_PROFILE,
+        editorialConfirmation: true,
+      };
+      const pub1 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-publish-001')
+        .send(pubPayload);
+      const pub2 = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-publish-001')
+        .send(pubPayload);
+
+      expect(pub1.status).toBe(201);
+      expect(pub2.status).toBe(201);
+      expect(pub2.body).toEqual(pub1.body);
+      expect(repo.listReviewEventsByCandidate(c.id)).toHaveLength(3);
+    });
+
+    it('rejette un expectedVersion périmé et mappe la collision d’unicité partielle lors du reopen en 409', async () => {
+      const c1 = seedPendingCandidate(repo, { scientificName: 'Trachurus trachurus', externalId: '777777' });
+
+      // Stale version -> 409
+      const staleRes = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 2 });
+      expect(staleRes.status).toBe(409);
+
+      // Reject c1 so uq_taxonomy_candidates_primary_ext releases ('worms', '777777')
+      await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reject`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1, reasonCode: 'SOURCE_ERROR', note: 'Doublon temporaire.' });
+
+      // Create active c2 with same (primary_source_id, primary_external_id)
+      seedPendingCandidate(repo, { scientificName: 'Trachurus trachurus', externalId: '777777' });
+
+      // Reopening c1 hits partial UNIQUE index and MUST return 409 (not 500)
+      const reopenCollide = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c1.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 2, note: 'Réouverture conflictuelle.' });
+      expect(reopenCollide.status).toBe(409);
+    });
+
+    it('garantit l’immuabilité SQLite des événements d’audit (UPDATE/DELETE bloqués)', async () => {
+      const c = seedPendingCandidate(repo);
+      const events = repo.listReviewEventsByCandidate(c.id);
+      expect(events).toHaveLength(1);
+
+      expect(() =>
+        db.prepare("UPDATE taxonomy_review_events SET note = 'tampered' WHERE id = ?").run(events[0].id)
+      ).toThrow();
+      expect(() =>
+        db.prepare('DELETE FROM taxonomy_review_events WHERE id = ?').run(events[0].id)
+      ).toThrow();
+    });
+  });
+});

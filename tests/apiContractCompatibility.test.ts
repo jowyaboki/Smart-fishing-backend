@@ -403,7 +403,14 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
       expect(metricsRes.body.http.methods).toHaveProperty('GET');
       expect(metricsRes.body.http.latencyMs).toHaveProperty('lt10');
       expect(metricsRes.body.cache).toHaveProperty('hits');
-      expect(Object.keys(metricsRes.body.circuitBreakers).sort()).toEqual(['gemini', 'open-meteo']);
+      expect(Object.keys(metricsRes.body.circuitBreakers).sort()).toEqual([
+        'gemini',
+        'open-meteo',
+        'worms',
+      ]);
+      expect(metricsRes.body.taxonomy).toBeDefined();
+      expect(metricsRes.body.taxonomy.cache).toHaveProperty('hits');
+      expect(metricsRes.body.taxonomy.discovery).toHaveProperty('totalSearches');
       expect(metricsRes.body.database).toEqual({ ready: true });
       expectUtcIsoTimestamp(metricsRes.body.timestamp);
 
@@ -742,6 +749,43 @@ describe('SF-P2.14-T6 — API Contract Compatibility Suite (25 Endpoints)', () =
 
       const missingKnotRes = await request(app).get('/api/v1/encyclopedia/knots/does-not-exist');
       expectHttpErrorShape(missingKnotRes, 404, 'Knot not found');
+
+      // 19b. GET /api/v1/encyclopedia/search (public multilingual search contract)
+      const searchRes = await request(app).get('/api/v1/encyclopedia/search?q=sar');
+      expect(searchRes.status).toBe(200);
+      expectRequestIdHeader(searchRes);
+      expect(Array.isArray(searchRes.body.results)).toBe(true);
+      expect(typeof searchRes.body.count).toBe('number');
+      expect(searchRes.body.searchBackend).toBe('indexed_sql');
+      expect(typeof searchRes.body.ambiguous).toBe('boolean');
+
+      // 19c. Admin taxonomy queue endpoints enforce auth/RBAC & validation shape
+      const unauthAdmin = await request(app).get('/api/v1/encyclopedia/admin/candidates');
+      expectHttpErrorShape(unauthAdmin, 401, 'Unauthorized');
+
+      const regUser = await registerUser(app, { email: 'enc-contract-user@example.com' });
+      const userAdmin = await request(app)
+        .get('/api/v1/encyclopedia/admin/candidates')
+        .set('Authorization', `Bearer ${regUser.token}`);
+      expectHttpErrorShape(userAdmin, 403);
+
+      db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(regUser.user.id);
+      const adminLogin = await request(app).post('/api/v1/auth/login').send({
+        email: 'enc-contract-user@example.com',
+        password: 'StrongPass123!',
+      });
+      const listAdmin = await request(app)
+        .get('/api/v1/encyclopedia/admin/candidates?limit=10&offset=0')
+        .set('Authorization', `Bearer ${adminLogin.body.token}`);
+      expect(listAdmin.status).toBe(200);
+      expectRequestIdHeader(listAdmin);
+      expect(typeof listAdmin.body.total).toBe('number');
+      expect(Array.isArray(listAdmin.body.candidates)).toBe(true);
+
+      const badIdAdmin = await request(app)
+        .get('/api/v1/encyclopedia/admin/candidates/not-a-valid-id')
+        .set('Authorization', `Bearer ${adminLogin.body.token}`);
+      expectValidationErrorShape(badIdAdmin, 'candidateId');
     });
 
     it('Hydrographic: stations, station/:id, quality, POST validate, GET validations, GET validations/:id (200 & 404)', async () => {

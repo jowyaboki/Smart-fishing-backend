@@ -348,7 +348,35 @@ describe('SF-P2.13-T13-T5-3: HTTP Metrics & Protected /metrics Endpoint', () => 
 
       expect(res.status).toBe(200);
       const breakerKeys = Object.keys(res.body.circuitBreakers);
-      expect(breakerKeys.sort()).toEqual(['gemini', 'open-meteo'].sort());
+      expect(breakerKeys.sort()).toEqual(['gemini', 'open-meteo', 'worms'].sort());
+      expect(res.body.taxonomy).toBeDefined();
+      expect(Object.keys(res.body.taxonomy).sort()).toEqual(['cache', 'discovery']);
+      expect(Object.keys(res.body.taxonomy.cache).sort()).toEqual([
+        'evictions',
+        'hits',
+        'misses',
+        'size',
+      ]);
+      expect(Object.keys(res.body.taxonomy.discovery).sort()).toEqual([
+        'latencyMs',
+        'partialFailures',
+        'totalSearches',
+        'unavailable',
+      ]);
+    });
+
+    it('rejette l’accès à /metrics avec HTTP 403 pour un utilisateur USER', async () => {
+      const userReg = await request(app).post('/api/v1/auth/register').send({
+        email: 'metrics-user-role@morocco.ma',
+        password: 'StrongUserPass123!',
+        name: 'Simple User',
+      });
+      expect(userReg.status).toBe(201);
+
+      const res = await request(app)
+        .get('/metrics')
+        .set('Authorization', `Bearer ${userReg.body.token}`);
+      expect(res.status).toBe(403);
     });
   });
 

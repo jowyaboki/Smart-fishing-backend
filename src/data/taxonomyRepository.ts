@@ -6,6 +6,7 @@ import {
   CreateTaxonomyCandidateNameInput,
   CreateTaxonomyReviewEventInput,
   CreateTaxonomySourceRecordInput,
+  EditorialFishingProfileInput,
   ListTaxonomyCandidatesFilters,
   TaxonomicStatus,
   TaxonomyCandidate,
@@ -23,6 +24,7 @@ import {
   TaxonomySource,
   TaxonomySourceRecord,
 } from '../domain/taxonomyModels';
+import type { FishSpecies } from '../domain/models';
 import {
   PersistedDataCorruptionError,
   isPlainObject,
@@ -503,6 +505,26 @@ export class TaxonomyRepository {
     if (filters.scientificNameKey !== undefined) {
       clauses.push('scientific_name_key = ?');
       params.push(filters.scientificNameKey);
+    }
+    if (filters.q !== undefined && filters.q.trim().length > 0) {
+      const trimmedQ = filters.q.trim();
+      const escaped = trimmedQ.replace(/[\\%_]/g, '\\$&');
+      const pattern = `%${escaped}%`;
+      const lowerPattern = `%${escaped.toLowerCase()}%`;
+      clauses.push(
+        `(canonical_scientific_name LIKE ? ESCAPE '\\' COLLATE NOCASE
+          OR scientific_name_key LIKE ? ESCAPE '\\'
+          OR primary_external_id LIKE ? ESCAPE '\\' COLLATE NOCASE
+          OR EXISTS (
+            SELECT 1 FROM taxonomy_candidate_names tcn
+            WHERE tcn.candidate_id = taxonomy_candidates.id
+              AND (
+                tcn.raw_name LIKE ? ESCAPE '\\' COLLATE NOCASE
+                OR tcn.search_key LIKE ? ESCAPE '\\'
+              )
+          ))`
+      );
+      params.push(pattern, lowerPattern, pattern, pattern, lowerPattern);
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1007,5 +1029,265 @@ export class TaxonomyRepository {
 
   public runInTransaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  // ---------------------------------------------------------------------------
+  // ENC-04 Review workflow & controlled atomic publication helpers
+  // Strictly NO update/delete methods on append-only taxonomy_review_events.
+  // ---------------------------------------------------------------------------
+
+  public speciesExistsById(speciesId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS found FROM fish_species WHERE id = ? LIMIT 1')
+      .get(speciesId) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  /**
+   * Atomically transitions a candidate using optimistic locking
+   * (`WHERE id = ? AND status = ? AND row_version = ?`) and appends
+   * an immutable audit event in the same SQLite transaction.
+   * Returns null when the optimistic lock or expected status does not match.
+   */
+  public transitionCandidateStatusAtomic(params: {
+    candidateId: string;
+    fromStatus: TaxonomyCandidateStatus;
+    toStatus: TaxonomyCandidateStatus;
+    expectedVersion: number;
+    eventType: TaxonomyReviewEventType;
+    actorUserId: string;
+    actorRoleSnapshot: string;
+    reasonCode?: string | null;
+    note?: string | null;
+    duplicateOfCandidateId?: string | null;
+    duplicateOfSpeciesId?: string | null;
+    clearDuplicateTargets?: boolean;
+    editorialDraft?: Record<string, unknown> | null;
+    withdrawnAtUtc?: string | null;
+    requestId?: string | null;
+    metadata?: Record<string, unknown>;
+    decidedAtUtc?: string;
+  }): { candidate: TaxonomyCandidate; event: TaxonomyReviewEvent } | null {
+    return this.runInTransaction(() => {
+      const now = params.decidedAtUtc ?? nowUtcIso();
+      const setClauses: string[] = [
+        'status = ?',
+        'decision_reason_code = ?',
+        'decision_note = ?',
+        'decided_by_user_id = ?',
+        'decided_at_utc = ?',
+        'row_version = row_version + 1',
+        'updated_at_utc = ?',
+      ];
+      const setParams: Array<string | number | null> = [
+        params.toStatus,
+        params.reasonCode ?? null,
+        params.note ?? null,
+        params.actorUserId,
+        now,
+        now,
+      ];
+
+      if (params.clearDuplicateTargets) {
+        setClauses.push('duplicate_of_candidate_id = NULL');
+        setClauses.push('duplicate_of_species_id = NULL');
+      } else if (
+        params.duplicateOfCandidateId !== undefined ||
+        params.duplicateOfSpeciesId !== undefined
+      ) {
+        setClauses.push('duplicate_of_candidate_id = ?');
+        setParams.push(params.duplicateOfCandidateId ?? null);
+        setClauses.push('duplicate_of_species_id = ?');
+        setParams.push(params.duplicateOfSpeciesId ?? null);
+      }
+
+      if (params.editorialDraft !== undefined) {
+        setClauses.push('editorial_draft_json = ?');
+        setParams.push(params.editorialDraft ? JSON.stringify(params.editorialDraft) : null);
+      }
+
+      if (params.withdrawnAtUtc !== undefined) {
+        setClauses.push('withdrawn_at_utc = ?');
+        setParams.push(params.withdrawnAtUtc);
+      }
+
+      const result = this.db
+        .prepare(
+          `UPDATE taxonomy_candidates
+           SET ${setClauses.join(', ')}
+           WHERE id = ? AND status = ? AND row_version = ?`
+        )
+        .run(...setParams, params.candidateId, params.fromStatus, params.expectedVersion);
+
+      if (result.changes === 0) {
+        return null;
+      }
+
+      const updated = this.getCandidateById(params.candidateId)!;
+      const duplicateTargetId =
+        params.duplicateOfCandidateId ?? params.duplicateOfSpeciesId ?? null;
+      const publishedSpeciesId =
+        params.toStatus === 'WITHDRAWN' ? updated.publishedSpeciesId : null;
+
+      const event = this.appendReviewEvent({
+        candidateId: params.candidateId,
+        eventType: params.eventType,
+        fromStatus: params.fromStatus,
+        toStatus: params.toStatus,
+        actorType: 'ADMIN_USER',
+        actorUserId: params.actorUserId,
+        actorRoleSnapshot: params.actorRoleSnapshot,
+        reasonCode: params.reasonCode ?? null,
+        note: params.note ?? null,
+        publishedSpeciesId,
+        duplicateTargetId,
+        metadata: params.metadata ?? {},
+        requestId: params.requestId ?? null,
+        createdAtUtc: now,
+      });
+
+      return { candidate: updated, event };
+    });
+  }
+
+  /**
+   * Atomically publishes an APPROVED candidate into fish_species.
+   * Uses strictly candidate.canonical_scientific_name for fish_species.scientific_name.
+   * Any failure rolls back fish_species, taxonomy_candidates, and taxonomy_review_events.
+   */
+  public publishCandidateAtomically(params: {
+    candidateId: string;
+    expectedVersion: number;
+    speciesId: string;
+    fishingProfile: EditorialFishingProfileInput;
+    actorUserId: string;
+    actorRoleSnapshot: string;
+    note?: string | null;
+    requestId?: string | null;
+    metadata?: Record<string, unknown>;
+    publishedAtUtc?: string;
+  }):
+    | { outcome: 'OK'; species: FishSpecies; candidate: TaxonomyCandidate; event: TaxonomyReviewEvent }
+    | { outcome: 'CONFLICT'; reason: 'STATUS_OR_VERSION_MISMATCH' | 'SPECIES_ID_EXISTS' } {
+    return this.runInTransaction(() => {
+      const candidate = this.getCandidateById(params.candidateId);
+      if (
+        !candidate ||
+        candidate.status !== 'APPROVED' ||
+        candidate.rowVersion !== params.expectedVersion
+      ) {
+        return { outcome: 'CONFLICT', reason: 'STATUS_OR_VERSION_MISMATCH' as const };
+      }
+
+      if (this.speciesExistsById(params.speciesId)) {
+        return { outcome: 'CONFLICT', reason: 'SPECIES_ID_EXISTS' as const };
+      }
+
+      const now = params.publishedAtUtc ?? nowUtcIso();
+      const profile = params.fishingProfile;
+      const moroccanName =
+        profile.moroccanName !== undefined && profile.moroccanName.trim().length > 0
+          ? profile.moroccanName.trim()
+          : null;
+      const minLegalSizeCm =
+        profile.minLegalSizeCm !== undefined ? profile.minLegalSizeCm : null;
+
+      // 1. Insert official public species row using strictly canonicalScientificName
+      this.db
+        .prepare(
+          `INSERT INTO fish_species (
+            id, common_name, scientific_name, moroccan_name, category,
+            preferred_bait, optimal_tide, optimal_water_temp_min,
+            optimal_water_temp_max, optimal_wind_max_kmh, description, min_legal_size_cm
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.speciesId,
+          profile.commonName,
+          candidate.canonicalScientificName,
+          moroccanName,
+          profile.category,
+          JSON.stringify(profile.preferredBait),
+          profile.optimalTide,
+          profile.optimalWaterTempMin,
+          profile.optimalWaterTempMax,
+          profile.optimalWindMaxKmh,
+          profile.description,
+          minLegalSizeCm
+        );
+
+      // 2. Atomically transition candidate to PUBLISHED with optimistic lock
+      const updateResult = this.db
+        .prepare(
+          `UPDATE taxonomy_candidates
+           SET status = 'PUBLISHED',
+               published_species_id = ?,
+               published_at_utc = ?,
+               decision_reason_code = 'PUBLISHED_BY_ADMIN',
+               decision_note = ?,
+               decided_by_user_id = ?,
+               decided_at_utc = ?,
+               row_version = row_version + 1,
+               updated_at_utc = ?
+           WHERE id = ? AND status = 'APPROVED' AND row_version = ?`
+        )
+        .run(
+          params.speciesId,
+          now,
+          params.note ?? null,
+          params.actorUserId,
+          now,
+          now,
+          params.candidateId,
+          params.expectedVersion
+        );
+
+      if (updateResult.changes === 0) {
+        // Trigger full transaction rollback by throwing
+        throw new Error('CONCURRENT_PUBLISH_CONFLICT');
+      }
+
+      const updatedCandidate = this.getCandidateById(params.candidateId)!;
+
+      // 3. Append immutable PUBLISHED audit event inside the same transaction
+      const event = this.appendReviewEvent({
+        candidateId: params.candidateId,
+        eventType: 'PUBLISHED',
+        fromStatus: 'APPROVED',
+        toStatus: 'PUBLISHED',
+        actorType: 'ADMIN_USER',
+        actorUserId: params.actorUserId,
+        actorRoleSnapshot: params.actorRoleSnapshot,
+        reasonCode: 'PUBLISHED_BY_ADMIN',
+        note: params.note ?? null,
+        publishedSpeciesId: params.speciesId,
+        metadata: {
+          ...(params.metadata ?? {}),
+          editorialConfirmation: true,
+          ...(profile.minLegalSizeReference
+            ? { minLegalSizeReference: profile.minLegalSizeReference }
+            : {}),
+        },
+        requestId: params.requestId ?? null,
+        createdAtUtc: now,
+      });
+
+      const species: FishSpecies = {
+        id: params.speciesId,
+        commonName: profile.commonName,
+        scientificName: candidate.canonicalScientificName,
+        ...(moroccanName !== null ? { moroccanName } : {}),
+        category: profile.category,
+        preferredBait: [...profile.preferredBait],
+        optimalTide: profile.optimalTide,
+        optimalWaterTempMin: profile.optimalWaterTempMin,
+        optimalWaterTempMax: profile.optimalWaterTempMax,
+        optimalWindMaxKmh: profile.optimalWindMaxKmh,
+        description: profile.description,
+        ...(minLegalSizeCm !== null ? { minLegalSizeCm } : {}),
+      };
+
+      return { outcome: 'OK', species, candidate: updatedCandidate, event };
+    });
   }
 }

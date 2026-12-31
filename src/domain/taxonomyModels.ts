@@ -329,6 +329,80 @@ export interface ListTaxonomyCandidatesFilters {
   minScore?: number;
   primarySourceId?: string;
   scientificNameKey?: string;
+  q?: string;
   limit?: number;
   offset?: number;
 }
+
+export const TAXONOMY_ALLOWED_TRANSITIONS: Readonly<
+  Record<TaxonomyCandidateStatus, readonly TaxonomyCandidateStatus[]>
+> = {
+  PENDING_REVIEW: ['APPROVED', 'REJECTED', 'DUPLICATE'],
+  APPROVED: ['PENDING_REVIEW', 'REJECTED', 'DUPLICATE', 'PUBLISHED'],
+  REJECTED: ['PENDING_REVIEW'],
+  DUPLICATE: ['PENDING_REVIEW'],
+  PUBLISHED: ['WITHDRAWN'],
+  WITHDRAWN: ['PENDING_REVIEW'],
+};
+
+export const TAXONOMY_REJECT_REASON_CODES = [
+  'OUT_OF_SCOPE',
+  'NON_MARINE',
+  'INVALID_TAXON',
+  'INSUFFICIENT_EVIDENCE',
+  'SOURCE_ERROR',
+  'OTHER',
+] as const;
+
+export type TaxonomyRejectReasonCode = (typeof TAXONOMY_REJECT_REASON_CODES)[number];
+
+export const TAXONOMY_DUPLICATE_REASON_CODES = [
+  'DUPLICATE_CANDIDATE',
+  'EXISTING_SPECIES',
+  'TAXONOMIC_SYNONYM',
+  'OTHER',
+] as const;
+
+export type TaxonomyDuplicateReasonCode = (typeof TAXONOMY_DUPLICATE_REASON_CODES)[number];
+
+export const TAXONOMY_WITHDRAW_REASON_CODES = [
+  'TAXONOMIC_ERROR',
+  'EDITORIAL_CORRECTION',
+  'LICENSE_ISSUE',
+  'OTHER',
+] as const;
+
+export type TaxonomyWithdrawReasonCode = (typeof TAXONOMY_WITHDRAW_REASON_CODES)[number];
+
+export const TAXONOMY_REOPEN_REASON_CODES = [
+  'NEW_EVIDENCE',
+  'PROVIDER_CONFLICT',
+  'CORRECTION',
+  'REEXAMINATION',
+  'OTHER',
+] as const;
+
+export type TaxonomyReopenReasonCode = (typeof TAXONOMY_REOPEN_REASON_CODES)[number];
+
+export interface TaxonomyCandidateDetail {
+  candidate: TaxonomyCandidate;
+  names: TaxonomyCandidateName[];
+  sourceRecords: TaxonomySourceRecord[];
+  reviewEvents: TaxonomyReviewEvent[];
+  version: number;
+}
+
+export interface EditorialFishingProfileInput {
+  commonName: string;
+  moroccanName?: string;
+  category: 'rock' | 'beach' | 'pelagic' | 'deep_sea';
+  preferredBait: string[];
+  optimalTide: 'Rising' | 'High' | 'Falling' | 'Low';
+  optimalWaterTempMin: number;
+  optimalWaterTempMax: number;
+  optimalWindMaxKmh: number;
+  description: string;
+  minLegalSizeCm?: number;
+  minLegalSizeReference?: string;
+}
+
