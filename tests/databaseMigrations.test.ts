@@ -1064,7 +1064,7 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     };
 
     const before = snapshotSchema();
-    expect(before.version).toBe(7);
+    expect(before.version).toBe(CURRENT_SCHEMA_VERSION);
     for (const col of expectedV3Columns) {
       expect(before.cols).toContain(col);
     }
@@ -1084,11 +1084,11 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     }
 
     expect(caught).toBeInstanceOf(DatabaseMigrationError);
-    expect((caught as DatabaseMigrationError).currentVersion).toBe(7);
+    expect((caught as DatabaseMigrationError).currentVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect((caught as DatabaseMigrationError).targetVersion).toBe(1);
 
     const after = snapshotSchema();
-    expect(after.version).toBe(7);
+    expect(after.version).toBe(CURRENT_SCHEMA_VERSION);
     for (const col of expectedV3Columns) {
       expect(after.cols).toContain(col);
     }
@@ -1188,12 +1188,12 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
     });
 
     const summary = rollbackDatabaseMigrations(db, 2);
-    expect(summary.previousVersion).toBe(7);
+    expect(summary.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect(summary.currentVersion).toBe(2);
-    expect(summary.revertedVersions).toEqual([7, 6, 5, 4, 3]);
+    expect(summary.revertedVersions).toEqual([8, 7, 6, 5, 4, 3]);
     expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
     expect(summary.restoresData).toBe(false);
-    expect(summary.warnings).toHaveLength(3);
+    expect(summary.warnings).toHaveLength(4);
     expect(summary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
     expect(summary.warnings[0]).toMatch(/NOT restored/i);
     expect(getSchemaVersion(db)).toBe(2);
@@ -1233,8 +1233,8 @@ describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
     db.prepare(
       `INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`
     ).run('c-amb', 's-amb', 'u-amb', 'Sargo', '2026-12-18T14:00:00', '2026-01-01T00:00:00.000Z');
-    runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // apply V5: ambiguous values quarantined
-    expect(getSchemaVersion(db)).toBe(7);
+    runDatabaseMigrations(db, SCHEMA_MIGRATIONS); // apply V5+: ambiguous values quarantined
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
     return db;
   }
 
@@ -1404,7 +1404,7 @@ describe('P0-02-R2: ambiguous historical rows & UTC strict guards', () => {
 
     const reopened = new Database(dbPath);
     reopened.pragma('foreign_keys = ON');
-    expect(getSchemaVersion(reopened)).toBe(7);
+    expect(getSchemaVersion(reopened)).toBe(CURRENT_SCHEMA_VERSION);
     const nPersist = reopened
       .prepare(
         `SELECT COUNT(*) as n FROM journal_timestamp_ambiguities WHERE table_name = ? AND row_id = ? AND field = ?`
@@ -1591,7 +1591,7 @@ describe('P0-02-R3: validation calendaire SQL des timestamps UTC', () => {
 
     const reopened = new Database(fpath);
     reopened.pragma('foreign_keys = ON');
-    expect(getSchemaVersion(reopened)).toBe(7);
+    expect(getSchemaVersion(reopened)).toBe(CURRENT_SCHEMA_VERSION);
     // correction explicite vers UTC valide
     expect(() =>
       reopened.prepare(`UPDATE fishing_sessions SET start_time = ? WHERE id = ?`).run(
@@ -1668,39 +1668,38 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
     tempDirs.push(dir);
 
     const db = getDatabase(dbPath);
-    expect(getSchemaVersion(db)).toBe(7);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
 
     db.prepare(
       'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run('u1', 'journal.sessions.create', 'k1', 'hash1', 201, '{}', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
 
     const summary = rollbackDatabaseMigrations(db, 6);
-    expect(summary.previousVersion).toBe(7);
+    expect(summary.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect(summary.currentVersion).toBe(6);
-    expect(summary.revertedVersions).toEqual([7]);
+    expect(summary.revertedVersions).toEqual([8, 7]);
     expect(getSchemaVersion(db)).toBe(6);
 
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
     ).toBeUndefined();
 
-    const users = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
     const species = (db.prepare('SELECT COUNT(*) as c FROM fish_species').get() as { c: number }).c;
     expect(species).toBeGreaterThan(0);
     // users table structure preserved even if empty
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()
     ).toBeDefined();
-    expect(summary.restoresData).toBe(true);
-    expect(summary.rollbackMode).toBe('FULL_DATA_AND_SCHEMA');
+    expect(summary.restoresData).toBe(false);
+    expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
   });
 
-  it('reapplication V7: after rollback to 6, reapplying restores version 7 and the table', () => {
+  it('reapplication V7: after rollback to 6, reapplying restores CURRENT_SCHEMA_VERSION and the table', () => {
     const { dir, dbPath } = createTempDbPath();
     tempDirs.push(dir);
 
     const db = getDatabase(dbPath);
-    expect(getSchemaVersion(db)).toBe(7);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
 
     const rollback = rollbackDatabaseMigrations(db, 6);
     expect(rollback.currentVersion).toBe(6);
@@ -1710,9 +1709,9 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
 
     const reapply = runDatabaseMigrations(db);
     expect(reapply.previousVersion).toBe(6);
-    expect(reapply.currentVersion).toBe(7);
-    expect(reapply.appliedVersions).toEqual([7]);
-    expect(getSchemaVersion(db)).toBe(7);
+    expect(reapply.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(reapply.appliedVersions).toEqual([7, 8]);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
 
     const tableRow = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'")
@@ -1720,7 +1719,7 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
     expect(tableRow).toBeDefined();
   });
 
-  it('compatibilité V1 à V6: migrations 1..6 reach version 6 without idempotency_keys, then V7 applies cleanly', () => {
+  it('compatibilité V1 à V6: migrations 1..6 reach version 6 without idempotency_keys, then V7+ applies cleanly', () => {
     const db = new Database(':memory:');
     openRawDbs.push(db);
 
@@ -1751,11 +1750,11 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
       ).toBeDefined();
     }
 
-    const toV7 = runDatabaseMigrations(db);
-    expect(toV7.previousVersion).toBe(6);
-    expect(toV7.currentVersion).toBe(7);
-    expect(toV7.appliedVersions).toEqual([7]);
-    expect(getSchemaVersion(db)).toBe(7);
+    const toLatest = runDatabaseMigrations(db);
+    expect(toLatest.previousVersion).toBe(6);
+    expect(toLatest.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(toLatest.appliedVersions).toEqual([7, 8]);
+    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
     ).toBeDefined();
@@ -1780,3 +1779,503 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
     expect(count).toBe(1);
   });
 });
+
+describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
+  const tempDirs: string[] = [];
+  const openRawDbs: DatabaseType[] = [];
+
+  const V8_TABLES = [
+    'taxonomy_sources',
+    'taxonomy_candidates',
+    'taxonomy_candidate_names',
+    'taxonomy_source_records',
+    'taxonomy_review_events',
+  ];
+
+  const EXPECTED_FISH_SPECIES_COLUMNS = [
+    'id',
+    'common_name',
+    'scientific_name',
+    'moroccan_name',
+    'category',
+    'preferred_bait',
+    'optimal_tide',
+    'optimal_water_temp_min',
+    'optimal_water_temp_max',
+    'optimal_wind_max_kmh',
+    'description',
+    'min_legal_size_cm',
+  ];
+
+  const TS = '2026-12-31T10:00:00.000Z';
+  const SHA = 'a'.repeat(64);
+
+  function openV8MemoryDb(): DatabaseType {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    setDatabaseForTesting(db);
+    return db;
+  }
+
+  afterEach(() => {
+    closeDatabase();
+    while (openRawDbs.length > 0) {
+      const db = openRawDbs.pop()!;
+      if (db.open) {
+        db.close();
+      }
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('initializes fresh database to V8 with all 5 taxonomy tables and untouched fish_species schema', () => {
+    const { dir, dbPath } = createTempDbPath();
+    tempDirs.push(dir);
+
+    const db = getDatabase(dbPath);
+    expect(CURRENT_SCHEMA_VERSION).toBe(8);
+    expect(getSchemaVersion(db)).toBe(8);
+
+    for (const table of V8_TABLES) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
+      ).toBeDefined();
+    }
+
+    const fishCols = (
+      db.prepare('PRAGMA table_info("fish_species")').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(fishCols).toEqual(EXPECTED_FISH_SPECIES_COLUMNS);
+  });
+
+  it('upgrades V7 -> V8 additively while preserving fish_species, users, sessions, catches, and idempotency keys', () => {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    db.pragma('foreign_keys = ON');
+
+    const v7Summary = runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 7));
+    expect(v7Summary.currentVersion).toBe(7);
+
+    db.prepare(
+      'INSERT INTO users (id, email, password_hash, name, created_at, role) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('u-v7', 'v7@example.com', 'hash', 'V7 User', TS, 'ADMIN');
+    db.prepare(
+      'INSERT INTO fishing_sessions (id, user_id, title, spot_name, latitude, longitude, start_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run('s-v7', 'u-v7', 'Morning Trip', 'Rabat', 34.02, -6.83, TS, TS);
+    db.prepare(
+      'INSERT INTO catch_records (id, session_id, user_id, species_name, caught_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('c-v7', 's-v7', 'u-v7', 'Loubina', TS, TS);
+    db.prepare(
+      `INSERT INTO fish_species (
+        id, common_name, scientific_name, moroccan_name, category, preferred_bait,
+        optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh,
+        description, min_legal_size_cm
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'sp-v7',
+      'Test Fish',
+      'Testus piscis',
+      'Testou',
+      'rock',
+      '["Shrimp"]',
+      'Rising',
+      14,
+      22,
+      25,
+      'Preserved V7 species row.',
+      30
+    );
+
+    const beforeFishCols = (
+      db.prepare('PRAGMA table_info("fish_species")').all() as Array<{ name: string; type: string }>
+    );
+
+    const upgrade = runDatabaseMigrations(db);
+    expect(upgrade.previousVersion).toBe(7);
+    expect(upgrade.currentVersion).toBe(8);
+    expect(upgrade.appliedVersions).toEqual([8]);
+
+    expect(
+      db.prepare('PRAGMA table_info("fish_species")').all() as Array<{ name: string; type: string }>
+    ).toEqual(beforeFishCols);
+    expect(db.prepare('SELECT email FROM users WHERE id = ?').get('u-v7')).toEqual({
+      email: 'v7@example.com',
+    });
+    expect(db.prepare('SELECT title FROM fishing_sessions WHERE id = ?').get('s-v7')).toEqual({
+      title: 'Morning Trip',
+    });
+    expect(db.prepare('SELECT species_name FROM catch_records WHERE id = ?').get('c-v7')).toEqual({
+      species_name: 'Loubina',
+    });
+    expect(db.prepare('SELECT common_name FROM fish_species WHERE id = ?').get('sp-v7')).toEqual({
+      common_name: 'Test Fish',
+    });
+  });
+
+  it('seeds the 3 institutional sources idempotently and keeps FishBase disabled and non-commercial', () => {
+    const db = openV8MemoryDb();
+
+    const sources = db
+      .prepare('SELECT id, provider_kind, is_enabled, commercial_use_allowed FROM taxonomy_sources ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      provider_kind: string;
+      is_enabled: number;
+      commercial_use_allowed: number;
+    }>;
+
+    expect(sources).toEqual([
+      { id: 'fao-asfis', provider_kind: 'BATCH_CSV', is_enabled: 0, commercial_use_allowed: 1 },
+      { id: 'fishbase', provider_kind: 'BATCH_PARQUET', is_enabled: 0, commercial_use_allowed: 0 },
+      { id: 'worms', provider_kind: 'REST_API', is_enabled: 0, commercial_use_allowed: 1 },
+    ]);
+
+    // Re-running migrations is a no-op and preserves exact seeded rows
+    const rerun = runDatabaseMigrations(db);
+    expect(rerun.appliedVersions).toEqual([]);
+    const fishbase = db
+      .prepare('SELECT is_enabled, commercial_use_allowed FROM taxonomy_sources WHERE id = ?')
+      .get('fishbase') as { is_enabled: number; commercial_use_allowed: number };
+    expect(fishbase).toEqual({ is_enabled: 0, commercial_use_allowed: 0 });
+  });
+
+  it('rolls back V8 -> V7 as SCHEMA_ONLY with explicit warning while preserving fish_species and V1-V7 data', () => {
+    const db = openV8MemoryDb();
+    const speciesBefore = db.prepare('SELECT * FROM fish_species ORDER BY id').all();
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc
+      ) VALUES (?, 'PENDING_REVIEW', ?, ?, ?, ?)`
+    ).run('tc-rb-1', 'Dentex dentex', 'dentex dentex', TS, TS);
+
+    const summary = rollbackDatabaseMigrations(db, 7);
+    expect(summary.previousVersion).toBe(8);
+    expect(summary.currentVersion).toBe(7);
+    expect(summary.revertedVersions).toEqual([8]);
+    expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
+    expect(summary.restoresData).toBe(false);
+    expect(summary.warnings).toHaveLength(1);
+    expect(summary.warnings[0]).toMatch(/SCHEMA_ONLY/i);
+    expect(summary.warnings[0]).toMatch(/taxonomy_/i);
+    expect(summary.warnings[0]).toMatch(/NOT restored/i);
+    expect(getSchemaVersion(db)).toBe(7);
+
+    for (const table of V8_TABLES) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
+      ).toBeUndefined();
+    }
+
+    expect(db.prepare('SELECT * FROM fish_species ORDER BY id').all()).toEqual(speciesBefore);
+
+    // Reapplying V8 succeeds cleanly and re-seeds institutional sources
+    const reapplied = runDatabaseMigrations(db);
+    expect(reapplied.appliedVersions).toEqual([8]);
+    expect(getSchemaVersion(db)).toBe(8);
+    expect(
+      (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_sources').get() as { c: number }).c
+    ).toBe(3);
+  });
+
+  it('enforces CHECK, JSON, SHA-256, UNIQUE, partial UNIQUE, and FK constraints on V8 tables', () => {
+    const db = openV8MemoryDb();
+
+    // Invalid candidate status
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (id, status, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc)
+           VALUES ('tc-bad-status', 'AUTO_PUBLISHED', 'A b', 'a b', ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // Invalid match_score (> 100)
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (id, canonical_scientific_name, scientific_name_key, match_score, created_at_utc, updated_at_utc)
+           VALUES ('tc-bad-score', 'A b', 'a b', 101, ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // Invalid JSON object / array checks
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (id, canonical_scientific_name, scientific_name_key, classification_json, created_at_utc, updated_at_utc)
+           VALUES ('tc-bad-json', 'A b', 'a b', '["not-an-object"]', ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // Invalid UTC timestamp trigger
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (id, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc)
+           VALUES ('tc-bad-ts', 'A b', 'a b', '2026-12-31T10:00:00Z', ?)`
+        )
+        .run(TS)
+    ).toThrow();
+
+    // Valid candidates
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, primary_source_id, primary_external_id, created_at_utc, updated_at_utc
+      ) VALUES ('tc-1', 'PENDING_REVIEW', 'Dicentrarchus labrax', 'dicentrarchus labrax', 'worms', '126975', ?, ?)`
+    ).run(TS, TS);
+
+    // Partial UNIQUE uq_taxonomy_candidates_primary_ext rejects duplicate active external ID
+    expect(
+      getSqliteErrorCode(
+        (() => {
+          try {
+            db.prepare(
+              `INSERT INTO taxonomy_candidates (
+                id, status, canonical_scientific_name, scientific_name_key, primary_source_id, primary_external_id, created_at_utc, updated_at_utc
+              ) VALUES ('tc-dup-ext', 'PENDING_REVIEW', 'Dicentrarchus labrax', 'dicentrarchus labrax', 'worms', '126975', ?, ?)`
+            ).run(TS, TS);
+          } catch (err) {
+            return err;
+          }
+          return undefined;
+        })()
+      )
+    ).toBe('SQLITE_CONSTRAINT_UNIQUE');
+
+    // Allowed once prior candidate is REJECTED
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, primary_source_id, primary_external_id, created_at_utc, updated_at_utc
+      ) VALUES ('tc-rej', 'REJECTED', 'Dicentrarchus labrax', 'dicentrarchus labrax', 'worms', '126975', ?, ?)`
+    ).run(TS, TS);
+
+    // DUPLICATE requires XOR target
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (
+            id, status, canonical_scientific_name, scientific_name_key, duplicate_of_candidate_id, duplicate_of_species_id, created_at_utc, updated_at_utc
+          ) VALUES ('tc-bad-dup', 'DUPLICATE', 'A b', 'a b', 'tc-1', 'sea-bass', ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // PUBLISHED requires published_species_id and published_at_utc
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (
+            id, status, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc
+          ) VALUES ('tc-bad-pub', 'PUBLISHED', 'A b', 'a b', ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // Partial UNIQUE uq_taxonomy_candidates_active_published_species
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, published_species_id, published_at_utc, created_at_utc, updated_at_utc
+      ) VALUES ('tc-pub-1', 'PUBLISHED', 'Dicentrarchus labrax', 'dicentrarchus labrax', 'sea-bass', ?, ?, ?)`
+    ).run(TS, TS, TS);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (
+            id, status, canonical_scientific_name, scientific_name_key, published_species_id, published_at_utc, created_at_utc, updated_at_utc
+          ) VALUES ('tc-pub-2', 'PUBLISHED', 'Morone labrax', 'morone labrax', 'sea-bass', ?, ?, ?)`
+        )
+        .run(TS, TS, TS)
+    ).toThrow();
+
+    // WITHDRAWN requires withdrawn_at_utc
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidates (
+            id, status, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc
+          ) VALUES ('tc-bad-wd', 'WITHDRAWN', 'A b', 'a b', ?, ?)`
+        )
+        .run(TS, TS)
+    ).toThrow();
+
+    // Source record SHA-256 hex check + UNIQUE (source_id, external_id, payload_sha256)
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_source_records (
+            id, source_id, candidate_id, external_id, external_scientific_name, normalized_payload_json, payload_sha256, attribution_text, fetched_at_utc
+          ) VALUES ('tsr-bad', 'worms', 'tc-1', '126975', 'Dicentrarchus labrax', '{}', 'not-sha256', 'WoRMS', ?)`
+        )
+        .run(TS)
+    ).toThrow();
+
+    db.prepare(
+      `INSERT INTO taxonomy_source_records (
+        id, source_id, candidate_id, external_id, external_scientific_name, normalized_payload_json, payload_sha256, attribution_text, fetched_at_utc
+      ) VALUES ('tsr-1', 'worms', 'tc-1', '126975', 'Dicentrarchus labrax', '{"ok":true}', ?, 'WoRMS', ?)`
+    ).run(SHA, TS);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_source_records (
+            id, source_id, candidate_id, external_id, external_scientific_name, normalized_payload_json, payload_sha256, attribution_text, fetched_at_utc
+          ) VALUES ('tsr-dup', 'worms', 'tc-1', '126975', 'Dicentrarchus labrax', '{"ok":true}', ?, 'WoRMS', ?)`
+        )
+        .run(SHA, TS)
+    ).toThrow();
+
+    // ON DELETE RESTRICT on taxonomy_sources when referenced
+    expect(() => db.prepare('DELETE FROM taxonomy_sources WHERE id = ?').run('worms')).toThrow();
+
+    // ON DELETE CASCADE on taxonomy_candidate_names and ON DELETE SET NULL on taxonomy_source_records
+    db.prepare(
+      `INSERT INTO taxonomy_candidate_names (
+        id, candidate_id, source_record_id, name_type, language_tag, script, raw_name, normalized_name, search_key, provenance_origin, created_at_utc
+      ) VALUES ('tcn-1', 'tc-1', 'tsr-1', 'VERNACULAR', 'ary-Latn', 'LATN', 'Loubina', 'loubina', 'loubina', 'EXTERNAL_SOURCE', ?)`
+    ).run(TS);
+
+    // Duplicate name tuple rejected
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_candidate_names (
+            id, candidate_id, source_record_id, name_type, language_tag, script, raw_name, normalized_name, search_key, provenance_origin, created_at_utc
+          ) VALUES ('tcn-dup', 'tc-1', 'tsr-1', 'VERNACULAR', 'ary-Latn', 'LATN', 'Loubina', 'loubina', 'loubina', 'EXTERNAL_SOURCE', ?)`
+        )
+        .run(TS)
+    ).toThrow();
+
+    // Deleting candidate without review events cascades names and nulls source record FK
+    db.prepare('DELETE FROM taxonomy_candidates WHERE id = ?').run('tc-1');
+    expect(db.prepare('SELECT id FROM taxonomy_candidate_names WHERE id = ?').get('tcn-1')).toBeUndefined();
+    expect(
+      (db.prepare('SELECT candidate_id FROM taxonomy_source_records WHERE id = ?').get('tsr-1') as {
+        candidate_id: string | null;
+      }).candidate_id
+    ).toBeNull();
+  });
+
+  it('enforces append-only immutability on taxonomy_review_events with controlled ON DELETE SET NULL exception for actor_user_id', () => {
+    const db = openV8MemoryDb();
+
+    db.prepare(
+      'INSERT INTO users (id, email, password_hash, name, created_at, role) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('admin-1', 'admin@example.com', 'hash', 'Admin One', TS, 'ADMIN');
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, created_at_utc, updated_at_utc
+      ) VALUES ('tc-audit', 'PENDING_REVIEW', 'Sparus aurata', 'sparus aurata', ?, ?)`
+    ).run(TS, TS);
+
+    // Reject ADMIN_USER event without actor_user_id
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_review_events (
+            id, candidate_id, event_type, from_status, to_status, actor_type, actor_user_id, created_at_utc
+          ) VALUES ('tre-bad-admin', 'tc-audit', 'CREATED', NULL, 'PENDING_REVIEW', 'ADMIN_USER', NULL, ?)`
+        )
+        .run(TS)
+    ).toThrow();
+
+    // Reject REJECTED without reason_code
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO taxonomy_review_events (
+            id, candidate_id, event_type, from_status, to_status, actor_type, actor_user_id, reason_code, created_at_utc
+          ) VALUES ('tre-bad-reason', 'tc-audit', 'REJECTED', 'PENDING_REVIEW', 'REJECTED', 'ADMIN_USER', 'admin-1', NULL, ?)`
+        )
+        .run(TS)
+    ).toThrow();
+
+    // Insert valid CREATED event
+    db.prepare(
+      `INSERT INTO taxonomy_review_events (
+        id, candidate_id, event_type, from_status, to_status, actor_type, actor_user_id, actor_role_snapshot, note, metadata_json, created_at_utc
+      ) VALUES ('tre-1', 'tc-audit', 'CREATED', NULL, 'PENDING_REVIEW', 'ADMIN_USER', 'admin-1', 'ADMIN', 'Initial entry', '{"score":80}', ?)`
+    ).run(TS);
+
+    // DELETE on taxonomy_review_events MUST be blocked
+    expect(
+      getSqliteErrorCode(
+        (() => {
+          try {
+            db.prepare('DELETE FROM taxonomy_review_events WHERE id = ?').run('tre-1');
+          } catch (err) {
+            return err;
+          }
+          return undefined;
+        })()
+      )
+    ).toBe('SQLITE_CONSTRAINT_TRIGGER');
+
+    // DELETE on parent candidate MUST be blocked by ON DELETE RESTRICT
+    expect(() => db.prepare('DELETE FROM taxonomy_candidates WHERE id = ?').run('tc-audit')).toThrow();
+
+    // UPDATE of note or any non-actor column MUST be blocked
+    expect(
+      getSqliteErrorCode(
+        (() => {
+          try {
+            db.prepare('UPDATE taxonomy_review_events SET note = ? WHERE id = ?').run('Tampered', 'tre-1');
+          } catch (err) {
+            return err;
+          }
+          return undefined;
+        })()
+      )
+    ).toBe('SQLITE_CONSTRAINT_TRIGGER');
+
+    // Manual UPDATE setting actor_user_id = NULL while user STILL EXISTS MUST be blocked
+    expect(
+      getSqliteErrorCode(
+        (() => {
+          try {
+            db.prepare('UPDATE taxonomy_review_events SET actor_user_id = NULL WHERE id = ?').run('tre-1');
+          } catch (err) {
+            return err;
+          }
+          return undefined;
+        })()
+      )
+    ).toBe('SQLITE_CONSTRAINT_TRIGGER');
+
+    // Deleting the user account MUST succeed via ON DELETE SET NULL, nullifying ONLY actor_user_id
+    expect(() => db.prepare('DELETE FROM users WHERE id = ?').run('admin-1')).not.toThrow();
+
+    const eventAfterUserDelete = db
+      .prepare('SELECT actor_user_id, actor_role_snapshot, note, metadata_json, created_at_utc FROM taxonomy_review_events WHERE id = ?')
+      .get('tre-1') as {
+      actor_user_id: string | null;
+      actor_role_snapshot: string | null;
+      note: string | null;
+      metadata_json: string;
+      created_at_utc: string;
+    };
+
+    expect(eventAfterUserDelete).toEqual({
+      actor_user_id: null,
+      actor_role_snapshot: 'ADMIN',
+      note: 'Initial entry',
+      metadata_json: '{"score":80}',
+      created_at_utc: TS,
+    });
+
+    // Subsequent UPDATE on the nullified row MUST still be blocked
+    expect(() =>
+      db.prepare('UPDATE taxonomy_review_events SET note = ? WHERE id = ?').run('Late tamper', 'tre-1')
+    ).toThrow();
+  });
+});
+

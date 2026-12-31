@@ -144,6 +144,10 @@ export const HYDROGRAPHIC_READ_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 export const HYDROGRAPHIC_READ_RATE_LIMIT_MAX = 60; // 60 requests per IP per minute
 export const HYDROGRAPHIC_READ_UNKNOWN_IP_KEY = 'hydrographic-read:unknown-ip';
 
+export const ENCYCLOPEDIA_SEARCH_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const ENCYCLOPEDIA_SEARCH_RATE_LIMIT_MAX = 60; // 60 requests per IP per minute
+export const ENCYCLOPEDIA_SEARCH_UNKNOWN_IP_KEY = 'encyclopedia-search:unknown-ip';
+
 export interface PublicRateLimiterOptions {
   windowMs?: number;
   max?: number;
@@ -241,8 +245,21 @@ export function createHydrographicReadRateLimiter(
   });
 }
 
+export function createEncyclopediaSearchRateLimiter(
+  options?: PublicRateLimiterOptions
+): RateLimitRequestHandler {
+  return createPublicIpRateLimiter({
+    defaultWindowMs: ENCYCLOPEDIA_SEARCH_RATE_LIMIT_WINDOW_MS,
+    defaultMax: ENCYCLOPEDIA_SEARCH_RATE_LIMIT_MAX,
+    unknownIpKey: ENCYCLOPEDIA_SEARCH_UNKNOWN_IP_KEY,
+    errorMessage: 'Too many encyclopedia search requests from this IP, please try again shortly',
+    options,
+  });
+}
+
 export const marineForecastRateLimiter = createMarineForecastRateLimiter();
 export const marineTidesRateLimiter = createMarineTidesRateLimiter();
 export const fishingScoreRateLimiter = createFishingScoreRateLimiter();
 export const hydrographicReadRateLimiter = createHydrographicReadRateLimiter();
+export const encyclopediaSearchRateLimiter = createEncyclopediaSearchRateLimiter();
 

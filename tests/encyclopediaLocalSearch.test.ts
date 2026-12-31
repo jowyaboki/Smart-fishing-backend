@@ -1,0 +1,393 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import express from 'express';
+import request from 'supertest';
+import Database, { Database as DatabaseType } from 'better-sqlite3';
+import { ipKeyGenerator } from 'express-rate-limit';
+import { createApp } from '../src/app';
+import { closeDatabase, setDatabaseForTesting } from '../src/data/database';
+import { TaxonomyRepository } from '../src/data/taxonomyRepository';
+import {
+  ENCYCLOPEDIA_SEARCH_RATE_LIMIT_MAX,
+  ENCYCLOPEDIA_SEARCH_RATE_LIMIT_WINDOW_MS,
+  ENCYCLOPEDIA_SEARCH_UNKNOWN_IP_KEY,
+  createEncyclopediaSearchRateLimiter,
+  encyclopediaSearchRateLimiter,
+} from '../src/middlewares/rateLimiter';
+import { createEncyclopediaRouter } from '../src/routes/encyclopediaRoutes';
+import { errorHandler } from '../src/middlewares/errorHandler';
+import { normalizeMultilingualName, normalizeScientificName } from '../src/services/encyclopedia/nameNormalization';
+
+const TS = '2026-12-31T11:00:00.000Z';
+
+function seedPublishedTaxonomyNames(db: DatabaseType): void {
+  const repo = new TaxonomyRepository(db);
+
+  // Published candidate linked to existing sea-bass with Arabic, Darija Arabic, and scientific synonym
+  const pubBass = repo.createCandidate({
+    status: 'PUBLISHED',
+    canonicalScientificName: 'Dicentrarchus labrax',
+    scientificNameKey: 'dicentrarchus labrax',
+    publishedSpeciesId: 'sea-bass',
+    publishedAtUtc: TS,
+    createdAtUtc: TS,
+    updatedAtUtc: TS,
+  });
+
+  const arName = normalizeMultilingualName('القاروص الأوروبي', 'ar');
+  const aryArabName = normalizeMultilingualName('لوبينة', 'ary-Arab');
+  const synSci = normalizeScientificName('Morone labrax');
+
+  repo.addCandidateNamesBulk([
+    {
+      candidateId: pubBass.id,
+      nameType: 'VERNACULAR',
+      languageTag: 'ar',
+      script: 'ARAB',
+      rawName: arName.rawName,
+      normalizedName: arName.normalizedName,
+      searchKey: arName.searchKey,
+      isPreferred: true,
+      provenanceOrigin: 'EDITORIAL_CURATED',
+      createdAtUtc: TS,
+    },
+    {
+      candidateId: pubBass.id,
+      nameType: 'VERNACULAR',
+      languageTag: 'ary-Arab',
+      script: 'ARAB',
+      rawName: aryArabName.rawName,
+      normalizedName: aryArabName.normalizedName,
+      searchKey: aryArabName.searchKey,
+      isPreferred: true,
+      provenanceOrigin: 'EDITORIAL_CURATED',
+      createdAtUtc: TS,
+    },
+    {
+      candidateId: pubBass.id,
+      nameType: 'SCIENTIFIC_SYNONYM',
+      languageTag: 'la-x-taxon',
+      script: 'LATN',
+      rawName: synSci.rawName,
+      normalizedName: synSci.scientificNameKey,
+      searchKey: synSci.scientificNameKey,
+      provenanceOrigin: 'EXTERNAL_SOURCE',
+      createdAtUtc: TS,
+    },
+  ]);
+
+  // Published second species sharing ambiguous vernacular name "Sar"
+  db.prepare(
+    `INSERT INTO fish_species (
+      id, common_name, scientific_name, moroccan_name, category, preferred_bait,
+      optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh,
+      description, min_legal_size_cm
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    'two-banded-bream',
+    'Common Two-banded Seabream',
+    'Diplodus vulgaris',
+    'Sar (Haddad)',
+    'rock',
+    '["Shrimp"]',
+    'Rising',
+    14,
+    22,
+    28,
+    'Closely related sparid commonly called Sar along Moroccan shores.',
+    18
+  );
+
+  // Unpublished candidates across ALL non-published statuses — MUST NEVER be exposed!
+  const unpublishedStatuses = [
+    { id: 'tc-pending', status: 'PENDING_REVIEW', sci: 'Secretus pendens', name: 'PendingFishToken' },
+    { id: 'tc-approved', status: 'APPROVED', sci: 'Secretus approbatus', name: 'ApprovedFishToken' },
+    { id: 'tc-rejected', status: 'REJECTED', sci: 'Secretus rejectus', name: 'RejectedFishToken' },
+    { id: 'tc-duplicate', status: 'DUPLICATE', sci: 'Secretus duplicatus', name: 'DuplicateFishToken', dupSpecies: 'sea-bass' },
+    { id: 'tc-withdrawn', status: 'WITHDRAWN', sci: 'Secretus retractus', name: 'WithdrawnFishToken', withdrawnAt: TS },
+  ] as const;
+
+  for (const item of unpublishedStatuses) {
+    const norm = normalizeMultilingualName(item.name, 'ary-Latn');
+    const c = repo.createCandidate({
+      id: item.id,
+      status: item.status,
+      canonicalScientificName: item.sci,
+      scientificNameKey: item.sci.toLowerCase(),
+      duplicateOfSpeciesId: 'dupSpecies' in item ? item.dupSpecies : null,
+      withdrawnAtUtc: 'withdrawnAt' in item ? item.withdrawnAt : null,
+      createdAtUtc: TS,
+      updatedAtUtc: TS,
+    });
+    repo.addCandidateName({
+      candidateId: c.id,
+      nameType: 'VERNACULAR',
+      languageTag: 'ary-Latn',
+      script: 'LATN',
+      rawName: norm.rawName,
+      normalizedName: norm.normalizedName,
+      searchKey: norm.searchKey,
+      translitKey: norm.translitKey,
+      provenanceOrigin: 'EXTERNAL_SOURCE',
+      createdAtUtc: TS,
+    });
+  }
+}
+
+async function resetEncyclopediaSearchLimiter(): Promise<void> {
+  const keys = [
+    ipKeyGenerator('127.0.0.1'),
+    ipKeyGenerator('::1'),
+    ENCYCLOPEDIA_SEARCH_UNKNOWN_IP_KEY,
+  ];
+  for (const key of keys) {
+    await Promise.resolve(encyclopediaSearchRateLimiter.resetKey(key));
+  }
+}
+
+describe('Encyclopedia Local Multilingual Search API (ENC-02)', () => {
+  let db: DatabaseType;
+
+  beforeEach(async () => {
+    await resetEncyclopediaSearchLimiter();
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    setDatabaseForTesting(db);
+    seedPublishedTaxonomyNames(db);
+  });
+
+  afterEach(async () => {
+    closeDatabase();
+    await resetEncyclopediaSearchLimiter();
+  });
+
+  it('returns 200 for valid queries across FR, EN, AR, Darija Arabic, Darija Latin, and scientific names/synonyms', async () => {
+    const app = createApp();
+
+    // Darija Latin exact
+    const loubina = await request(app).get('/api/v1/encyclopedia/search?q=loubina');
+    expect(loubina.status).toBe(200);
+    expect(loubina.body.searchBackend).toBe('indexed_sql');
+    expect(loubina.body.count).toBe(1);
+    expect(loubina.body.ambiguous).toBe(false);
+    expect(loubina.body.results[0].species.id).toBe('sea-bass');
+    expect(loubina.body.results[0].match.kind).toBe('EXACT_VERNACULAR');
+
+    // Darija Latin transliteration variant
+    const lubina = await request(app).get('/api/v1/encyclopedia/search?q=lubina');
+    expect(lubina.status).toBe(200);
+    expect(lubina.body.count).toBe(1);
+    expect(lubina.body.results[0].species.id).toBe('sea-bass');
+    expect(lubina.body.results[0].match.kind).toBe('TRANSLITERATION');
+
+    // French alias
+    const fr = await request(app).get('/api/v1/encyclopedia/search?q=loup%20de%20mer');
+    expect(fr.status).toBe(200);
+    expect(fr.body.results[0].species.id).toBe('sea-bass');
+
+    // English common name
+    const en = await request(app).get('/api/v1/encyclopedia/search?q=gilt-head%20bream');
+    expect(en.status).toBe(200);
+    expect(en.body.results[0].species.id).toBe('gilt-head-bream');
+
+    // Standard Arabic with tashkil & alef variants
+    const ar = await request(app)
+      .get('/api/v1/encyclopedia/search')
+      .query({ q: 'الْقَارُوصُ الاوروبي', lang: 'ar' });
+    expect(ar.status).toBe(200);
+    expect(ar.body.count).toBe(1);
+    expect(ar.body.results[0].species.id).toBe('sea-bass');
+
+    // Darija Arabic with ta marbuta variation (ة -> ه)
+    const aryArab = await request(app)
+      .get('/api/v1/encyclopedia/search')
+      .query({ q: 'لوبينه', lang: 'ary-Arab' });
+    expect(aryArab.status).toBe(200);
+    expect(aryArab.body.count).toBe(1);
+    expect(aryArab.body.results[0].species.id).toBe('sea-bass');
+
+    // Scientific name with taxonomic authority stripped
+    const sci = await request(app)
+      .get('/api/v1/encyclopedia/search')
+      .query({ q: 'Dicentrarchus labrax (Linnaeus, 1758)', lang: 'la-x-taxon' });
+    expect(sci.status).toBe(200);
+    expect(sci.body.results[0].species.id).toBe('sea-bass');
+    expect(sci.body.results[0].match.kind).toBe('EXACT_SCIENTIFIC');
+
+    // Scientific synonym linked to PUBLISHED candidate
+    const syn = await request(app)
+      .get('/api/v1/encyclopedia/search')
+      .query({ q: 'Morone labrax' });
+    expect(syn.status).toBe(200);
+    expect(syn.body.results[0].species.id).toBe('sea-bass');
+    expect(syn.body.results[0].match.kind).toBe('EXACT_SYNONYM');
+  });
+
+  it('flags ambiguous matches without merging distinct species and handles open nomenclature (sp.)', async () => {
+    const app = createApp();
+
+    const sar = await request(app).get('/api/v1/encyclopedia/search?q=Sar');
+    expect(sar.status).toBe(200);
+    expect(sar.body.ambiguous).toBe(true);
+    expect(sar.body.count).toBe(3);
+    expect(sar.body.results.map((r: any) => r.species.id)).toEqual([
+      'two-banded-bream',
+      'white-seabream',
+      'atlantic-bonito',
+    ]);
+    expect(sar.body.results.map((r: any) => r.match.kind)).toEqual([
+      'EXACT_VERNACULAR',
+      'EXACT_VERNACULAR',
+      'PREFIX',
+    ]);
+
+    const openNom = await request(app).get('/api/v1/encyclopedia/search?q=Diplodus%20sp.');
+    expect(openNom.status).toBe(200);
+    expect(openNom.body.ambiguous).toBe(true);
+    expect(openNom.body.count).toBe(2);
+    expect(openNom.body.results.every((r: any) => r.match.kind === 'OPEN_NOMENCLATURE')).toBe(true);
+  });
+
+  it('respects category and limit filters deterministically', async () => {
+    const app = createApp();
+
+    const limited = await request(app).get('/api/v1/encyclopedia/search?q=Sar&limit=1');
+    expect(limited.status).toBe(200);
+    expect(limited.body.count).toBe(1);
+    expect(limited.body.ambiguous).toBe(true);
+
+    const beachOnly = await request(app).get('/api/v1/encyclopedia/search?q=Sar&category=beach');
+    expect(beachOnly.status).toBe(200);
+    expect(beachOnly.body.count).toBe(0);
+  });
+
+  it('never exposes PENDING_REVIEW, APPROVED, REJECTED, DUPLICATE, or WITHDRAWN candidates', async () => {
+    const app = createApp();
+    const secretTokens = [
+      'PendingFishToken',
+      'ApprovedFishToken',
+      'RejectedFishToken',
+      'DuplicateFishToken',
+      'WithdrawnFishToken',
+      'Secretus pendens',
+      'Secretus approbatus',
+      'Secretus rejectus',
+      'Secretus duplicatus',
+      'Secretus retractus',
+    ];
+
+    for (const token of secretTokens) {
+      const res = await request(app).get('/api/v1/encyclopedia/search').query({ q: token });
+      expect(res.status).toBe(200);
+      expect(res.body.count).toBe(0);
+      expect(res.body.results).toEqual([]);
+    }
+  });
+
+  it('rejects invalid query parameters strictly with 400', async () => {
+    const app = createApp();
+
+    const badQueries = [
+      '/api/v1/encyclopedia/search',
+      '/api/v1/encyclopedia/search?q=',
+      '/api/v1/encyclopedia/search?q=%20%20',
+      `/api/v1/encyclopedia/search?q=${'a'.repeat(121)}`,
+      '/api/v1/encyclopedia/search?q=loubina&lang=de',
+      '/api/v1/encyclopedia/search?q=loubina&category=freshwater',
+      '/api/v1/encyclopedia/search?q=loubina&limit=0',
+      '/api/v1/encyclopedia/search?q=loubina&limit=51',
+      '/api/v1/encyclopedia/search?q=loubina&limit=abc',
+      '/api/v1/encyclopedia/search?q=loubina&unknown=1',
+      '/api/v1/encyclopedia/search?q=loubina&q=sar',
+    ];
+
+    for (const url of badQueries) {
+      const res = await request(app).get(url);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Validation failed');
+    }
+  });
+
+  it('enforces encyclopediaSearchRateLimiter with standard RateLimit headers, no legacy headers, and 429', async () => {
+    expect(ENCYCLOPEDIA_SEARCH_RATE_LIMIT_WINDOW_MS).toBe(60 * 1000);
+    expect(ENCYCLOPEDIA_SEARCH_RATE_LIMIT_MAX).toBe(60);
+    expect(ENCYCLOPEDIA_SEARCH_UNKNOWN_IP_KEY).not.toBe('127.0.0.1');
+
+    const testApp = express();
+    testApp.use((req, _res, next) => {
+      if (req.headers['x-simulate-missing-ip'] === '1') {
+        Object.defineProperty(req, 'ip', { value: undefined, configurable: true });
+        Object.defineProperty(req, 'socket', {
+          value: { remoteAddress: undefined },
+          configurable: true,
+        });
+      }
+      next();
+    });
+    testApp.use(
+      '/api/v1/encyclopedia',
+      createEncyclopediaRouter({
+        searchRateLimiter: createEncyclopediaSearchRateLimiter({ max: 2 }),
+      })
+    );
+    testApp.use(errorHandler);
+
+    const r1 = await request(testApp).get('/api/v1/encyclopedia/search?q=loubina');
+    expect(r1.status).toBe(200);
+    expect(r1.headers['ratelimit-limit']).toBe('2');
+    expect(r1.headers['ratelimit-remaining']).toBe('1');
+    expect(r1.headers['x-ratelimit-limit']).toBeUndefined();
+
+    const r2 = await request(testApp).get('/api/v1/encyclopedia/search?q=loubina');
+    expect(r2.status).toBe(200);
+    expect(r2.headers['ratelimit-remaining']).toBe('0');
+
+    const blocked = await request(testApp).get('/api/v1/encyclopedia/search?q=loubina');
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers['retry-after']).toBeDefined();
+    expect(blocked.body).toEqual({
+      error: 'Too many encyclopedia search requests from this IP, please try again shortly',
+    });
+
+    // Missing-IP bucket is isolated from localhost
+    const missingIpOk = await request(testApp)
+      .get('/api/v1/encyclopedia/search?q=loubina')
+      .set('x-simulate-missing-ip', '1');
+    expect(missingIpOk.status).toBe(200);
+  });
+
+  it('does not persist raw user queries anywhere in SQLite and preserves the 4 historical endpoints', async () => {
+    const app = createApp();
+    const countAllTables = () => {
+      const tables = (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>
+      ).map((t) => t.name);
+      return tables.map((t) => ({
+        table: t,
+        count: (db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get() as { c: number }).c,
+      }));
+    };
+
+    const before = countAllTables();
+    const res = await request(app).get('/api/v1/encyclopedia/search?q=loubina-secret-query-99');
+    expect(res.status).toBe(200);
+    expect(countAllTables()).toEqual(before);
+
+    // Historical endpoints remain unchanged and unthrottled
+    const species = await request(app).get('/api/v1/encyclopedia/species');
+    expect(species.status).toBe(200);
+    expect(species.headers['ratelimit-limit']).toBeUndefined();
+    expect(species.body.count).toBe(species.body.species.length);
+
+    const bass = await request(app).get('/api/v1/encyclopedia/species/sea-bass');
+    expect(bass.status).toBe(200);
+    expect(bass.body.commonName).toBe('European Seabass');
+
+    const knots = await request(app).get('/api/v1/encyclopedia/knots');
+    expect(knots.status).toBe(200);
+    expect(knots.body.count).toBe(knots.body.knots.length);
+
+    const knotMissing = await request(app).get('/api/v1/encyclopedia/knots/nope');
+    expect(knotMissing.status).toBe(404);
+    expect(knotMissing.body).toEqual({ error: 'Knot not found' });
+  });
+});

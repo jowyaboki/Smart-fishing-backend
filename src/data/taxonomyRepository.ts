@@ -1,0 +1,721 @@
+import { randomUUID } from 'crypto';
+import type { Database as DatabaseType } from 'better-sqlite3';
+import { getDatabase } from './database';
+import {
+  CreateTaxonomyCandidateInput,
+  CreateTaxonomyCandidateNameInput,
+  CreateTaxonomyReviewEventInput,
+  CreateTaxonomySourceRecordInput,
+  ListTaxonomyCandidatesFilters,
+  TaxonomicStatus,
+  TaxonomyCandidate,
+  TaxonomyCandidateName,
+  TaxonomyCandidateStatus,
+  TaxonomyClassification,
+  TaxonomyEnvironmentFlags,
+  TaxonomyNameType,
+  TaxonomyProvenanceOrigin,
+  TaxonomyProviderKind,
+  TaxonomyReviewActorType,
+  TaxonomyReviewEvent,
+  TaxonomyReviewEventType,
+  TaxonomyScript,
+  TaxonomySource,
+  TaxonomySourceRecord,
+} from '../domain/taxonomyModels';
+import {
+  PersistedDataCorruptionError,
+  isPlainObject,
+  parseNullablePersistedJson,
+  parsePersistedJson,
+} from '../utils/persistedJson';
+import { nowUtcIso } from '../utils/temporal';
+
+interface TaxonomySourceRow {
+  id: string;
+  display_name: string;
+  provider_kind: TaxonomyProviderKind;
+  base_url: string | null;
+  documentation_url: string;
+  license_identifier: string;
+  commercial_use_allowed: number;
+  redistribution_policy: string;
+  attribution_template: string;
+  is_enabled: number;
+  cache_ttl_seconds: number;
+  last_snapshot_version: string | null;
+  last_synced_at_utc: string | null;
+  created_at_utc: string;
+  updated_at_utc: string;
+}
+
+interface TaxonomyCandidateRow {
+  id: string;
+  status: TaxonomyCandidateStatus;
+  canonical_scientific_name: string;
+  scientific_name_key: string;
+  scientific_authority: string | null;
+  taxonomic_rank: string | null;
+  taxonomic_status: TaxonomicStatus;
+  accepted_scientific_name: string | null;
+  primary_source_id: string | null;
+  primary_external_id: string | null;
+  classification_json: string | null;
+  environment_flags_json: string | null;
+  match_score: number;
+  match_breakdown_json: string;
+  has_provider_conflict: number;
+  conflict_flags_json: string;
+  editorial_draft_json: string | null;
+  published_species_id: string | null;
+  duplicate_of_candidate_id: string | null;
+  duplicate_of_species_id: string | null;
+  decision_reason_code: string | null;
+  decision_note: string | null;
+  decided_by_user_id: string | null;
+  decided_at_utc: string | null;
+  published_at_utc: string | null;
+  withdrawn_at_utc: string | null;
+  row_version: number;
+  created_at_utc: string;
+  updated_at_utc: string;
+}
+
+interface TaxonomyCandidateNameRow {
+  id: string;
+  candidate_id: string;
+  source_record_id: string | null;
+  name_type: TaxonomyNameType;
+  language_tag: string;
+  script: TaxonomyScript;
+  region_scope: string | null;
+  raw_name: string;
+  normalized_name: string;
+  search_key: string;
+  translit_key: string | null;
+  is_preferred: number;
+  provenance_origin: TaxonomyProvenanceOrigin;
+  created_at_utc: string;
+}
+
+interface TaxonomySourceRecordRow {
+  id: string;
+  source_id: string;
+  candidate_id: string | null;
+  external_id: string;
+  external_lsid_or_uri: string | null;
+  valid_external_id: string | null;
+  external_status: string | null;
+  external_scientific_name: string;
+  external_authority: string | null;
+  source_modified_at: string | null;
+  snapshot_version: string | null;
+  normalized_payload_json: string;
+  payload_sha256: string;
+  attribution_text: string;
+  fetched_at_utc: string;
+  expires_at_utc: string | null;
+  is_stale: number;
+}
+
+interface TaxonomyReviewEventRow {
+  id: string;
+  candidate_id: string;
+  event_type: TaxonomyReviewEventType;
+  from_status: TaxonomyCandidateStatus | null;
+  to_status: TaxonomyCandidateStatus;
+  actor_type: TaxonomyReviewActorType;
+  actor_user_id: string | null;
+  actor_role_snapshot: string | null;
+  reason_code: string | null;
+  note: string | null;
+  published_species_id: string | null;
+  duplicate_target_id: string | null;
+  metadata_json: string;
+  request_id: string | null;
+  created_at_utc: string;
+}
+
+function parseRequiredJsonObject(
+  raw: string,
+  entity: string,
+  field: string,
+  recordId: string
+): Record<string, unknown> {
+  const parsed = parsePersistedJson(raw, entity, field, recordId);
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  return parsed;
+}
+
+function parseNullableJsonObject(
+  raw: string | null,
+  entity: string,
+  field: string,
+  recordId: string
+): Record<string, unknown> | null {
+  const parsed = parseNullablePersistedJson(raw, entity, field, recordId);
+  if (parsed === undefined) {
+    return null;
+  }
+  if (!isPlainObject(parsed)) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON object');
+  }
+  return parsed;
+}
+
+function parseRequiredStringArray(
+  raw: string,
+  entity: string,
+  field: string,
+  recordId: string
+): string[] {
+  const parsed = parsePersistedJson(raw, entity, field, recordId);
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    throw new PersistedDataCorruptionError(entity, field, recordId, 'expected JSON string array');
+  }
+  return parsed as string[];
+}
+
+function mapSourceRow(row: TaxonomySourceRow): TaxonomySource {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    providerKind: row.provider_kind,
+    baseUrl: row.base_url,
+    documentationUrl: row.documentation_url,
+    licenseIdentifier: row.license_identifier,
+    commercialUseAllowed: row.commercial_use_allowed === 1,
+    redistributionPolicy: row.redistribution_policy,
+    attributionTemplate: row.attribution_template,
+    isEnabled: row.is_enabled === 1,
+    cacheTtlSeconds: row.cache_ttl_seconds,
+    lastSnapshotVersion: row.last_snapshot_version,
+    lastSyncedAtUtc: row.last_synced_at_utc,
+    createdAtUtc: row.created_at_utc,
+    updatedAtUtc: row.updated_at_utc,
+  };
+}
+
+function mapCandidateRow(row: TaxonomyCandidateRow): TaxonomyCandidate {
+  return {
+    id: row.id,
+    status: row.status,
+    canonicalScientificName: row.canonical_scientific_name,
+    scientificNameKey: row.scientific_name_key,
+    scientificAuthority: row.scientific_authority,
+    taxonomicRank: row.taxonomic_rank,
+    taxonomicStatus: row.taxonomic_status,
+    acceptedScientificName: row.accepted_scientific_name,
+    primarySourceId: row.primary_source_id,
+    primaryExternalId: row.primary_external_id,
+    classification: parseNullableJsonObject(
+      row.classification_json,
+      'taxonomy_candidates',
+      'classification_json',
+      row.id
+    ) as TaxonomyClassification | null,
+    environmentFlags: parseNullableJsonObject(
+      row.environment_flags_json,
+      'taxonomy_candidates',
+      'environment_flags_json',
+      row.id
+    ) as TaxonomyEnvironmentFlags | null,
+    matchScore: row.match_score,
+    matchBreakdown: parseRequiredJsonObject(
+      row.match_breakdown_json,
+      'taxonomy_candidates',
+      'match_breakdown_json',
+      row.id
+    ),
+    hasProviderConflict: row.has_provider_conflict === 1,
+    conflictFlags: parseRequiredStringArray(
+      row.conflict_flags_json,
+      'taxonomy_candidates',
+      'conflict_flags_json',
+      row.id
+    ),
+    editorialDraft: parseNullableJsonObject(
+      row.editorial_draft_json,
+      'taxonomy_candidates',
+      'editorial_draft_json',
+      row.id
+    ),
+    publishedSpeciesId: row.published_species_id,
+    duplicateOfCandidateId: row.duplicate_of_candidate_id,
+    duplicateOfSpeciesId: row.duplicate_of_species_id,
+    decisionReasonCode: row.decision_reason_code,
+    decisionNote: row.decision_note,
+    decidedByUserId: row.decided_by_user_id,
+    decidedAtUtc: row.decided_at_utc,
+    publishedAtUtc: row.published_at_utc,
+    withdrawnAtUtc: row.withdrawn_at_utc,
+    rowVersion: row.row_version,
+    createdAtUtc: row.created_at_utc,
+    updatedAtUtc: row.updated_at_utc,
+  };
+}
+
+function mapCandidateNameRow(row: TaxonomyCandidateNameRow): TaxonomyCandidateName {
+  return {
+    id: row.id,
+    candidateId: row.candidate_id,
+    sourceRecordId: row.source_record_id,
+    nameType: row.name_type,
+    languageTag: row.language_tag,
+    script: row.script,
+    regionScope: row.region_scope,
+    rawName: row.raw_name,
+    normalizedName: row.normalized_name,
+    searchKey: row.search_key,
+    translitKey: row.translit_key,
+    isPreferred: row.is_preferred === 1,
+    provenanceOrigin: row.provenance_origin,
+    createdAtUtc: row.created_at_utc,
+  };
+}
+
+function mapSourceRecordRow(row: TaxonomySourceRecordRow): TaxonomySourceRecord {
+  return {
+    id: row.id,
+    sourceId: row.source_id,
+    candidateId: row.candidate_id,
+    externalId: row.external_id,
+    externalLsidOrUri: row.external_lsid_or_uri,
+    validExternalId: row.valid_external_id,
+    externalStatus: row.external_status,
+    externalScientificName: row.external_scientific_name,
+    externalAuthority: row.external_authority,
+    sourceModifiedAt: row.source_modified_at,
+    snapshotVersion: row.snapshot_version,
+    normalizedPayload: parseRequiredJsonObject(
+      row.normalized_payload_json,
+      'taxonomy_source_records',
+      'normalized_payload_json',
+      row.id
+    ),
+    payloadSha256: row.payload_sha256,
+    attributionText: row.attribution_text,
+    fetchedAtUtc: row.fetched_at_utc,
+    expiresAtUtc: row.expires_at_utc,
+    isStale: row.is_stale === 1,
+  };
+}
+
+function mapReviewEventRow(row: TaxonomyReviewEventRow): TaxonomyReviewEvent {
+  return {
+    id: row.id,
+    candidateId: row.candidate_id,
+    eventType: row.event_type,
+    fromStatus: row.from_status,
+    toStatus: row.to_status,
+    actorType: row.actor_type,
+    actorUserId: row.actor_user_id,
+    actorRoleSnapshot: row.actor_role_snapshot,
+    reasonCode: row.reason_code,
+    note: row.note,
+    publishedSpeciesId: row.published_species_id,
+    duplicateTargetId: row.duplicate_target_id,
+    metadata: parseRequiredJsonObject(
+      row.metadata_json,
+      'taxonomy_review_events',
+      'metadata_json',
+      row.id
+    ),
+    requestId: row.request_id,
+    createdAtUtc: row.created_at_utc,
+  };
+}
+
+/**
+ * Data-access repository for the V8 encyclopedia taxonomy foundation.
+ * Strictly separated from fish_species publication and fishing operational profiles.
+ * Exposes NO publication method and NO update/delete methods on append-only audit events.
+ */
+export class TaxonomyRepository {
+  private readonly db: DatabaseType;
+
+  constructor(db?: DatabaseType) {
+    this.db = db ?? getDatabase();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sources (read-only in ENC-02)
+  // ---------------------------------------------------------------------------
+
+  public listSources(): TaxonomySource[] {
+    const rows = this.db
+      .prepare('SELECT * FROM taxonomy_sources ORDER BY id ASC')
+      .all() as TaxonomySourceRow[];
+    return rows.map(mapSourceRow);
+  }
+
+  public getSourceById(sourceId: string): TaxonomySource | null {
+    const row = this.db
+      .prepare('SELECT * FROM taxonomy_sources WHERE id = ?')
+      .get(sourceId) as TaxonomySourceRow | undefined;
+    return row ? mapSourceRow(row) : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candidates
+  // ---------------------------------------------------------------------------
+
+  public createCandidate(input: CreateTaxonomyCandidateInput): TaxonomyCandidate {
+    const id = input.id ?? `tc-${randomUUID()}`;
+    const createdAtUtc = input.createdAtUtc ?? nowUtcIso();
+    const updatedAtUtc = input.updatedAtUtc ?? createdAtUtc;
+    const status: TaxonomyCandidateStatus = input.status ?? 'PENDING_REVIEW';
+
+    this.db
+      .prepare(
+        `INSERT INTO taxonomy_candidates (
+          id, status, canonical_scientific_name, scientific_name_key,
+          scientific_authority, taxonomic_rank, taxonomic_status, accepted_scientific_name,
+          primary_source_id, primary_external_id, classification_json, environment_flags_json,
+          match_score, match_breakdown_json, has_provider_conflict, conflict_flags_json,
+          editorial_draft_json, published_species_id, duplicate_of_candidate_id,
+          duplicate_of_species_id, decision_reason_code, decision_note,
+          decided_by_user_id, decided_at_utc, published_at_utc, withdrawn_at_utc,
+          row_version, created_at_utc, updated_at_utc
+        ) VALUES (
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?,
+          1, ?, ?
+        )`
+      )
+      .run(
+        id,
+        status,
+        input.canonicalScientificName,
+        input.scientificNameKey,
+        input.scientificAuthority ?? null,
+        input.taxonomicRank ?? null,
+        input.taxonomicStatus ?? 'UNKNOWN',
+        input.acceptedScientificName ?? null,
+        input.primarySourceId ?? null,
+        input.primaryExternalId ?? null,
+        input.classification ? JSON.stringify(input.classification) : null,
+        input.environmentFlags ? JSON.stringify(input.environmentFlags) : null,
+        input.matchScore ?? 0,
+        JSON.stringify(input.matchBreakdown ?? {}),
+        input.hasProviderConflict ? 1 : 0,
+        JSON.stringify(input.conflictFlags ?? []),
+        input.editorialDraft ? JSON.stringify(input.editorialDraft) : null,
+        input.publishedSpeciesId ?? null,
+        input.duplicateOfCandidateId ?? null,
+        input.duplicateOfSpeciesId ?? null,
+        input.decisionReasonCode ?? null,
+        input.decisionNote ?? null,
+        input.decidedByUserId ?? null,
+        input.decidedAtUtc ?? null,
+        input.publishedAtUtc ?? null,
+        input.withdrawnAtUtc ?? null,
+        createdAtUtc,
+        updatedAtUtc
+      );
+
+    return this.getCandidateById(id)!;
+  }
+
+  /**
+   * Atomically creates a taxonomy candidate together with its initial CREATED review event
+   * and optional multilingual names inside a single SQLite transaction.
+   */
+  public createCandidateWithAudit(params: {
+    candidate: CreateTaxonomyCandidateInput;
+    names?: Omit<CreateTaxonomyCandidateNameInput, 'candidateId'>[];
+    actorType: TaxonomyReviewActorType;
+    actorUserId?: string | null;
+    actorRoleSnapshot?: string | null;
+    note?: string | null;
+    requestId?: string | null;
+    metadata?: Record<string, unknown>;
+  }): {
+    candidate: TaxonomyCandidate;
+    names: TaxonomyCandidateName[];
+    event: TaxonomyReviewEvent;
+  } {
+    const tx = this.db.transaction(() => {
+      const candidate = this.createCandidate(params.candidate);
+      const names = (params.names ?? []).map((nameInput) =>
+        this.addCandidateName({
+          ...nameInput,
+          candidateId: candidate.id,
+          createdAtUtc: nameInput.createdAtUtc ?? candidate.createdAtUtc,
+        })
+      );
+      const event = this.appendReviewEvent({
+        candidateId: candidate.id,
+        eventType: 'CREATED',
+        fromStatus: null,
+        toStatus: candidate.status,
+        actorType: params.actorType,
+        actorUserId: params.actorUserId ?? null,
+        actorRoleSnapshot: params.actorRoleSnapshot ?? null,
+        note: params.note ?? null,
+        metadata: params.metadata ?? {},
+        requestId: params.requestId ?? null,
+        createdAtUtc: candidate.createdAtUtc,
+      });
+      return { candidate, names, event };
+    });
+
+    return tx();
+  }
+
+  public getCandidateById(candidateId: string): TaxonomyCandidate | null {
+    const row = this.db
+      .prepare('SELECT * FROM taxonomy_candidates WHERE id = ?')
+      .get(candidateId) as TaxonomyCandidateRow | undefined;
+    return row ? mapCandidateRow(row) : null;
+  }
+
+  public listCandidates(filters: ListTaxonomyCandidatesFilters = {}): {
+    total: number;
+    candidates: TaxonomyCandidate[];
+  } {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filters.status !== undefined) {
+      clauses.push('status = ?');
+      params.push(filters.status);
+    }
+    if (filters.hasProviderConflict !== undefined) {
+      clauses.push('has_provider_conflict = ?');
+      params.push(filters.hasProviderConflict ? 1 : 0);
+    }
+    if (filters.minScore !== undefined) {
+      clauses.push('match_score >= ?');
+      params.push(filters.minScore);
+    }
+    if (filters.primarySourceId !== undefined) {
+      clauses.push('primary_source_id = ?');
+      params.push(filters.primarySourceId);
+    }
+    if (filters.scientificNameKey !== undefined) {
+      clauses.push('scientific_name_key = ?');
+      params.push(filters.scientificNameKey);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(100, Math.floor(filters.limit ?? 25)));
+    const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM taxonomy_candidates ${whereSql}`)
+      .get(...params) as { count: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidates
+         ${whereSql}
+         ORDER BY has_provider_conflict DESC, match_score DESC, updated_at_utc DESC, id ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as TaxonomyCandidateRow[];
+
+    return {
+      total: totalRow.count,
+      candidates: rows.map(mapCandidateRow),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candidate Names
+  // ---------------------------------------------------------------------------
+
+  public addCandidateName(input: CreateTaxonomyCandidateNameInput): TaxonomyCandidateName {
+    const id = input.id ?? `tcn-${randomUUID()}`;
+    const createdAtUtc = input.createdAtUtc ?? nowUtcIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO taxonomy_candidate_names (
+          id, candidate_id, source_record_id, name_type, language_tag, script,
+          region_scope, raw_name, normalized_name, search_key, translit_key,
+          is_preferred, provenance_origin, created_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.candidateId,
+        input.sourceRecordId ?? null,
+        input.nameType,
+        input.languageTag,
+        input.script,
+        input.regionScope ?? null,
+        input.rawName,
+        input.normalizedName,
+        input.searchKey,
+        input.translitKey ?? null,
+        input.isPreferred ? 1 : 0,
+        input.provenanceOrigin,
+        createdAtUtc
+      );
+
+    const row = this.db
+      .prepare('SELECT * FROM taxonomy_candidate_names WHERE id = ?')
+      .get(id) as TaxonomyCandidateNameRow;
+    return mapCandidateNameRow(row);
+  }
+
+  public addCandidateNamesBulk(
+    inputs: readonly CreateTaxonomyCandidateNameInput[]
+  ): TaxonomyCandidateName[] {
+    const tx = this.db.transaction((items: readonly CreateTaxonomyCandidateNameInput[]) =>
+      items.map((item) => this.addCandidateName(item))
+    );
+    return tx(inputs);
+  }
+
+  public listCandidateNames(candidateId: string): TaxonomyCandidateName[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidate_names
+         WHERE candidate_id = ?
+         ORDER BY is_preferred DESC, language_tag ASC, name_type ASC, raw_name ASC, id ASC`
+      )
+      .all(candidateId) as TaxonomyCandidateNameRow[];
+    return rows.map(mapCandidateNameRow);
+  }
+
+  public removeCandidateName(nameId: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM taxonomy_candidate_names WHERE id = ?')
+      .run(nameId);
+    return result.changes > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // External Source Records
+  // ---------------------------------------------------------------------------
+
+  public recordSourceObservation(input: CreateTaxonomySourceRecordInput): TaxonomySourceRecord {
+    const id = input.id ?? `tsr-${randomUUID()}`;
+    const fetchedAtUtc = input.fetchedAtUtc ?? nowUtcIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO taxonomy_source_records (
+          id, source_id, candidate_id, external_id, external_lsid_or_uri,
+          valid_external_id, external_status, external_scientific_name,
+          external_authority, source_modified_at, snapshot_version,
+          normalized_payload_json, payload_sha256, attribution_text,
+          fetched_at_utc, expires_at_utc, is_stale
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.sourceId,
+        input.candidateId ?? null,
+        input.externalId,
+        input.externalLsidOrUri ?? null,
+        input.validExternalId ?? null,
+        input.externalStatus ?? null,
+        input.externalScientificName,
+        input.externalAuthority ?? null,
+        input.sourceModifiedAt ?? null,
+        input.snapshotVersion ?? null,
+        JSON.stringify(input.normalizedPayload),
+        input.payloadSha256,
+        input.attributionText,
+        fetchedAtUtc,
+        input.expiresAtUtc ?? null,
+        input.isStale ? 1 : 0
+      );
+
+    return this.getSourceRecordById(id)!;
+  }
+
+  public getSourceRecordById(recordId: string): TaxonomySourceRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM taxonomy_source_records WHERE id = ?')
+      .get(recordId) as TaxonomySourceRecordRow | undefined;
+    return row ? mapSourceRecordRow(row) : null;
+  }
+
+  public listSourceRecordsByCandidate(candidateId: string): TaxonomySourceRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE candidate_id = ?
+         ORDER BY fetched_at_utc DESC, id ASC`
+      )
+      .all(candidateId) as TaxonomySourceRecordRow[];
+    return rows.map(mapSourceRecordRow);
+  }
+
+  public listSourceRecordsByExternalId(
+    sourceId: string,
+    externalId: string
+  ): TaxonomySourceRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE source_id = ? AND external_id = ?
+         ORDER BY fetched_at_utc DESC, id ASC`
+      )
+      .all(sourceId, externalId) as TaxonomySourceRecordRow[];
+    return rows.map(mapSourceRecordRow);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Review Events (strictly append-only)
+  // ---------------------------------------------------------------------------
+
+  public appendReviewEvent(input: CreateTaxonomyReviewEventInput): TaxonomyReviewEvent {
+    const id = input.id ?? `tre-${randomUUID()}`;
+    const createdAtUtc = input.createdAtUtc ?? nowUtcIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO taxonomy_review_events (
+          id, candidate_id, event_type, from_status, to_status,
+          actor_type, actor_user_id, actor_role_snapshot,
+          reason_code, note, published_species_id, duplicate_target_id,
+          metadata_json, request_id, created_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.candidateId,
+        input.eventType,
+        input.fromStatus,
+        input.toStatus,
+        input.actorType,
+        input.actorUserId ?? null,
+        input.actorRoleSnapshot ?? null,
+        input.reasonCode ?? null,
+        input.note ?? null,
+        input.publishedSpeciesId ?? null,
+        input.duplicateTargetId ?? null,
+        JSON.stringify(input.metadata ?? {}),
+        input.requestId ?? null,
+        createdAtUtc
+      );
+
+    const row = this.db
+      .prepare('SELECT * FROM taxonomy_review_events WHERE id = ?')
+      .get(id) as TaxonomyReviewEventRow;
+    return mapReviewEventRow(row);
+  }
+
+  public listReviewEventsByCandidate(candidateId: string): TaxonomyReviewEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_review_events
+         WHERE candidate_id = ?
+         ORDER BY created_at_utc ASC, id ASC`
+      )
+      .all(candidateId) as TaxonomyReviewEventRow[];
+    return rows.map(mapReviewEventRow);
+  }
+}

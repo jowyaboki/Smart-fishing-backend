@@ -139,7 +139,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 7;
+export const CURRENT_SCHEMA_VERSION = 8;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -1535,6 +1535,17 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
      down: rollbackIdempotencyMigrationV7,
      rollbackMode: 'FULL_DATA_AND_SCHEMA',
    },
+   {
+     version: 8,
+     name: 'encyclopedia_taxonomy_discovery',
+     up: createEncyclopediaTaxonomyMigrationV8,
+     down: rollbackEncyclopediaTaxonomyMigrationV8,
+     rollbackMode: 'SCHEMA_ONLY',
+     rollbackWarning:
+       'Migration V8 rollback is SCHEMA_ONLY and irreversibly drops the 5 taxonomy_* tables (taxonomy_review_events, taxonomy_candidate_names, taxonomy_source_records, taxonomy_candidates, taxonomy_sources), their indexes, and their triggers. ' +
+       'All pending/approved/rejected/duplicate/withdrawn candidates, external source snapshots, multilingual candidate names, and immutable review audit events are permanently deleted and NOT restored. ' +
+       'Existing fish_species catalog rows remain intact (losing only their link to taxonomic provenance/attribution) and all V1-V7 user, journal, and hydrographic data are preserved.',
+   },
  ];
 
 function createIdempotencyMigrationV7(db: DatabaseType): void {
@@ -1557,6 +1568,511 @@ function createIdempotencyMigrationV7(db: DatabaseType): void {
 
 function rollbackIdempotencyMigrationV7(db: DatabaseType): void {
   db.exec('DROP TABLE IF EXISTS idempotency_keys;');
+}
+
+function createEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
+  const utcCheck = (expr: string) => `NOT ${buildUtcIsoSqlCheck(expr)}`;
+  const nullableUtcCheck = (expr: string) => `(${expr} IS NOT NULL AND NOT ${buildUtcIsoSqlCheck(expr)})`;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS taxonomy_sources (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+      provider_kind TEXT NOT NULL CHECK (provider_kind IN ('REST_API', 'BATCH_CSV', 'BATCH_PARQUET')),
+      base_url TEXT,
+      documentation_url TEXT NOT NULL CHECK (length(trim(documentation_url)) > 0),
+      license_identifier TEXT NOT NULL CHECK (length(trim(license_identifier)) > 0),
+      commercial_use_allowed INTEGER NOT NULL DEFAULT 0 CHECK (commercial_use_allowed IN (0, 1)),
+      redistribution_policy TEXT NOT NULL CHECK (length(trim(redistribution_policy)) > 0),
+      attribution_template TEXT NOT NULL CHECK (length(trim(attribution_template)) > 0),
+      is_enabled INTEGER NOT NULL DEFAULT 0 CHECK (is_enabled IN (0, 1)),
+      cache_ttl_seconds INTEGER NOT NULL DEFAULT 604800 CHECK (cache_ttl_seconds >= 0),
+      last_snapshot_version TEXT,
+      last_synced_at_utc TEXT,
+      created_at_utc TEXT NOT NULL,
+      updated_at_utc TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_taxonomy_sources_enabled
+      ON taxonomy_sources(is_enabled, provider_kind);
+
+    CREATE TABLE IF NOT EXISTS taxonomy_candidates (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      status TEXT NOT NULL DEFAULT 'PENDING_REVIEW'
+        CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED', 'DUPLICATE', 'PUBLISHED', 'WITHDRAWN')),
+      canonical_scientific_name TEXT NOT NULL CHECK (length(trim(canonical_scientific_name)) > 0),
+      scientific_name_key TEXT NOT NULL CHECK (length(trim(scientific_name_key)) > 0),
+      scientific_authority TEXT,
+      taxonomic_rank TEXT,
+      taxonomic_status TEXT NOT NULL DEFAULT 'UNKNOWN'
+        CHECK (taxonomic_status IN ('ACCEPTED', 'SYNONYM', 'UNACCEPTED', 'TAXON_INQUIRENDUM', 'UNKNOWN')),
+      accepted_scientific_name TEXT,
+      primary_source_id TEXT REFERENCES taxonomy_sources(id) ON DELETE RESTRICT,
+      primary_external_id TEXT,
+      classification_json TEXT
+        CHECK (classification_json IS NULL OR (json_valid(classification_json) = 1 AND json_type(classification_json) = 'object')),
+      environment_flags_json TEXT
+        CHECK (environment_flags_json IS NULL OR (json_valid(environment_flags_json) = 1 AND json_type(environment_flags_json) = 'object')),
+      match_score REAL NOT NULL DEFAULT 0 CHECK (match_score >= 0 AND match_score <= 100),
+      match_breakdown_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(match_breakdown_json) = 1 AND json_type(match_breakdown_json) = 'object'),
+      has_provider_conflict INTEGER NOT NULL DEFAULT 0 CHECK (has_provider_conflict IN (0, 1)),
+      conflict_flags_json TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(conflict_flags_json) = 1 AND json_type(conflict_flags_json) = 'array'),
+      editorial_draft_json TEXT
+        CHECK (editorial_draft_json IS NULL OR (json_valid(editorial_draft_json) = 1 AND json_type(editorial_draft_json) = 'object')),
+      published_species_id TEXT REFERENCES fish_species(id) ON DELETE SET NULL,
+      duplicate_of_candidate_id TEXT REFERENCES taxonomy_candidates(id) ON DELETE RESTRICT,
+      duplicate_of_species_id TEXT REFERENCES fish_species(id) ON DELETE RESTRICT,
+      decision_reason_code TEXT,
+      decision_note TEXT,
+      decided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      decided_at_utc TEXT,
+      published_at_utc TEXT,
+      withdrawn_at_utc TEXT,
+      row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+      created_at_utc TEXT NOT NULL,
+      updated_at_utc TEXT NOT NULL,
+      CHECK (duplicate_of_candidate_id IS NULL OR duplicate_of_candidate_id != id),
+      CHECK (
+        status != 'DUPLICATE'
+        OR (
+          (duplicate_of_candidate_id IS NOT NULL AND duplicate_of_species_id IS NULL)
+          OR (duplicate_of_candidate_id IS NULL AND duplicate_of_species_id IS NOT NULL)
+        )
+      ),
+      CHECK (
+        status != 'PUBLISHED'
+        OR (published_species_id IS NOT NULL AND published_at_utc IS NOT NULL)
+      ),
+      CHECK (
+        status != 'WITHDRAWN'
+        OR withdrawn_at_utc IS NOT NULL
+      )
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_taxonomy_candidates_active_published_species
+      ON taxonomy_candidates(published_species_id)
+      WHERE status = 'PUBLISHED' AND published_species_id IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_taxonomy_candidates_primary_ext
+      ON taxonomy_candidates(primary_source_id, primary_external_id)
+      WHERE primary_source_id IS NOT NULL
+        AND primary_external_id IS NOT NULL
+        AND status NOT IN ('REJECTED', 'DUPLICATE', 'WITHDRAWN');
+
+    CREATE INDEX IF NOT EXISTS idx_taxonomy_candidates_review_queue
+      ON taxonomy_candidates(status, has_provider_conflict DESC, match_score DESC, updated_at_utc DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_taxonomy_candidates_sci_key
+      ON taxonomy_candidates(scientific_name_key);
+
+    CREATE INDEX IF NOT EXISTS idx_taxonomy_candidates_ext
+      ON taxonomy_candidates(primary_source_id, primary_external_id);
+
+    CREATE INDEX IF NOT EXISTS idx_taxonomy_candidates_published_species
+      ON taxonomy_candidates(published_species_id);
+
+    CREATE TABLE IF NOT EXISTS taxonomy_source_records (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      source_id TEXT NOT NULL REFERENCES taxonomy_sources(id) ON DELETE RESTRICT,
+      candidate_id TEXT REFERENCES taxonomy_candidates(id) ON DELETE SET NULL,
+      external_id TEXT NOT NULL CHECK (length(trim(external_id)) > 0),
+      external_lsid_or_uri TEXT,
+      valid_external_id TEXT,
+      external_status TEXT,
+      external_scientific_name TEXT NOT NULL CHECK (length(trim(external_scientific_name)) > 0),
+      external_authority TEXT,
+      source_modified_at TEXT,
+      snapshot_version TEXT,
+      normalized_payload_json TEXT NOT NULL
+        CHECK (json_valid(normalized_payload_json) = 1 AND json_type(normalized_payload_json) = 'object'),
+      payload_sha256 TEXT NOT NULL
+        CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-fA-F]*'),
+      attribution_text TEXT NOT NULL CHECK (length(trim(attribution_text)) > 0),
+      fetched_at_utc TEXT NOT NULL,
+      expires_at_utc TEXT,
+      is_stale INTEGER NOT NULL DEFAULT 0 CHECK (is_stale IN (0, 1)),
+      CONSTRAINT uq_tsr_source_ext_sha256 UNIQUE (source_id, external_id, payload_sha256)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tsr_source_ext_fetched
+      ON taxonomy_source_records(source_id, external_id, fetched_at_utc DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_tsr_candidate
+      ON taxonomy_source_records(candidate_id);
+
+    CREATE INDEX IF NOT EXISTS idx_tsr_expires
+      ON taxonomy_source_records(expires_at_utc);
+
+    CREATE INDEX IF NOT EXISTS idx_tsr_valid_ext
+      ON taxonomy_source_records(source_id, valid_external_id);
+
+    CREATE TABLE IF NOT EXISTS taxonomy_candidate_names (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      candidate_id TEXT NOT NULL REFERENCES taxonomy_candidates(id) ON DELETE CASCADE,
+      source_record_id TEXT REFERENCES taxonomy_source_records(id) ON DELETE SET NULL,
+      name_type TEXT NOT NULL
+        CHECK (name_type IN ('SCIENTIFIC_ACCEPTED', 'SCIENTIFIC_SYNONYM', 'SCIENTIFIC_OTHER', 'VERNACULAR')),
+      language_tag TEXT NOT NULL CHECK (length(trim(language_tag)) > 0),
+      script TEXT NOT NULL CHECK (script IN ('LATN', 'ARAB', 'MIXED', 'OTHER')),
+      region_scope TEXT,
+      raw_name TEXT NOT NULL CHECK (length(trim(raw_name)) > 0),
+      normalized_name TEXT NOT NULL CHECK (length(trim(normalized_name)) > 0),
+      search_key TEXT NOT NULL CHECK (length(trim(search_key)) > 0),
+      translit_key TEXT,
+      is_preferred INTEGER NOT NULL DEFAULT 0 CHECK (is_preferred IN (0, 1)),
+      provenance_origin TEXT NOT NULL
+        CHECK (provenance_origin IN ('EXTERNAL_SOURCE', 'EDITORIAL_CURATED')),
+      created_at_utc TEXT NOT NULL,
+      CONSTRAINT uq_tcn_candidate_type_lang_norm_origin
+        UNIQUE (candidate_id, name_type, language_tag, normalized_name, provenance_origin)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tcn_candidate
+      ON taxonomy_candidate_names(candidate_id);
+
+    CREATE INDEX IF NOT EXISTS idx_tcn_search_key
+      ON taxonomy_candidate_names(search_key, language_tag);
+
+    CREATE INDEX IF NOT EXISTS idx_tcn_translit_key
+      ON taxonomy_candidate_names(translit_key)
+      WHERE translit_key IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_tcn_normalized_name
+      ON taxonomy_candidate_names(normalized_name);
+
+    CREATE INDEX IF NOT EXISTS idx_tcn_source_record
+      ON taxonomy_candidate_names(source_record_id);
+
+    CREATE TABLE IF NOT EXISTS taxonomy_review_events (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      candidate_id TEXT NOT NULL REFERENCES taxonomy_candidates(id) ON DELETE RESTRICT,
+      event_type TEXT NOT NULL
+        CHECK (event_type IN (
+          'CREATED',
+          'SOURCE_REFRESHED',
+          'RESCORED',
+          'APPROVED',
+          'REJECTED',
+          'MARKED_DUPLICATE',
+          'PUBLISHED',
+          'WITHDRAWN',
+          'REOPENED_FOR_REVIEW',
+          'EDITORIAL_DRAFT_UPDATED'
+        )),
+      from_status TEXT
+        CHECK (from_status IS NULL OR from_status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED', 'DUPLICATE', 'PUBLISHED', 'WITHDRAWN')),
+      to_status TEXT NOT NULL
+        CHECK (to_status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED', 'DUPLICATE', 'PUBLISHED', 'WITHDRAWN')),
+      actor_type TEXT NOT NULL CHECK (actor_type IN ('ADMIN_USER', 'SYSTEM_INGEST')),
+      actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      actor_role_snapshot TEXT,
+      reason_code TEXT,
+      note TEXT,
+      published_species_id TEXT,
+      duplicate_target_id TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(metadata_json) = 1 AND json_type(metadata_json) = 'object'),
+      request_id TEXT,
+      created_at_utc TEXT NOT NULL,
+      CHECK (
+        (event_type = 'CREATED' AND from_status IS NULL)
+        OR (event_type != 'CREATED' AND from_status IS NOT NULL)
+      )
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tre_candidate_created
+      ON taxonomy_review_events(candidate_id, created_at_utc ASC, id ASC);
+
+    CREATE INDEX IF NOT EXISTS idx_tre_actor
+      ON taxonomy_review_events(actor_user_id, created_at_utc DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_tre_event_type
+      ON taxonomy_review_events(event_type, created_at_utc DESC);
+
+    -- Validation triggers for UTC timestamps and domain invariants
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_sources_validate_insert
+    BEFORE INSERT ON taxonomy_sources
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${nullableUtcCheck('NEW.last_synced_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.last_synced_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_sources_validate_update
+    BEFORE UPDATE ON taxonomy_sources
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${nullableUtcCheck('NEW.last_synced_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.last_synced_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_sources.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_candidates_validate_insert
+    BEFORE INSERT ON taxonomy_candidates
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.decided_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.decided_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.published_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.published_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.withdrawn_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.withdrawn_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN typeof(NEW.match_score) NOT IN ('integer', 'real') OR abs(NEW.match_score) >= 1e308
+          THEN RAISE(ABORT, 'taxonomy_candidates.match_score must be finite')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_candidates_validate_update
+    BEFORE UPDATE ON taxonomy_candidates
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.decided_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.decided_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.published_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.published_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.withdrawn_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.withdrawn_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN typeof(NEW.match_score) NOT IN ('integer', 'real') OR abs(NEW.match_score) >= 1e308
+          THEN RAISE(ABORT, 'taxonomy_candidates.match_score must be finite')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_source_records_validate_insert
+    BEFORE INSERT ON taxonomy_source_records
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.fetched_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_source_records.fetched_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.expires_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_source_records.expires_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_source_records_validate_update
+    BEFORE UPDATE ON taxonomy_source_records
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.fetched_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_source_records.fetched_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.expires_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_source_records.expires_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_candidate_names_validate_insert
+    BEFORE INSERT ON taxonomy_candidate_names
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidate_names.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_candidate_names_validate_update
+    BEFORE UPDATE ON taxonomy_candidate_names
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidate_names.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+      END;
+    END;
+
+    -- Append-only audit triggers for taxonomy_review_events
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_review_events_validate_insert
+    BEFORE INSERT ON taxonomy_review_events
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_review_events.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN NEW.actor_type = 'ADMIN_USER' AND NEW.actor_user_id IS NULL
+          THEN RAISE(ABORT, 'taxonomy_review_events.actor_user_id is required when actor_type is ADMIN_USER')
+        WHEN NEW.event_type IN ('REJECTED', 'MARKED_DUPLICATE', 'WITHDRAWN')
+          AND (NEW.reason_code IS NULL OR length(trim(NEW.reason_code)) = 0)
+          THEN RAISE(ABORT, 'taxonomy_review_events.reason_code is required for REJECTED, MARKED_DUPLICATE, and WITHDRAWN events')
+      END;
+    END;
+
+    -- Controlled exception: allow ON DELETE SET NULL on actor_user_id ONLY when the referenced
+    -- user account no longer exists and all other columns remain strictly unchanged.
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_review_events_immutable_update
+    BEFORE UPDATE ON taxonomy_review_events
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN NOT (
+          OLD.actor_user_id IS NOT NULL
+          AND NEW.actor_user_id IS NULL
+          AND NEW.id IS OLD.id
+          AND NEW.candidate_id IS OLD.candidate_id
+          AND NEW.event_type IS OLD.event_type
+          AND NEW.from_status IS OLD.from_status
+          AND NEW.to_status IS OLD.to_status
+          AND NEW.actor_type IS OLD.actor_type
+          AND NEW.actor_role_snapshot IS OLD.actor_role_snapshot
+          AND NEW.reason_code IS OLD.reason_code
+          AND NEW.note IS OLD.note
+          AND NEW.published_species_id IS OLD.published_species_id
+          AND NEW.duplicate_target_id IS OLD.duplicate_target_id
+          AND NEW.metadata_json IS OLD.metadata_json
+          AND NEW.request_id IS OLD.request_id
+          AND NEW.created_at_utc IS OLD.created_at_utc
+          AND NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.actor_user_id)
+        )
+        THEN RAISE(ABORT, 'taxonomy_review_events is immutable and cannot be updated')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_taxonomy_review_events_immutable_delete
+    BEFORE DELETE ON taxonomy_review_events
+    FOR EACH ROW
+    BEGIN
+      SELECT RAISE(ABORT, 'taxonomy_review_events is immutable and cannot be deleted');
+    END;
+  `);
+
+  // Idempotent seed for the 3 institutional taxonomy sources.
+  // FishBase MUST remain disabled (is_enabled = 0) and non-commercial (commercial_use_allowed = 0).
+  const seededAt = nowUtcIso();
+  const insertSource = db.prepare(`
+    INSERT OR IGNORE INTO taxonomy_sources (
+      id,
+      display_name,
+      provider_kind,
+      base_url,
+      documentation_url,
+      license_identifier,
+      commercial_use_allowed,
+      redistribution_policy,
+      attribution_template,
+      is_enabled,
+      cache_ttl_seconds,
+      last_snapshot_version,
+      last_synced_at_utc,
+      created_at_utc,
+      updated_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+  `);
+
+  insertSource.run(
+    'worms',
+    'World Register of Marine Species',
+    'REST_API',
+    'https://www.marinespecies.org/rest',
+    'https://www.marinespecies.org/rest/',
+    'CC-BY',
+    1,
+    'On-demand lookup and caching of inspected taxa only; full database redistribution or mirroring is prohibited without prior written consent from VLIZ.',
+    'WoRMS Editorial Board. World Register of Marine Species. Available from https://www.marinespecies.org at VLIZ. Accessed {accessDate}. AphiaID: {externalId}.',
+    0,
+    604800,
+    seededAt,
+    seededAt
+  );
+
+  insertSource.run(
+    'fao-asfis',
+    'FAO ASFIS List of Species for Fishery Statistics Purposes',
+    'BATCH_CSV',
+    'https://www.fao.org/fishery/static/ASFIS',
+    'https://www.fao.org/fishery/collection/asfis/en',
+    'CC-BY-4.0',
+    1,
+    'Periodic versioned batch import of ASFIS CSV snapshots under FAO Database Terms of Use; no promotional or misleading endorsement implied.',
+    'FAO. ASFIS List of Species for Fishery Statistics Purposes (version {snapshotVersion}). Code: {externalId}.',
+    0,
+    2592000,
+    seededAt,
+    seededAt
+  );
+
+  insertSource.run(
+    'fishbase',
+    'FishBase',
+    'BATCH_PARQUET',
+    'https://fishbase.ropensci.org/fishbase',
+    'https://www.fishbase.se/',
+    'CC-BY-NC-4.0',
+    0,
+    'Non-commercial license (CC-BY-NC 4.0); disabled by default until written commercial authorization and exact snapshot terms are confirmed with FishBase.',
+    'Froese, R. and D. Pauly. Editors. FishBase. World Wide Web electronic publication. SpecCode: {externalId}.',
+    0,
+    2592000,
+    seededAt,
+    seededAt
+  );
+}
+
+function rollbackEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_taxonomy_review_events_immutable_delete;
+    DROP TRIGGER IF EXISTS trg_taxonomy_review_events_immutable_update;
+    DROP TRIGGER IF EXISTS trg_taxonomy_review_events_validate_insert;
+    DROP TRIGGER IF EXISTS trg_taxonomy_candidate_names_validate_update;
+    DROP TRIGGER IF EXISTS trg_taxonomy_candidate_names_validate_insert;
+    DROP TRIGGER IF EXISTS trg_taxonomy_source_records_validate_update;
+    DROP TRIGGER IF EXISTS trg_taxonomy_source_records_validate_insert;
+    DROP TRIGGER IF EXISTS trg_taxonomy_candidates_validate_update;
+    DROP TRIGGER IF EXISTS trg_taxonomy_candidates_validate_insert;
+    DROP TRIGGER IF EXISTS trg_taxonomy_sources_validate_update;
+    DROP TRIGGER IF EXISTS trg_taxonomy_sources_validate_insert;
+
+    DROP INDEX IF EXISTS idx_tre_event_type;
+    DROP INDEX IF EXISTS idx_tre_actor;
+    DROP INDEX IF EXISTS idx_tre_candidate_created;
+    DROP TABLE IF EXISTS taxonomy_review_events;
+
+    DROP INDEX IF EXISTS idx_tcn_source_record;
+    DROP INDEX IF EXISTS idx_tcn_normalized_name;
+    DROP INDEX IF EXISTS idx_tcn_translit_key;
+    DROP INDEX IF EXISTS idx_tcn_search_key;
+    DROP INDEX IF EXISTS idx_tcn_candidate;
+    DROP TABLE IF EXISTS taxonomy_candidate_names;
+
+    DROP INDEX IF EXISTS idx_tsr_valid_ext;
+    DROP INDEX IF EXISTS idx_tsr_expires;
+    DROP INDEX IF EXISTS idx_tsr_candidate;
+    DROP INDEX IF EXISTS idx_tsr_source_ext_fetched;
+    DROP TABLE IF EXISTS taxonomy_source_records;
+
+    DROP INDEX IF EXISTS idx_taxonomy_candidates_published_species;
+    DROP INDEX IF EXISTS idx_taxonomy_candidates_ext;
+    DROP INDEX IF EXISTS idx_taxonomy_candidates_sci_key;
+    DROP INDEX IF EXISTS idx_taxonomy_candidates_review_queue;
+    DROP INDEX IF EXISTS uq_taxonomy_candidates_primary_ext;
+    DROP INDEX IF EXISTS uq_taxonomy_candidates_active_published_species;
+    DROP TABLE IF EXISTS taxonomy_candidates;
+
+    DROP INDEX IF EXISTS idx_taxonomy_sources_enabled;
+    DROP TABLE IF EXISTS taxonomy_sources;
+  `);
 }
 
 function listUserTables(db: DatabaseType): string[] {
