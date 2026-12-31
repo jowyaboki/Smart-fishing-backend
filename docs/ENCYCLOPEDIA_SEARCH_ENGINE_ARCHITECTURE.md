@@ -598,14 +598,14 @@ Lorsqu'au moins un code ci-dessous est détecté, `has_provider_conflict = 1` es
 
 ### 7.1 États du cycle de vie (6 états exactement)
 
-| État | Signification métier | Visible publiquement dans `/species` ou `/search` ? |
+| État | Signification métier | Visibilité catalogue public (`fish_species` / endpoints) |
 | :--- | :--- | :--- |
-| `PENDING_REVIEW` | Candidat découvert ou ré-ouvert, en attente d'examen humain | **Non** |
+| `PENDING_REVIEW` | Candidat découvert ou ré-ouvert, en attente d'examen humain | **Non** (candidat de curation interne) |
 | `APPROVED` | Taxonomie vérifiée et approuvée par un `ADMIN` ; **NON publié** | **Non** (`APPROVED ≠ PUBLISHED`) |
-| `REJECTED` | Candidat écarté (hors périmètre, non valide, erreur de correspondance) | **Non** |
-| `DUPLICATE` | Candidat déclaré doublon d'un autre candidat ou d'une espèce existante | **Non** |
-| `PUBLISHED` | Espèce explicitement publiée dans `fish_species` avec profil de pêche validé | **Oui** (via `fish_species`) |
-| `WITHDRAWN` | Candidat publié ou validé retiré exclusivement du workflow de curation active | **Non** (statut de curation interne — n'affecte pas le catalogue public `fish_species`) |
+| `REJECTED` | Candidat écarté (hors périmètre, non valide, erreur de correspondance) | **Non** (écarté de la curation) |
+| `DUPLICATE` | Candidat déclaré doublon d'un autre candidat ou d'une espèce existante | **Non** (doublon de curation) |
+| `PUBLISHED` | Espèce explicitement publiée dans `fish_species` avec profil de pêche validé | **Oui** (via `fish_species` et endpoints `/species`, `/species/:id`) |
+| `WITHDRAWN` | Candidat publié ou validé retiré du workflow de curation active | **Oui** (l'espèce publiée reste présente dans `fish_species` et accessible via `GET /species` et `GET /species/:id` — voir note 7.3.6) |
 
 ### 7.2 Diagramme et matrice des transitions autorisées
 
