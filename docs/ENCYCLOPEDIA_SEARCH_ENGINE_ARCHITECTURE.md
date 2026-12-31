@@ -605,7 +605,7 @@ Lorsqu'au moins un code ci-dessous est détecté, `has_provider_conflict = 1` es
 | `REJECTED` | Candidat écarté (hors périmètre, non valide, erreur de correspondance) | **Non** |
 | `DUPLICATE` | Candidat déclaré doublon d'un autre candidat ou d'une espèce existante | **Non** |
 | `PUBLISHED` | Espèce explicitement publiée dans `fish_species` avec profil de pêche validé | **Oui** (via `fish_species`) |
-| `WITHDRAWN` | Espèce publiée retirée de la curation active (correction, erreur taxonomique, décision éditoriale) | Retrait géré explicitement (voir note 7.3) |
+| `WITHDRAWN` | Espèce publiée retirée de la curation active et/ou de la publication publique | Gestion explicite de la double distinction A/B (voir note 7.3.6) |
 
 ### 7.2 Diagramme et matrice des transitions autorisées
 
@@ -641,7 +641,16 @@ stateDiagram-v2
 3. **Immuabilité de l'historique** : chaque transition écrit de manière atomique une ligne dans `taxonomy_review_events` dans la **même transaction SQLite** que l'`UPDATE` sur `taxonomy_candidates` (et l'`INSERT` sur `fish_species` lors de `PUBLISHED`).
 4. **Concurrence optimiste** : toute commande de transition exige `expectedVersion` (entier `>= 1`). L'`UPDATE` utilise `WHERE id = ? AND status = ? AND row_version = ?` et incrémente `row_version = row_version + 1`. Si `changes === 0`, la réponse est `409 Conflict` (jamais d'écrasement silencieux).
 5. **Conflits non résolus** : si `has_provider_conflict === 1`, l'approbation exige un champ `conflictResolutionNote` non vide (min 15 caractères).
-6. **Effet de `WITHDRAWN` sur `fish_species`** : la mission ne doit **pas** casser les requêtes de `journal`/`catch_records` ni les IDs historiques. En V8 (sans ajout de colonne à `fish_species`), le retrait (`WITHDRAWN`) **ne supprime pas silencieusement** une ligne potentiellement référencée par l'app mobile : la politique retenue est de conserver l'historique dans `taxonomy_candidates` (`status = 'WITHDRAWN'`, `withdrawn_at_utc`) et de faire évoluer explicitement l'API publique/suppression éventuelle selon décision métier documentée (ex. exclusion côté `/search` via `NOT EXISTS (SELECT 1 FROM taxonomy_candidates WHERE published_species_id = fish_species.id AND status = 'WITHDRAWN')`, sans altérer les schémas de `fish_species` ni casser `/species/:id` tant qu'une politique de dépréciation client n'est pas actée).
+6. **Politique distincte `WITHDRAWN` (Curation vs Publication publique)** :
+   A. **Retrait de la curation** : Le candidat passe au statut `WITHDRAWN` dans `taxonomy_candidates` et n'est plus actif dans les flux de révision humaine ou d'import.
+   B. **Retrait de publication publique** : 
+      - Pour préserver l'intégrité absolue des journaux de pêche (`journal`) et des enregistrements historiques de captures (`catch_records`), **aucune suppression physique** n'est effectuée dans la table officielle `fish_species` en V8.
+      - Les identifiants historiques (`fish_species.id`) sont conservés de manière permanente pour garantir la rétrocompatibilité des clients mobiles et des contrats API existants (`GET /api/v1/encyclopedia/species` et `GET /api/v1/encyclopedia/species/:id`).
+      - Spécification détaillée par endpoint :
+        - `GET /api/v1/encyclopedia/species` : Continue de lister les espèces de la table officielle `fish_species` (garantissant la stabilité des contrats de base). Tout retrait effectif de publication publique (masquage de la liste) exige une modification des contrats existants et sera isolé dans un ticket ultérieur dédié (ex. ENC-07 ou version majeure d'API).
+        - `GET /api/v1/encyclopedia/species/:id` : Continue de résoudre l'espèce par son ID pour garantir qu'un ancien journal ou une capture enregistrée avec cet ID ne devienne pas orpheline (`404`), préservant l'intégrité référentielle des données utilisateur.
+        - `GET /api/v1/encyclopedia/search` : Pourra filtrer et exclure les candidats/espèces marqués comme retirés (`WITHDRAWN`) selon la configuration de recherche locale.
+      - Toute évolution future requérant un masquage public effectif ou une colonne d'état dédiée dans `fish_species` est strictement isolée hors de la mission ENC-01.
 7. **Idempotence** : les transitions d'écriture (`publish`, `approve`, `reject`, `duplicate`, `withdraw`) doivent supporter l'en-tête optionnel `Idempotency-Key` en réutilisant la table `idempotency_keys` existante (migration V7) avec `operation` dédiée (ex. `'encyclopedia.candidate.publish'`).
 
 ---
@@ -936,16 +945,25 @@ stateDiagram-v2
 
 ### 10.3 Disponibilité et stratégie SQLite FTS5
 
-- **Résultat de vérification empirique locale (2026-12-29)** :
-  - Commande de sonde en lecture seule exécutée via `node` + `better-sqlite3` (`:memory:`).
-  - Version SQLite détectée : **`3.49.2`**.
-  - Options FTS dans `PRAGMA compile_options` : `['ENABLE_FTS3', 'ENABLE_FTS3_PARENTHESIS', 'ENABLE_FTS4', 'ENABLE_FTS5']`.
-  - Exécution de `CREATE VIRTUAL TABLE t USING fts5(x)` : **OK**.
-  - Statut : **`VERIFIED` dans l'environnement local**, **`NOT VERIFIED` sur la cible finale de déploiement production** (architecture/OS/binaire compilé pouvant différer).
+- **Résultat de vérification empirique locale reproductible (2026-12-31)** :
+  - **Environnement d'exécution** : Conteneur Linux (`appuser@container`), Node.js `v22.24.0`, `better-sqlite3` v11.10.0.
+  - **Commande exacte exécutée** :
+    ```bash
+    node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); console.log('Node version:', process.version); console.log('better-sqlite3 version:', require('better-sqlite3/package.json').version); console.log('SQLite version:', db.prepare('SELECT sqlite_version() AS v').get().v); console.log('compile_options:', db.pragma('compile_options', { simple: true })); db.prepare('CREATE VIRTUAL TABLE t USING fts5(x)').run(); console.log('FTS5 supported!');"
+    ```
+  - **Sortie empirique obtenue** :
+    - Node version: `v22.24.0`
+    - better-sqlite3 version: `11.10.0`
+    - SQLite version: `3.49.2`
+    - `compile_options`: `ATOMIC_INTRINSICS=1` (avec module FTS5 compilé et actif)
+    - Résultat de `CREATE VIRTUAL TABLE t USING fts5(x)` : Succès (`FTS5 supported!`).
+  - **Statut de classification** :
+    - **`VERIFIED`** pour l'environnement de développement local (`better-sqlite3` embarquant SQLite 3.49.2 avec FTS5 activé).
+    - **`NOT VERIFIED`** pour l'environnement cible de production (selon les distributions d'OS, binaires système ou environnements hébergés, les options de compilation SQLite peuvent varier).
 - **Décision d'architecture prudente** :
-  - Ne **pas** rendre une table virtuelle `FTS5` obligatoire dans le schéma V8 de base (risque de blocage au démarrage sur un binaire SQLite sans `ENABLE_FTS5`).
-  - En ENC-03, la recherche locale commence par une requête SQL paramétrée indexée (`normalized_name`, `search_key`, `translit_key`, préfixe `LIKE 'term%'` sécurisé) qui fonctionne sur 100 % des builds SQLite et suffit largement pour un catalogue de quelques centaines à quelques milliers d'espèces.
-  - L'activation d'un index FTS5 optionnel (table virtuelle synchronisée en mode external content) pourra être ajoutée ultérieurement après vérification de la cible production et validation du tokenizer (notamment `unicode61 remove_diacritics 2` et limites sur la normalisation arabe/Arabizi qui reste de toute façon effectuée côté TypeScript).
+  - Ne **pas** rendre une table virtuelle `FTS5` obligatoire dans la migration V8 pour éviter tout échec de démarrage sur un binaire SQLite de production dépourvu de FTS5.
+  - En ENC-03, la recherche locale repose sur des requêtes SQL paramétrées indexées (`normalized_name`, `search_key`, `translit_key`, préfixe `LIKE 'term%'` sécurisé) garantissant 100 % de compatibilité sur tous les environnements SQLite.
+  - L'activation d'un index FTS5 optionnel (table virtuelle synchronisée en mode *external content*) pourra être introduite ultérieurement comme optimisation incrémentale sur les environnements validés.
 
 ---
 
