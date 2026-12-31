@@ -139,7 +139,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 let dbInstance: DatabaseType | null = null;
 
 export const INITIAL_SCHEMA_VERSION = 1;
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 9;
 
 export type MigrationRollbackMode = 'NONE' | 'SCHEMA_ONLY' | 'FULL_DATA_AND_SCHEMA';
 
@@ -155,6 +155,14 @@ export interface SchemaMigration {
   rollbackMode?: MigrationRollbackMode;
   /** Explicit disclosure of irreversible data changes when `down` is executed. */
   rollbackWarning?: string;
+  /**
+   * When true, the migration runner disables PRAGMA foreign_keys and enables
+   * PRAGMA legacy_alter_table outside the transaction (required by SQLite for
+   * atomic parent-table rebuilds without cascading or rewriting child FKs),
+   * verifies PRAGMA foreign_key_check before committing, and restores both
+   * pragmas unconditionally in a finally block.
+   */
+  requiresForeignKeysDisabled?: boolean;
 }
 
 export interface MigrationRunSummary {
@@ -1546,6 +1554,13 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
        'All pending/approved/rejected/duplicate/withdrawn candidates, external source snapshots, multilingual candidate names, and immutable review audit events are permanently deleted and NOT restored. ' +
        'Existing fish_species catalog rows remain intact (losing only their link to taxonomic provenance/attribution) and all V1-V7 user, journal, and hydrographic data are preserved.',
    },
+   {
+     version: 9,
+     name: 'taxonomy_published_species_fk_restrict',
+     up: applyPublishedSpeciesFkRestrictMigrationV9,
+     rollbackMode: 'NONE',
+     requiresForeignKeysDisabled: true,
+   },
  ];
 
 function createIdempotencyMigrationV7(db: DatabaseType): void {
@@ -2097,6 +2112,172 @@ function rollbackEncyclopediaTaxonomyMigrationV8(db: DatabaseType): void {
   `);
 }
 
+function applyPublishedSpeciesFkRestrictMigrationV9(db: DatabaseType): void {
+  const utcCheck = (expr: string) => `NOT ${buildUtcIsoSqlCheck(expr)}`;
+  const nullableUtcCheck = (expr: string) => `(${expr} IS NOT NULL AND NOT ${buildUtcIsoSqlCheck(expr)})`;
+
+  const columns = [
+    'id',
+    'status',
+    'canonical_scientific_name',
+    'scientific_name_key',
+    'scientific_authority',
+    'taxonomic_rank',
+    'taxonomic_status',
+    'accepted_scientific_name',
+    'primary_source_id',
+    'primary_external_id',
+    'classification_json',
+    'environment_flags_json',
+    'match_score',
+    'match_breakdown_json',
+    'has_provider_conflict',
+    'conflict_flags_json',
+    'editorial_draft_json',
+    'published_species_id',
+    'duplicate_of_candidate_id',
+    'duplicate_of_species_id',
+    'decision_reason_code',
+    'decision_note',
+    'decided_by_user_id',
+    'decided_at_utc',
+    'published_at_utc',
+    'withdrawn_at_utc',
+    'row_version',
+    'created_at_utc',
+    'updated_at_utc',
+  ].join(', ');
+
+  db.exec(`
+    CREATE TABLE taxonomy_candidates_v9 (
+      id TEXT PRIMARY KEY CHECK (length(trim(id)) > 0),
+      status TEXT NOT NULL DEFAULT 'PENDING_REVIEW'
+        CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED', 'DUPLICATE', 'PUBLISHED', 'WITHDRAWN')),
+      canonical_scientific_name TEXT NOT NULL CHECK (length(trim(canonical_scientific_name)) > 0),
+      scientific_name_key TEXT NOT NULL CHECK (length(trim(scientific_name_key)) > 0),
+      scientific_authority TEXT,
+      taxonomic_rank TEXT,
+      taxonomic_status TEXT NOT NULL DEFAULT 'UNKNOWN'
+        CHECK (taxonomic_status IN ('ACCEPTED', 'SYNONYM', 'UNACCEPTED', 'TAXON_INQUIRENDUM', 'UNKNOWN')),
+      accepted_scientific_name TEXT,
+      primary_source_id TEXT REFERENCES taxonomy_sources(id) ON DELETE RESTRICT,
+      primary_external_id TEXT,
+      classification_json TEXT
+        CHECK (classification_json IS NULL OR (json_valid(classification_json) = 1 AND json_type(classification_json) = 'object')),
+      environment_flags_json TEXT
+        CHECK (environment_flags_json IS NULL OR (json_valid(environment_flags_json) = 1 AND json_type(environment_flags_json) = 'object')),
+      match_score REAL NOT NULL DEFAULT 0 CHECK (match_score >= 0 AND match_score <= 100),
+      match_breakdown_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(match_breakdown_json) = 1 AND json_type(match_breakdown_json) = 'object'),
+      has_provider_conflict INTEGER NOT NULL DEFAULT 0 CHECK (has_provider_conflict IN (0, 1)),
+      conflict_flags_json TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(conflict_flags_json) = 1 AND json_type(conflict_flags_json) = 'array'),
+      editorial_draft_json TEXT
+        CHECK (editorial_draft_json IS NULL OR (json_valid(editorial_draft_json) = 1 AND json_type(editorial_draft_json) = 'object')),
+      published_species_id TEXT REFERENCES fish_species(id) ON DELETE RESTRICT,
+      duplicate_of_candidate_id TEXT REFERENCES taxonomy_candidates(id) ON DELETE RESTRICT,
+      duplicate_of_species_id TEXT REFERENCES fish_species(id) ON DELETE RESTRICT,
+      decision_reason_code TEXT,
+      decision_note TEXT,
+      decided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      decided_at_utc TEXT,
+      published_at_utc TEXT,
+      withdrawn_at_utc TEXT,
+      row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+      created_at_utc TEXT NOT NULL,
+      updated_at_utc TEXT NOT NULL,
+      CHECK (duplicate_of_candidate_id IS NULL OR duplicate_of_candidate_id != id),
+      CHECK (
+        status != 'DUPLICATE'
+        OR (
+          (duplicate_of_candidate_id IS NOT NULL AND duplicate_of_species_id IS NULL)
+          OR (duplicate_of_candidate_id IS NULL AND duplicate_of_species_id IS NOT NULL)
+        )
+      ),
+      CHECK (
+        status != 'PUBLISHED'
+        OR (published_species_id IS NOT NULL AND published_at_utc IS NOT NULL)
+      ),
+      CHECK (
+        status != 'WITHDRAWN'
+        OR withdrawn_at_utc IS NOT NULL
+      )
+    );
+
+    INSERT INTO taxonomy_candidates_v9 (${columns})
+    SELECT ${columns} FROM taxonomy_candidates;
+
+    DROP TABLE taxonomy_candidates;
+
+    ALTER TABLE taxonomy_candidates_v9 RENAME TO taxonomy_candidates;
+
+    CREATE UNIQUE INDEX uq_taxonomy_candidates_active_published_species
+      ON taxonomy_candidates(published_species_id)
+      WHERE status = 'PUBLISHED' AND published_species_id IS NOT NULL;
+
+    CREATE UNIQUE INDEX uq_taxonomy_candidates_primary_ext
+      ON taxonomy_candidates(primary_source_id, primary_external_id)
+      WHERE primary_source_id IS NOT NULL
+        AND primary_external_id IS NOT NULL
+        AND status NOT IN ('REJECTED', 'DUPLICATE', 'WITHDRAWN');
+
+    CREATE INDEX idx_taxonomy_candidates_review_queue
+      ON taxonomy_candidates(status, has_provider_conflict DESC, match_score DESC, updated_at_utc DESC);
+
+    CREATE INDEX idx_taxonomy_candidates_sci_key
+      ON taxonomy_candidates(scientific_name_key);
+
+    CREATE INDEX idx_taxonomy_candidates_ext
+      ON taxonomy_candidates(primary_source_id, primary_external_id);
+
+    CREATE INDEX idx_taxonomy_candidates_published_species
+      ON taxonomy_candidates(published_species_id);
+
+    CREATE TRIGGER trg_taxonomy_candidates_validate_insert
+    BEFORE INSERT ON taxonomy_candidates
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.decided_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.decided_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.published_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.published_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.withdrawn_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.withdrawn_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN typeof(NEW.match_score) NOT IN ('integer', 'real') OR abs(NEW.match_score) >= 1e308
+          THEN RAISE(ABORT, 'taxonomy_candidates.match_score must be finite')
+      END;
+    END;
+
+    CREATE TRIGGER trg_taxonomy_candidates_validate_update
+    BEFORE UPDATE ON taxonomy_candidates
+    FOR EACH ROW
+    BEGIN
+      SELECT CASE
+        WHEN OLD.published_species_id IS NOT NULL
+          AND NEW.published_species_id IS NOT OLD.published_species_id
+          THEN RAISE(ABORT, 'taxonomy_candidates.published_species_id is permanent once set and cannot be cleared or replaced')
+        WHEN ${utcCheck('NEW.created_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.created_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${utcCheck('NEW.updated_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.updated_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.decided_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.decided_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.published_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.published_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN ${nullableUtcCheck('NEW.withdrawn_at_utc')}
+          THEN RAISE(ABORT, 'taxonomy_candidates.withdrawn_at_utc must be an ISO 8601 UTC instant with Z suffix and millisecond precision')
+        WHEN typeof(NEW.match_score) NOT IN ('integer', 'real') OR abs(NEW.match_score) >= 1e308
+          THEN RAISE(ABORT, 'taxonomy_candidates.match_score must be finite')
+      END;
+    END;
+  `);
+}
+
 function listUserTables(db: DatabaseType): string[] {
   const rows = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -2211,12 +2392,37 @@ export function runDatabaseMigrations(
       continue;
     }
 
-    const executeAtomicMigration = db.transaction(() => {
-      migration.up(db);
-      db.pragma(`user_version = ${migration.version}`);
-    });
+    if (migration.requiresForeignKeysDisabled) {
+      const previousForeignKeys = Number(db.pragma('foreign_keys', { simple: true }));
+      const previousLegacyAlterTable = Number(db.pragma('legacy_alter_table', { simple: true }));
+      db.pragma('foreign_keys = OFF');
+      db.pragma('legacy_alter_table = ON');
+      try {
+        const executeAtomicRebuildMigration = db.transaction(() => {
+          migration.up(db);
+          const fkViolations = db.pragma('foreign_key_check') as unknown[];
+          if (fkViolations.length > 0) {
+            throw new DatabaseMigrationError(
+              `Migration version ${migration.version} (${migration.name}) failed foreign_key_check (${fkViolations.length} violation(s))`,
+              previousVersion,
+              targetVersion
+            );
+          }
+          db.pragma(`user_version = ${migration.version}`);
+        });
+        executeAtomicRebuildMigration();
+      } finally {
+        db.pragma(`legacy_alter_table = ${previousLegacyAlterTable ? 'ON' : 'OFF'}`);
+        db.pragma(`foreign_keys = ${previousForeignKeys ? 'ON' : 'OFF'}`);
+      }
+    } else {
+      const executeAtomicMigration = db.transaction(() => {
+        migration.up(db);
+        db.pragma(`user_version = ${migration.version}`);
+      });
 
-    executeAtomicMigration();
+      executeAtomicMigration();
+    }
     appliedVersions.push(migration.version);
   }
 

@@ -219,7 +219,11 @@ export class TaxonomyReviewService {
     options?: { transactionMode?: IdempotencyTransactionMode }
   ): ReviewCommandOutcome<T> {
     if (!idempotencyKey) {
-      return { status: responseStatus, body: execute() };
+      const body =
+        options?.transactionMode === 'immediate'
+          ? this.repository.runInImmediateTransaction(execute)
+          : execute();
+      return { status: responseStatus, body };
     }
 
     const result = runIdempotent(actor.userId, operation, idempotencyKey, payload, execute, {

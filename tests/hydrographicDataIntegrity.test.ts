@@ -244,7 +244,7 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     const upgradeSummary = runDatabaseMigrations(db);
     expect(upgradeSummary.previousVersion).toBe(2);
     expect(upgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7, 8]);
+    expect(upgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7, 8, 9]);
 
     const repo = new HydrographicRepository(db);
 
@@ -404,11 +404,12 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
       })
     );
 
-    // Upgrade V2 -> V8
-    expect(runDatabaseMigrations(db).appliedVersions).toEqual([3, 4, 5, 6, 7, 8]);
+    // Upgrade V2 -> V8 to verify reversible V3-V8 rollback chain (V9 is forward-only)
+    const v8Migrations = SCHEMA_MIGRATIONS.slice(0, 8);
+    expect(runDatabaseMigrations(db, v8Migrations).appliedVersions).toEqual([3, 4, 5, 6, 7, 8]);
 
     // Rollback V8 -> V2 (explicitly schema-only)
-    const rollbackSummary = rollbackDatabaseMigrations(db, 2);
+    const rollbackSummary = rollbackDatabaseMigrations(db, 2, v8Migrations);
     expect(rollbackSummary.previousVersion).toBe(8);
     expect(rollbackSummary.currentVersion).toBe(2);
     expect(rollbackSummary.revertedVersions).toEqual([8, 7, 6, 5, 4, 3]);
@@ -485,11 +486,11 @@ describe('Hydrographic Station Provenance, Verification & Migration Integrity (S
     // Rolling back past V2 (rollbackMode: 'NONE') is explicitly rejected
     expect(() => rollbackDatabaseMigrations(db, 1)).toThrow(DatabaseMigrationError);
 
-    // Clean re-upgrade V2 -> V3 preserves everything and re-enables V3 verification fields
+    // Clean re-upgrade V2 -> CURRENT_SCHEMA_VERSION (9) preserves everything and re-enables V3+ fields
     const reUpgradeSummary = runDatabaseMigrations(db);
     expect(reUpgradeSummary.previousVersion).toBe(2);
     expect(reUpgradeSummary.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7, 8]);
+    expect(reUpgradeSummary.appliedVersions).toEqual([3, 4, 5, 6, 7, 8, 9]);
 
     const repoAfter = new HydrographicRepository(db);
     expect(repoAfter.getStation('tanger-med')?.provenanceType).toBe('THEORETICAL_REFERENCE');

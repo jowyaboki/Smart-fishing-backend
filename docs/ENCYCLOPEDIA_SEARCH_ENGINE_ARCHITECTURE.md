@@ -261,7 +261,7 @@ Représente une entité taxonomique candidate soumise à examen humain avant tou
 | `has_provider_conflict` | `INTEGER` | NON | `0` | `CHECK (IN (0, 1))` |
 | `conflict_flags_json` | `TEXT` | NON | `'[]'` | `CHECK (json_valid(...) = 1 AND json_type(...) = 'array')` — codes de conflit inter-sources |
 | `editorial_draft_json` | `TEXT` | OUI | `NULL` | Brouillon éditorial optionnel du profil de pêche (jamais auto-rempli depuis les APIs externes ; voir section 3) |
-| `published_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE SET NULL` — renseigné uniquement lors de la première publication (`PUBLISHED`), conservé définitivement après retrait/réouverture ; empêche toute seconde publication |
+| `published_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE RESTRICT` *(durci en migration forward-only V9, remplaçant `ON DELETE SET NULL` de V8 ; protégé en outre par trigger `BEFORE UPDATE`)* — renseigné uniquement lors de la première publication (`PUBLISHED`), conservé définitivement après retrait/réouverture ; empêche toute suppression de l'espèce référencée et toute seconde publication |
 | `duplicate_of_candidate_id` | `TEXT` | OUI | `NULL` | **FK** `taxonomy_candidates(id) ON DELETE RESTRICT` — requis (XOR `duplicate_of_species_id`) si `status = 'DUPLICATE'` |
 | `duplicate_of_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE RESTRICT` — requis (XOR `duplicate_of_candidate_id`) si `status = 'DUPLICATE'` |
 | `decision_reason_code` | `TEXT` | OUI | `NULL` | Code motif de la dernière décision (`REJECTED`, `DUPLICATE`, `WITHDRAWN`, etc.) |
@@ -846,7 +846,7 @@ stateDiagram-v2
   - `editorialConfirmation`: `z.literal(true)`
   - `note`: `z.string().trim().max(2000).optional()`
 - **Précondition** : `candidate.status === 'APPROVED'` et `candidate.published_species_id IS NULL` (sinon `409 Conflict` ; le rejeu légitime avec la même `Idempotency-Key` initiale retourne toujours `201`).
-- **Transaction atomique (`BEGIN IMMEDIATE`)** :
+- **Transaction atomique (`BEGIN IMMEDIATE`)** — systématiquement ouverte à la racine **avec ou sans** `Idempotency-Key`, avant toute lecture ou écriture de publication (via `runIdempotent(..., { transactionMode: 'immediate' })` avec clé, ou `TaxonomyRepository.runInImmediateTransaction(...)` sans clé) :
   1. Vérifier `expectedVersion`, `status === 'APPROVED'`, `published_species_id IS NULL` (un candidat déjà publié ne peut jamais être republié, même après `WITHDRAWN → PENDING_REVIEW → APPROVED`) et l'absence de `fish_species.id === speciesId`.
   2. Insérer la nouvelle ligne dans `fish_species` (le `scientific_name` provient exclusivement de `candidate.canonical_scientific_name`, non écrasable ici).
   3. Mettre à jour `taxonomy_candidates` (`status = 'PUBLISHED'`, `published_species_id = speciesId`, `published_at_utc`, `row_version + 1`) avec condition `WHERE id = ? AND status = 'APPROVED' AND row_version = ? AND published_species_id IS NULL`.

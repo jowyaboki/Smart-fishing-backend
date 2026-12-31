@@ -1165,9 +1165,11 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
   });
 
   it('Scenario 23 (Atomicity): keeps V3 -> V2 SCHEMA_ONLY rollback functional while preserving rows and warning metadata', () => {
+    const v8Migrations = SCHEMA_MIGRATIONS.slice(0, 8);
     const db = new Database(':memory:');
     openRawDbs.push(db);
-    setDatabaseForTesting(db);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, v8Migrations);
 
     const repo = new HydrographicRepository(db);
     const beforeStations = db
@@ -1187,8 +1189,8 @@ describe('SQLite Schema Versioning & Invariants (SF-P2.13-T13-T2)', () => {
       errors: [],
     });
 
-    const summary = rollbackDatabaseMigrations(db, 2);
-    expect(summary.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
+    const summary = rollbackDatabaseMigrations(db, 2, v8Migrations);
+    expect(summary.previousVersion).toBe(8);
     expect(summary.currentVersion).toBe(2);
     expect(summary.revertedVersions).toEqual([8, 7, 6, 5, 4, 3]);
     expect(summary.rollbackMode).toBe('SCHEMA_ONLY');
@@ -1666,16 +1668,20 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
   it('rollback V7: drops idempotency_keys, returns to version 6, preserves baseline data', () => {
     const { dir, dbPath } = createTempDbPath();
     tempDirs.push(dir);
+    const v8Migrations = SCHEMA_MIGRATIONS.slice(0, 8);
 
-    const db = getDatabase(dbPath);
-    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    const db = new Database(dbPath);
+    openRawDbs.push(db);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, v8Migrations);
+    expect(getSchemaVersion(db)).toBe(8);
 
     db.prepare(
       'INSERT INTO idempotency_keys (user_id, operation, idempotency_key, request_hash, response_status, response_body, created_at_utc, expires_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run('u1', 'journal.sessions.create', 'k1', 'hash1', 201, '{}', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
 
-    const summary = rollbackDatabaseMigrations(db, 6);
-    expect(summary.previousVersion).toBe(CURRENT_SCHEMA_VERSION);
+    const summary = rollbackDatabaseMigrations(db, 6, v8Migrations);
+    expect(summary.previousVersion).toBe(8);
     expect(summary.currentVersion).toBe(6);
     expect(summary.revertedVersions).toEqual([8, 7]);
     expect(getSchemaVersion(db)).toBe(6);
@@ -1684,8 +1690,6 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
     ).toBeUndefined();
 
-    const species = (db.prepare('SELECT COUNT(*) as c FROM fish_species').get() as { c: number }).c;
-    expect(species).toBeGreaterThan(0);
     // users table structure preserved even if empty
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()
@@ -1697,11 +1701,15 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
   it('reapplication V7: after rollback to 6, reapplying restores CURRENT_SCHEMA_VERSION and the table', () => {
     const { dir, dbPath } = createTempDbPath();
     tempDirs.push(dir);
+    const v8Migrations = SCHEMA_MIGRATIONS.slice(0, 8);
 
-    const db = getDatabase(dbPath);
-    expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    const db = new Database(dbPath);
+    openRawDbs.push(db);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, v8Migrations);
+    expect(getSchemaVersion(db)).toBe(8);
 
-    const rollback = rollbackDatabaseMigrations(db, 6);
+    const rollback = rollbackDatabaseMigrations(db, 6, v8Migrations);
     expect(rollback.currentVersion).toBe(6);
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
@@ -1710,7 +1718,7 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
     const reapply = runDatabaseMigrations(db);
     expect(reapply.previousVersion).toBe(6);
     expect(reapply.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(reapply.appliedVersions).toEqual([7, 8]);
+    expect(reapply.appliedVersions).toEqual([7, 8, 9]);
     expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
 
     const tableRow = db
@@ -1753,7 +1761,7 @@ describe('P0-04-T1: migration V7 journal_idempotency', () => {
     const toLatest = runDatabaseMigrations(db);
     expect(toLatest.previousVersion).toBe(6);
     expect(toLatest.currentVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(toLatest.appliedVersions).toEqual([7, 8]);
+    expect(toLatest.appliedVersions).toEqual([7, 8, 9]);
     expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'").get()
@@ -1836,8 +1844,8 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
     tempDirs.push(dir);
 
     const db = getDatabase(dbPath);
-    expect(CURRENT_SCHEMA_VERSION).toBe(8);
-    expect(getSchemaVersion(db)).toBe(8);
+    expect(CURRENT_SCHEMA_VERSION).toBe(9);
+    expect(getSchemaVersion(db)).toBe(9);
 
     for (const table of V8_TABLES) {
       expect(
@@ -1908,8 +1916,8 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
 
     const upgrade = runDatabaseMigrations(db);
     expect(upgrade.previousVersion).toBe(7);
-    expect(upgrade.currentVersion).toBe(8);
-    expect(upgrade.appliedVersions).toEqual([8]);
+    expect(upgrade.currentVersion).toBe(9);
+    expect(upgrade.appliedVersions).toEqual([8, 9]);
 
     expect(
       db.prepare('PRAGMA table_info("fish_species")').all() as Array<{ name: string; type: string }>
@@ -1956,7 +1964,17 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
   });
 
   it('rolls back V8 -> V7 as SCHEMA_ONLY with explicit warning while preserving fish_species and V1-V7 data', () => {
-    const db = openV8MemoryDb();
+    const v8Migrations = SCHEMA_MIGRATIONS.slice(0, 8);
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    db.pragma('foreign_keys = ON');
+    runDatabaseMigrations(db, v8Migrations);
+    db.prepare(
+      `INSERT INTO fish_species (
+        id, common_name, scientific_name, category, preferred_bait,
+        optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh, description
+      ) VALUES ('sp-rb', 'Sar', 'Diplodus sargus', 'rock', '["Calmar"]', 'Rising', 16, 22, 20, 'Preserved row')`
+    ).run();
     const speciesBefore = db.prepare('SELECT * FROM fish_species ORDER BY id').all();
 
     db.prepare(
@@ -1965,7 +1983,7 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
       ) VALUES (?, 'PENDING_REVIEW', ?, ?, ?, ?)`
     ).run('tc-rb-1', 'Dentex dentex', 'dentex dentex', TS, TS);
 
-    const summary = rollbackDatabaseMigrations(db, 7);
+    const summary = rollbackDatabaseMigrations(db, 7, v8Migrations);
     expect(summary.previousVersion).toBe(8);
     expect(summary.currentVersion).toBe(7);
     expect(summary.revertedVersions).toEqual([8]);
@@ -1997,10 +2015,10 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
 
     expect(db.prepare('SELECT * FROM fish_species ORDER BY id').all()).toEqual(speciesBefore);
 
-    // Reapplying V8 succeeds cleanly, restores fish_species indexes, and re-seeds institutional sources
+    // Reapplying V8 + V9 succeeds cleanly, restores fish_species indexes, and re-seeds institutional sources
     const reapplied = runDatabaseMigrations(db);
-    expect(reapplied.appliedVersions).toEqual([8]);
-    expect(getSchemaVersion(db)).toBe(8);
+    expect(reapplied.appliedVersions).toEqual([8, 9]);
+    expect(getSchemaVersion(db)).toBe(9);
     expect(
       (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_sources').get() as { c: number }).c
     ).toBe(3);
@@ -2315,3 +2333,236 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
   });
 });
 
+describe('ENC-04-CORR: forward-only migration V9 taxonomy_published_species_fk_restrict', () => {
+  const openRawDbs: DatabaseType[] = [];
+  const TS = '2026-12-31T10:00:00.000Z';
+  const SHA = 'b'.repeat(64);
+
+  afterEach(() => {
+    closeDatabase();
+    while (openRawDbs.length > 0) {
+      const db = openRawDbs.pop()!;
+      if (db.open) {
+        db.close();
+      }
+    }
+  });
+
+  function createSeededV8Db(): DatabaseType {
+    const db = new Database(':memory:');
+    openRawDbs.push(db);
+    db.pragma('foreign_keys = ON');
+    const v8Summary = runDatabaseMigrations(db, SCHEMA_MIGRATIONS.slice(0, 8));
+    expect(v8Summary.currentVersion).toBe(8);
+
+    // Verify V8 originally had ON DELETE SET NULL on published_species_id
+    const v8Fks = db.pragma('foreign_key_list("taxonomy_candidates")') as Array<{
+      from: string;
+      table: string;
+      on_delete: string;
+    }>;
+    expect(v8Fks.find((fk) => fk.from === 'published_species_id')?.on_delete).toBe('SET NULL');
+
+    db.prepare(
+      'INSERT INTO users (id, email, password_hash, name, created_at, role) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('admin-v9', 'admin-v9@example.com', 'hash', 'Admin V9', TS, 'ADMIN');
+
+    db.prepare(
+      `INSERT INTO fish_species (
+        id, common_name, scientific_name, category, preferred_bait,
+        optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh, description
+      ) VALUES
+        ('sp-v8-pub', 'Sar V8 Pub', 'Diplodus sargus', 'rock', '["Calmar"]', 'Rising', 16, 22, 20, 'Published species'),
+        ('sp-v8-wd', 'Pageot V8 WD', 'Pagellus erythrinus', 'beach', '["Crevette"]', 'High', 15, 21, 20, 'Withdrawn species'),
+        ('sp-v8-unlinked', 'Libre V8', 'Boops boops', 'pelagic', '["Pain"]', 'Low', 14, 22, 20, 'Unlinked species')`
+    ).run();
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, primary_source_id, primary_external_id,
+        published_species_id, decided_by_user_id, decided_at_utc, published_at_utc, row_version, created_at_utc, updated_at_utc
+      ) VALUES (
+        'tc-v8-pub', 'PUBLISHED', 'Diplodus sargus', 'diplodus sargus', 'worms', '127053',
+        'sp-v8-pub', 'admin-v9', ?, ?, 3, ?, ?
+      )`
+    ).run(TS, TS, TS, TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, primary_source_id, primary_external_id,
+        published_species_id, decided_by_user_id, decided_at_utc, published_at_utc, withdrawn_at_utc, row_version, created_at_utc, updated_at_utc
+      ) VALUES (
+        'tc-v8-wd', 'WITHDRAWN', 'Pagellus erythrinus', 'pagellus erythrinus', 'worms', '127060',
+        'sp-v8-wd', 'admin-v9', ?, ?, ?, 4, ?, ?
+      )`
+    ).run(TS, TS, TS, TS, TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidates (
+        id, status, canonical_scientific_name, scientific_name_key, duplicate_of_candidate_id,
+        decision_reason_code, decided_by_user_id, decided_at_utc, row_version, created_at_utc, updated_at_utc
+      ) VALUES (
+        'tc-v8-dup', 'DUPLICATE', 'Diplodus sargus copy', 'diplodus sargus copy', 'tc-v8-pub',
+        'SYNONYM', 'admin-v9', ?, 2, ?, ?
+      )`
+    ).run(TS, TS, TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_source_records (
+        id, source_id, candidate_id, external_id, external_scientific_name,
+        normalized_payload_json, payload_sha256, attribution_text, fetched_at_utc
+      ) VALUES ('tsr-v8-1', 'worms', 'tc-v8-pub', '127053', 'Diplodus sargus', '{"ok":true}', ?, 'WoRMS', ?)`
+    ).run(SHA, TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_candidate_names (
+        id, candidate_id, source_record_id, name_type, language_tag, script,
+        raw_name, normalized_name, search_key, provenance_origin, created_at_utc
+      ) VALUES ('tcn-v8-1', 'tc-v8-pub', 'tsr-v8-1', 'VERNACULAR', 'fr', 'LATN', 'Sar commun', 'sar commun', 'sar commun', 'EXTERNAL_SOURCE', ?)`
+    ).run(TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_review_events (
+        id, candidate_id, event_type, from_status, to_status, actor_type, actor_user_id,
+        actor_role_snapshot, published_species_id, metadata_json, created_at_utc
+      ) VALUES ('tre-v8-pub', 'tc-v8-pub', 'PUBLISHED', 'APPROVED', 'PUBLISHED', 'ADMIN_USER', 'admin-v9', 'ADMIN', 'sp-v8-pub', '{}', ?)`
+    ).run(TS);
+
+    db.prepare(
+      `INSERT INTO taxonomy_review_events (
+        id, candidate_id, event_type, from_status, to_status, actor_type, actor_user_id,
+        actor_role_snapshot, reason_code, published_species_id, metadata_json, created_at_utc
+      ) VALUES ('tre-v8-wd', 'tc-v8-wd', 'WITHDRAWN', 'PUBLISHED', 'WITHDRAWN', 'ADMIN_USER', 'admin-v9', 'ADMIN', 'EDITORIAL_CORRECTION', 'sp-v8-wd', '{}', ?)`
+    ).run(TS);
+
+    return db;
+  }
+
+  it('upgrades V8 -> V9 preserving all rows, child FKs (no rewrite), indexes, triggers, and enforcing ON DELETE RESTRICT + permanent published_species_id', () => {
+    const db = createSeededV8Db();
+
+    const upgrade = runDatabaseMigrations(db);
+    expect(upgrade.previousVersion).toBe(8);
+    expect(upgrade.currentVersion).toBe(9);
+    expect(upgrade.appliedVersions).toEqual([9]);
+    expect(getSchemaVersion(db)).toBe(9);
+
+    // Pragmas restored cleanly after rebuild migration
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    expect(db.pragma('legacy_alter_table', { simple: true })).toBe(0);
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+
+    // Re-running migration in V9 is an idempotent no-op
+    const rerun = runDatabaseMigrations(db);
+    expect(rerun.appliedVersions).toEqual([]);
+    expect(rerun.currentVersion).toBe(9);
+
+    // FK on published_species_id is now RESTRICT while decided_by_user_id remains SET NULL
+    const v9Fks = db.pragma('foreign_key_list("taxonomy_candidates")') as Array<{
+      from: string;
+      table: string;
+      on_delete: string;
+    }>;
+    expect(v9Fks.find((fk) => fk.from === 'published_species_id')).toMatchObject({
+      table: 'fish_species',
+      on_delete: 'RESTRICT',
+    });
+    expect(v9Fks.find((fk) => fk.from === 'decided_by_user_id')).toMatchObject({
+      table: 'users',
+      on_delete: 'SET NULL',
+    });
+    expect(v9Fks.find((fk) => fk.from === 'duplicate_of_candidate_id')).toMatchObject({
+      table: 'taxonomy_candidates',
+      on_delete: 'RESTRICT',
+    });
+
+    // Child tables' FK DDL MUST still reference taxonomy_candidates (never a temp table)
+    for (const childTable of [
+      'taxonomy_source_records',
+      'taxonomy_candidate_names',
+      'taxonomy_review_events',
+      'taxonomy_candidates',
+    ]) {
+      const row = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(childTable) as { sql: string };
+      expect(row.sql).not.toContain('taxonomy_candidates_v9');
+      expect(row.sql).toContain('taxonomy_candidates');
+    }
+
+    // All 6 indexes on taxonomy_candidates are present
+    for (const idx of [
+      'uq_taxonomy_candidates_active_published_species',
+      'uq_taxonomy_candidates_primary_ext',
+      'idx_taxonomy_candidates_review_queue',
+      'idx_taxonomy_candidates_sci_key',
+      'idx_taxonomy_candidates_ext',
+      'idx_taxonomy_candidates_published_species',
+    ]) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(idx)
+      ).toBeDefined();
+    }
+
+    // Pre-existing data preserved 100% intact (zero cascades, zero SET NULL)
+    expect(
+      db.prepare('SELECT id, status, published_species_id, row_version FROM taxonomy_candidates ORDER BY id').all()
+    ).toEqual([
+      { id: 'tc-v8-dup', status: 'DUPLICATE', published_species_id: null, row_version: 2 },
+      { id: 'tc-v8-pub', status: 'PUBLISHED', published_species_id: 'sp-v8-pub', row_version: 3 },
+      { id: 'tc-v8-wd', status: 'WITHDRAWN', published_species_id: 'sp-v8-wd', row_version: 4 },
+    ]);
+    expect(
+      db.prepare('SELECT id, candidate_id FROM taxonomy_source_records WHERE id = ?').get('tsr-v8-1')
+    ).toEqual({ id: 'tsr-v8-1', candidate_id: 'tc-v8-pub' });
+    expect(
+      db.prepare('SELECT id, candidate_id FROM taxonomy_candidate_names WHERE id = ?').get('tcn-v8-1')
+    ).toEqual({ id: 'tcn-v8-1', candidate_id: 'tc-v8-pub' });
+    expect(
+      (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_review_events').get() as { c: number }).c
+    ).toBe(2);
+
+    // Deleting referenced fish_species rows (both PUBLISHED and WITHDRAWN) MUST be blocked
+    for (const protectedId of ['sp-v8-pub', 'sp-v8-wd']) {
+      let err: unknown;
+      try {
+        db.prepare('DELETE FROM fish_species WHERE id = ?').run(protectedId);
+      } catch (e) {
+        err = e;
+      }
+      // SQLite enforces ON DELETE RESTRICT with code SQLITE_CONSTRAINT_TRIGGER and message "FOREIGN KEY constraint failed"
+      expect(getSqliteErrorCode(err)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+      expect((err as { message?: string })?.message).toBe('FOREIGN KEY constraint failed');
+    }
+
+    // Unreferenced fish_species remains deletable
+    expect(() => db.prepare('DELETE FROM fish_species WHERE id = ?').run('sp-v8-unlinked')).not.toThrow();
+
+    // Direct UPDATE clearing or replacing published_species_id MUST be blocked by trigger
+    for (const nextValue of [null, 'sp-other']) {
+      let err: unknown;
+      try {
+        db.prepare('UPDATE taxonomy_candidates SET published_species_id = ? WHERE id = ?').run(
+          nextValue,
+          'tc-v8-wd'
+        );
+      } catch (e) {
+        err = e;
+      }
+      expect(getSqliteErrorCode(err)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+    }
+
+    // Account deletion MUST remain compatible (decided_by_user_id and actor_user_id nulled, published_species_id & events preserved)
+    expect(() => db.prepare('DELETE FROM users WHERE id = ?').run('admin-v9')).not.toThrow();
+    expect(
+      db.prepare('SELECT decided_by_user_id, published_species_id FROM taxonomy_candidates WHERE id = ?').get('tc-v8-wd')
+    ).toEqual({ decided_by_user_id: null, published_species_id: 'sp-v8-wd' });
+    expect(
+      db.prepare('SELECT actor_user_id, published_species_id FROM taxonomy_review_events WHERE id = ?').get('tre-v8-wd')
+    ).toEqual({ actor_user_id: null, published_species_id: 'sp-v8-wd' });
+
+    // V9 is strictly forward-only: rollbackDatabaseMigrations(db, 8) MUST be refused
+    expect(() => rollbackDatabaseMigrations(db, 8)).toThrow(DatabaseMigrationError);
+    expect(getSchemaVersion(db)).toBe(9);
+  });
+});

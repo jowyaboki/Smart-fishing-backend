@@ -1031,6 +1031,10 @@ export class TaxonomyRepository {
     return this.db.transaction(fn)();
   }
 
+  public runInImmediateTransaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
+  }
+
   // ---------------------------------------------------------------------------
   // ENC-04 Review workflow & controlled atomic publication helpers
   // Strictly NO update/delete methods on append-only taxonomy_review_events.

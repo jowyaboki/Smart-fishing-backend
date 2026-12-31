@@ -1347,4 +1347,406 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
       }
     });
   });
+
+  describe('5. ENC-04-CORR — Publication racine IMMEDIATE sans clé et intégrité historique V9', () => {
+    it('applique BEGIN IMMEDIATE à la transaction racine de publish() même sans Idempotency-Key', async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-enc04corr-nokey-imm-'));
+      const tempDbPath = path.join(tempDir, 'publish-nokey-imm.db');
+      const sqlLog: string[] = [];
+      closeDatabase();
+      const tracedDb = new Database(tempDbPath, {
+        verbose: (message) => {
+          sqlLog.push(String(message).trim());
+        },
+      });
+      tracedDb.pragma('journal_mode = WAL');
+      setDatabaseForTesting(tracedDb);
+
+      try {
+        tracedDb
+          .prepare(
+            "INSERT INTO users (id, email, password_hash, name, role, created_at) VALUES (?, ?, ?, ?, 'ADMIN', ?)"
+          )
+          .run('nokey-admin', 'nokey-admin@example.com', 'hash', 'NoKey Admin', TS);
+
+        const fileRepo = new TaxonomyRepository(tracedDb);
+        const created = seedPendingCandidate(fileRepo, {
+          scientificName: 'Mullus surmuletus test',
+          externalId: '993300',
+        });
+        fileRepo.transitionCandidateStatusAtomic({
+          candidateId: created.id,
+          fromStatus: 'PENDING_REVIEW',
+          toStatus: 'APPROVED',
+          expectedVersion: 1,
+          eventType: 'APPROVED',
+          actorUserId: 'nokey-admin',
+          actorRoleSnapshot: 'ADMIN',
+          decidedAtUtc: TS,
+        });
+
+        const reviewService = new TaxonomyReviewService({ repository: fileRepo });
+        sqlLog.length = 0;
+
+        const outcome = reviewService.publish({
+          candidateId: created.id,
+          expectedVersion: 2,
+          speciesId: 'nokey-imm-species-a',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+          actor: { userId: 'nokey-admin', role: 'ADMIN', requestId: 'req-nokey-1' },
+        });
+        expect(outcome.status).toBe(201);
+
+        // La toute première instruction SQL doit être BEGIN IMMEDIATE (pas BEGIN différé)
+        expect(sqlLog[0]).toBe('BEGIN IMMEDIATE');
+        expect(sqlLog).not.toContain('BEGIN');
+
+        const readCandidateIdx = sqlLog.findIndex(
+          (s) => s.startsWith('SELECT') && s.includes('FROM taxonomy_candidates')
+        );
+        const insertSpeciesIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO fish_species'));
+        const updateCandIdx = sqlLog.findIndex((s) => s.includes('UPDATE taxonomy_candidates'));
+        const insertEventIdx = sqlLog.findIndex((s) =>
+          s.includes('INSERT INTO taxonomy_review_events')
+        );
+        const commitIdx = sqlLog.indexOf('COMMIT');
+
+        expect(readCandidateIdx).toBeGreaterThan(0);
+        expect(insertSpeciesIdx).toBeGreaterThan(readCandidateIdx);
+        expect(updateCandIdx).toBeGreaterThan(insertSpeciesIdx);
+        expect(insertEventIdx).toBeGreaterThan(updateCandIdx);
+        expect(commitIdx).toBeGreaterThan(insertEventIdx);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('sérialise deux publications concurrentes SANS Idempotency-Key via deux connexions SQLite indépendantes en WAL sans SQLITE_BUSY_SNAPSHOT', async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-enc04corr-wal-nokey-'));
+      const tempDbPath = path.join(tempDir, 'concurrent-publish-nokey.db');
+
+      closeDatabase();
+      const setupDb = getDatabase(tempDbPath);
+      expect(setupDb.pragma('journal_mode', { simple: true })).toBe('wal');
+      expect(setupDb.pragma('busy_timeout', { simple: true })).toBe(5000);
+
+      setupDb
+        .prepare(
+          "INSERT INTO users (id, email, password_hash, name, role, created_at) VALUES (?, ?, ?, ?, 'ADMIN', ?)"
+        )
+        .run('wal-nokey-admin', 'wal-nokey-admin@example.com', 'hash', 'WAL NoKey Admin', TS);
+
+      const setupRepo = new TaxonomyRepository(setupDb);
+      const created = seedPendingCandidate(setupRepo, {
+        scientificName: 'Solea solea test',
+        externalId: '994400',
+      });
+      setupRepo.transitionCandidateStatusAtomic({
+        candidateId: created.id,
+        fromStatus: 'PENDING_REVIEW',
+        toStatus: 'APPROVED',
+        expectedVersion: 1,
+        eventType: 'APPROVED',
+        actorUserId: 'wal-nokey-admin',
+        actorRoleSnapshot: 'ADMIN',
+        decidedAtUtc: TS,
+      });
+
+      const speciesCountBefore = (
+        setupDb.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+
+      const workerScript = `
+        import readline from 'readline';
+        import { getDatabase, closeDatabase } from './src/data/database.ts';
+        import { TaxonomyRepository } from './src/data/taxonomyRepository.ts';
+        import { TaxonomyReviewService } from './src/services/encyclopedia/taxonomyReviewService.ts';
+
+        const cfg = JSON.parse(process.argv[1]);
+        const db = getDatabase(cfg.dbPath);
+        const service = new TaxonomyReviewService({ repository: new TaxonomyRepository(db) });
+
+        const rl = readline.createInterface({ input: process.stdin });
+        process.stdout.write('READY\\n');
+
+        rl.once('line', () => {
+          try {
+            const outcome = service.publish({
+              candidateId: cfg.candidateId,
+              expectedVersion: 2,
+              speciesId: cfg.speciesId,
+              fishingProfile: cfg.fishingProfile,
+              editorialConfirmation: true,
+              actor: { userId: 'wal-nokey-admin', role: 'ADMIN', requestId: cfg.requestId },
+            });
+            process.stdout.write(JSON.stringify({ ok: true, status: outcome.status, speciesId: cfg.speciesId }) + '\\n');
+          } catch (err) {
+            process.stdout.write(JSON.stringify({
+              ok: false,
+              status: err && typeof err.statusCode === 'number' ? err.statusCode : 500,
+              errorName: err && err.name ? err.name : 'Error',
+              errorCode: err && err.code ? err.code : null,
+              errorMessage: err && err.message ? err.message : String(err),
+              speciesId: cfg.speciesId,
+            }) + '\\n');
+          } finally {
+            closeDatabase();
+            rl.close();
+          }
+        });
+      `;
+
+      const spawnWorker = (cfg: {
+        dbPath: string;
+        candidateId: string;
+        speciesId: string;
+        requestId: string;
+        fishingProfile: typeof VALID_PROFILE;
+      }) => {
+        const child = spawn(
+          process.execPath,
+          ['--import', 'tsx', '--input-type=module', '-e', workerScript, JSON.stringify(cfg)],
+          {
+            cwd: process.cwd(),
+            env: { ...process.env, NODE_ENV: 'test' },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }
+        );
+
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const ready = new Promise<void>((resolve, reject) => {
+          let buf = '';
+          const onData = (chunk: Buffer) => {
+            buf += chunk.toString();
+            if (buf.includes('READY\n')) {
+              child.stdout.off('data', onData);
+              resolve();
+            }
+          };
+          child.stdout.on('data', onData);
+          child.once('error', reject);
+          child.once('exit', (code) => {
+            if (!buf.includes('READY\n')) {
+              reject(new Error(`Worker exited before READY (code ${code}): ${stderr}`));
+            }
+          });
+        });
+
+        const result = new Promise<{
+          ok: boolean;
+          status: number;
+          errorName?: string;
+          errorCode?: string | null;
+          errorMessage?: string;
+          speciesId: string;
+        }>((resolve, reject) => {
+          let out = '';
+          child.stdout.on('data', (chunk) => {
+            out += chunk.toString();
+          });
+          child.once('error', reject);
+          child.once('close', (code) => {
+            const lines = out
+              .trim()
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l.startsWith('{'));
+            if (lines.length === 0) {
+              reject(new Error(`Worker produced no JSON result (code ${code}): ${out} ${stderr}`));
+              return;
+            }
+            resolve(JSON.parse(lines[lines.length - 1]));
+          });
+        });
+
+        return { child, ready, result };
+      };
+
+      try {
+        const workerA = spawnWorker({
+          dbPath: tempDbPath,
+          candidateId: created.id,
+          speciesId: 'wal-nokey-species-a',
+          requestId: 'req-wal-nokey-a',
+          fishingProfile: VALID_PROFILE,
+        });
+        const workerB = spawnWorker({
+          dbPath: tempDbPath,
+          candidateId: created.id,
+          speciesId: 'wal-nokey-species-b',
+          requestId: 'req-wal-nokey-b',
+          fishingProfile: VALID_PROFILE,
+        });
+
+        await Promise.all([workerA.ready, workerB.ready]);
+        workerA.child.stdin.write('GO\n');
+        workerB.child.stdin.write('GO\n');
+        workerA.child.stdin.end();
+        workerB.child.stdin.end();
+
+        const [resA, resB] = await Promise.all([workerA.result, workerB.result]);
+        expect(resA.errorCode).not.toBe('SQLITE_BUSY_SNAPSHOT');
+        expect(resB.errorCode).not.toBe('SQLITE_BUSY_SNAPSHOT');
+        expect(resA.errorMessage ?? '').not.toContain('SQLITE_BUSY_SNAPSHOT');
+        expect(resB.errorMessage ?? '').not.toContain('SQLITE_BUSY_SNAPSHOT');
+        expect(resA.status).not.toBe(500);
+        expect(resB.status).not.toBe(500);
+
+        const sorted = [resA, resB].sort((x, y) => x.status - y.status);
+        const winner = sorted[0];
+        const loser = sorted[1];
+
+        expect(winner.status).toBe(201);
+        expect(loser.status).toBe(409);
+        expect(loser.errorName).toBe('ReviewConflictError');
+
+        const speciesCountAfter = (
+          setupDb.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+        ).count;
+        expect(speciesCountAfter).toBe(speciesCountBefore + 1);
+        expect(setupRepo.speciesExistsById(winner.speciesId)).toBe(true);
+        expect(setupRepo.speciesExistsById(loser.speciesId)).toBe(false);
+
+        const publishedEvents = setupRepo
+          .listReviewEventsByCandidate(created.id)
+          .filter((e) => e.eventType === 'PUBLISHED');
+        expect(publishedEvents).toHaveLength(1);
+        expect(publishedEvents[0].publishedSpeciesId).toBe(winner.speciesId);
+
+        const updatedCandidate = setupRepo.getCandidateById(created.id)!;
+        expect(updatedCandidate.status).toBe('PUBLISHED');
+        expect(updatedCandidate.rowVersion).toBe(3);
+        expect(updatedCandidate.publishedSpeciesId).toBe(winner.speciesId);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('protège la référence historique published_species_id contre la suppression de l’espèce officielle et empêche toute republication (scénario complet 9 étapes)', async () => {
+      const pending = seedPendingCandidate(repo, {
+        scientificName: 'Sarda sarda',
+        externalId: '995500',
+      });
+      const initialApprove = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${pending.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 1 });
+      expect(initialApprove.status).toBe(200);
+      const c = repo.getCandidateById(pending.id)!;
+      const speciesCountBefore = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+
+      // 1. Publier un candidat
+      const pub = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 2,
+          speciesId: 'hist-species-a',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+        });
+      expect(pub.status).toBe(201);
+      expect(pub.body.candidate.publishedSpeciesId).toBe('hist-species-a');
+
+      // 2. Retirer le candidat (WITHDRAWN)
+      const wd = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/withdraw`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 3,
+          reasonCode: 'EDITORIAL_CORRECTION',
+          note: 'Retrait pour test d’intégrité historique V9.',
+        });
+      expect(wd.status).toBe(200);
+      expect(wd.body.candidate.status).toBe('WITHDRAWN');
+      expect(wd.body.candidate.publishedSpeciesId).toBe('hist-species-a');
+
+      // 3 & 4. Tenter de supprimer l'espèce officielle liée -> bloqué par ON DELETE RESTRICT
+      let deleteErr: unknown;
+      try {
+        db.prepare('DELETE FROM fish_species WHERE id = ?').run('hist-species-a');
+      } catch (err) {
+        deleteErr = err;
+      }
+      expect((deleteErr as { code?: string })?.code).toBe('SQLITE_CONSTRAINT_TRIGGER');
+      expect((deleteErr as { message?: string })?.message).toBe('FOREIGN KEY constraint failed');
+      expect(repo.speciesExistsById('hist-species-a')).toBe(true);
+
+      // 5. Vérifier que published_species_id est toujours conservé (et non modifiable par UPDATE direct)
+      expect(repo.getCandidateById(c.id)?.publishedSpeciesId).toBe('hist-species-a');
+      let clearErr: unknown;
+      try {
+        db.prepare('UPDATE taxonomy_candidates SET published_species_id = NULL WHERE id = ?').run(c.id);
+      } catch (err) {
+        clearErr = err;
+      }
+      expect((clearErr as { code?: string })?.code).toBe('SQLITE_CONSTRAINT_TRIGGER');
+      expect(repo.getCandidateById(c.id)?.publishedSpeciesId).toBe('hist-species-a');
+
+      // 6. Réouvrir le candidat
+      const reopen = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/reopen`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 4,
+          reasonCode: 'CORRECTION',
+          note: 'Réouverture après échec attendu de suppression de l’espèce.',
+        });
+      expect(reopen.status).toBe(200);
+      expect(reopen.body.candidate.publishedSpeciesId).toBe('hist-species-a');
+
+      // 7. Réapprouver le candidat
+      const reapprove = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/approve`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ expectedVersion: 5 });
+      expect(reapprove.status).toBe(200);
+      expect(reapprove.body.candidate.status).toBe('APPROVED');
+      expect(reapprove.body.candidate.publishedSpeciesId).toBe('hist-species-a');
+      expect(reapprove.body.candidate.rowVersion).toBe(6);
+
+      // 8 & 9. Tenter une nouvelle publication -> refus contrôlé 409, zéro nouvelle espèce
+      const repub = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 6,
+          speciesId: 'hist-species-b',
+          fishingProfile: { ...VALID_PROFILE, commonName: 'Seconde espèce interdite' },
+          editorialConfirmation: true,
+        });
+      expect(repub.status).toBe(409);
+
+      const speciesCountAfter = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+      expect(speciesCountAfter).toBe(speciesCountBefore + 1);
+      expect(repo.speciesExistsById('hist-species-a')).toBe(true);
+      expect(repo.speciesExistsById('hist-species-b')).toBe(false);
+
+      const publishedEvents = repo
+        .listReviewEventsByCandidate(c.id)
+        .filter((e) => e.eventType === 'PUBLISHED');
+      expect(publishedEvents).toHaveLength(1);
+      expect(publishedEvents[0].publishedSpeciesId).toBe('hist-species-a');
+
+      // Compatibilité suppression de compte : supprimer l'ADMIN ne perd ni published_species_id ni les événements d'audit
+      expect(() => db.prepare('DELETE FROM users WHERE id = ?').run(adminUserId)).not.toThrow();
+      const candAfterUserDelete = repo.getCandidateById(c.id)!;
+      expect(candAfterUserDelete.decidedByUserId).toBeNull();
+      expect(candAfterUserDelete.publishedSpeciesId).toBe('hist-species-a');
+      expect(
+        repo.listReviewEventsByCandidate(c.id).filter((e) => e.eventType === 'PUBLISHED')
+      ).toHaveLength(1);
+    });
+  });
 });
