@@ -11,6 +11,10 @@ import type {
 } from '../src/services/encyclopedia/providers/taxonomyProviderTypes';
 import { createEncyclopediaAdminRouter } from '../src/routes/encyclopediaAdminRoutes';
 import { createEncyclopediaAdminDiscoveryRateLimiter } from '../src/middlewares/rateLimiter';
+import { WormsProvider } from '../src/services/encyclopedia/providers/wormsProvider';
+import { EventEmitter } from 'events';
+import type { IncomingMessage } from 'http';
+import type https from 'https';
 import express from 'express';
 
 async function registerAndPromote(
@@ -426,5 +430,162 @@ describe('POST /api/v1/encyclopedia/admin/discovery/search (offline)', () => {
     expect((await request(app).get('/api/v1/encyclopedia/species/sea-bass')).status).toBe(200);
     expect((await request(app).get('/api/v1/encyclopedia/knots')).status).toBe(200);
     expect((await request(app).get('/api/v1/encyclopedia/knots/palomar-knot')).status).toBe(200);
+  });
+
+  it('real WormsProvider uncached discovery performs ZERO SQLite writes when persistCandidates=false, and persists cleanly from L1 cache when persistCandidates=true', async () => {
+    const db = getDatabase();
+    db.prepare("UPDATE taxonomy_sources SET is_enabled = 1 WHERE id = 'worms'").run();
+    const repo = new TaxonomyRepository(db);
+
+    let outboundCalls = 0;
+    const mockHttpRequestFn = (
+      options: https.RequestOptions,
+      callback: (res: IncomingMessage) => void
+    ) => {
+      outboundCalls++;
+      const req = new EventEmitter() as EventEmitter & {
+        end: () => void;
+        destroy: () => void;
+      };
+      req.destroy = () => undefined;
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & {
+          statusCode: number;
+          headers: Record<string, string>;
+          resume: () => void;
+          destroy: () => void;
+        };
+        res.statusCode = 200;
+        res.headers = { 'content-type': 'application/json; charset=utf-8' };
+        res.resume = () => undefined;
+        res.destroy = () => undefined;
+        callback(res as unknown as IncomingMessage);
+
+        const body = (options.path ?? '').includes('Vernacular')
+          ? [{ vernacular: 'Bar commun', language_code: 'fra', language: 'French' }]
+          : {
+              AphiaID: 126975,
+              scientificname: 'Dicentrarchus labrax',
+              authority: '(Linnaeus, 1758)',
+              status: 'accepted',
+              rank: 'Species',
+              valid_AphiaID: 126975,
+              valid_name: 'Dicentrarchus labrax',
+              kingdom: 'Animalia',
+              phylum: 'Chordata',
+              class: 'Teleostei',
+              order: 'Moroniformes',
+              family: 'Moronidae',
+              genus: 'Dicentrarchus',
+              isMarine: 1,
+              isBrackish: 1,
+              isFreshwater: 0,
+              isTerrestrial: 0,
+              isExtinct: 0,
+            };
+        res.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+        res.emit('end');
+      };
+      return req as unknown as ReturnType<typeof https.request>;
+    };
+
+    const wormsProvider = new WormsProvider({
+      repository: repo,
+      httpRequestFn: mockHttpRequestFn,
+      dnsLookupFn: async () => [{ address: '193.191.209.10', family: 4 }],
+      minIntervalMs: 0,
+    });
+
+    const app = createApp({
+      taxonomyDiscoveryService: new TaxonomyDiscoveryService({
+        db,
+        repository: repo,
+        providers: {
+          worms: wormsProvider,
+          'fao-asfis': makeFakeProvider('fao-asfis', { status: 'DISABLED', observations: [] }),
+        },
+      }),
+    });
+    const adminToken = await registerAndPromote(app, 'real-worms-admin@example.com', 'ADMIN');
+
+    const snapshotCounts = () => ({
+      sourceRecords: (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_source_records').get() as { c: number }).c,
+      candidates: (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_candidates').get() as { c: number }).c,
+      names: (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_candidate_names').get() as { c: number }).c,
+      events: (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_review_events').get() as { c: number }).c,
+      species: (db.prepare('SELECT COUNT(*) AS c FROM fish_species').get() as { c: number }).c,
+    });
+
+    const before = snapshotCounts();
+
+    // 1. Uncached live lookup with persistCandidates=false -> ZERO SQLite writes
+    const readOnlyRes = await request(app)
+      .post('/api/v1/encyclopedia/admin/discovery/search')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        sources: ['worms'],
+        persistCandidates: false,
+      });
+
+    expect(readOnlyRes.status).toBe(200);
+    expect(outboundCalls).toBe(2);
+    expect(readOnlyRes.body.groups).toHaveLength(1);
+    expect(readOnlyRes.body.groups[0].observations[0].externalId).toBe('126975');
+    expect(readOnlyRes.body.groups[0].observations[0].fromCache).toBe('NONE');
+    expect(readOnlyRes.body.groups[0].persistenceAction).toBe('NOT_REQUESTED');
+    expect(snapshotCounts()).toEqual(before);
+
+    // 2. Same lookup with persistCandidates=true -> hits L1 memory cache, persists transactionally
+    const persistRes = await request(app)
+      .post('/api/v1/encyclopedia/admin/discovery/search')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        sources: ['worms'],
+        persistCandidates: true,
+      });
+
+    expect(persistRes.status).toBe(200);
+    expect(outboundCalls).toBe(2); // served from L1 memory cache
+    expect(persistRes.body.groups[0].observations[0].fromCache).toBe('L1_MEMORY');
+    expect(persistRes.body.groups[0].persistenceAction).toBe('CREATED_PENDING_REVIEW');
+    expect(persistRes.body.groups[0].persistedCandidateStatus).toBe('PENDING_REVIEW');
+
+    const afterPersist = snapshotCounts();
+    expect(afterPersist.sourceRecords).toBe(before.sourceRecords + 1);
+    expect(afterPersist.candidates).toBe(before.candidates + 1);
+    expect(afterPersist.names).toBe(before.names + 2); // scientific + French vernacular
+    expect(afterPersist.events).toBe(before.events + 1); // CREATED
+    expect(afterPersist.species).toBe(before.species);
+
+    // 3. After clearing L1, lookup hits L2 SQLite cache with 0 outbound calls and idempotent refresh
+    wormsProvider.clearL1Cache();
+    const l2PersistRes = await request(app)
+      .post('/api/v1/encyclopedia/admin/discovery/search')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        sources: ['worms'],
+        persistCandidates: true,
+      });
+
+    expect(l2PersistRes.status).toBe(200);
+    expect(outboundCalls).toBe(2); // served from L2 SQLite cache
+    expect(l2PersistRes.body.groups[0].observations[0].fromCache).toBe('L2_SQLITE');
+    expect(l2PersistRes.body.groups[0].persistenceAction).toBe('REFRESHED_PENDING_REVIEW');
+
+    const afterRefresh = snapshotCounts();
+    expect(afterRefresh.sourceRecords).toBe(afterPersist.sourceRecords);
+    expect(afterRefresh.candidates).toBe(afterPersist.candidates);
+    expect(afterRefresh.names).toBe(afterPersist.names);
+    expect(afterRefresh.events).toBe(afterPersist.events + 1); // SOURCE_REFRESHED
+    expect(afterRefresh.species).toBe(before.species);
   });
 });

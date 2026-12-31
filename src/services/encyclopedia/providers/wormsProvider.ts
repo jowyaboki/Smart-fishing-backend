@@ -1,5 +1,8 @@
 import { lookup as dnsLookup } from 'dns/promises';
+import type { IncomingMessage } from 'http';
+import https from 'https';
 import { isIP } from 'net';
+import tls from 'tls';
 import { z } from 'zod';
 import { config } from '../../../config';
 import { TaxonomyRepository } from '../../../data/taxonomyRepository';
@@ -650,97 +653,56 @@ function parseRetryAfterMs(headerValue: string | null | undefined): number | und
   return Math.min(WORMS_MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1000));
 }
 
-async function readBoundedJsonResponse(
-  res: Response,
-  maxBytes: number,
-  signal: AbortSignal
-): Promise<unknown> {
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
-    if (res.body) {
-      await res.body.cancel().catch(() => undefined);
-    }
-    throw new ProviderInvalidPayloadError('HTML_RESPONSE', 'Upstream returned HTML instead of JSON');
+function getHeaderString(value: string | string[] | undefined): string | null {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
+    return value[0];
   }
-  if (
-    contentType !== '' &&
-    !contentType.includes('application/json') &&
-    !contentType.includes('+json') &&
-    !contentType.includes('text/json')
-  ) {
-    if (res.body) {
-      await res.body.cancel().catch(() => undefined);
-    }
-    throw new ProviderInvalidPayloadError(
-      'UNEXPECTED_CONTENT_TYPE',
-      'Upstream returned non-JSON content type'
-    );
-  }
+  return null;
+}
 
-  const rawLength = res.headers.get('content-length')?.trim();
-  if (rawLength && CONTENT_LENGTH_RE.test(rawLength)) {
-    const declared = Number(rawLength);
-    if (Number.isSafeInteger(declared) && declared > maxBytes) {
-      if (res.body) {
-        await res.body.cancel().catch(() => undefined);
-      }
-      throw new ProviderResponseTooLargeError(maxBytes, declared);
-    }
-  }
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
 
-  let rawText: string;
-  if (res.body && typeof res.body.getReader === 'function') {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
+export type WormsHttpsRequestFn = (
+  options: https.RequestOptions,
+  callback: (res: IncomingMessage) => void
+) => ReturnType<typeof https.request>;
 
-    const onAbort = () => {
-      void reader.cancel(signal.reason).catch(() => undefined);
-    };
-    if (signal.aborted) {
-      await reader.cancel(signal.reason).catch(() => undefined);
-      reader.releaseLock();
-      throw signal.reason ?? new ProviderAbortError();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
+function buildPinnedLookupFn(pinned: PinnedAddress): NonNullable<https.RequestOptions['lookup']> {
+  return (hostname, opts, cb) => {
+    const callback = (typeof opts === 'function' ? opts : cb) as (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number
+    ) => void;
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (signal.aborted) {
-          throw signal.reason ?? new ProviderAbortError();
-        }
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-
-        const nextTotal = totalBytes + value.byteLength;
-        if (nextTotal > maxBytes) {
-          await reader.cancel('response size limit exceeded').catch(() => undefined);
-          throw new ProviderResponseTooLargeError(maxBytes, nextTotal);
-        }
-        chunks.push(value);
-        totalBytes = nextTotal;
-      }
-    } finally {
-      signal.removeEventListener('abort', onAbort);
-      reader.releaseLock();
+    // Reject any attempt to resolve a hostname outside the strict allowlist
+    if (hostname.toLowerCase() !== WORMS_ALLOWED_HOST && hostname !== pinned.address) {
+      callback(
+        new ProviderSecurityError(
+          'FORBIDDEN_HOST',
+          'Connection lookup attempted for a non-allowlisted host'
+        ),
+        '',
+        4
+      );
+      return;
     }
 
-    const combined = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      combined.set(chunk, offset);
-      offset += chunk.byteLength;
+    const wantsAll = typeof opts === 'object' && opts !== null && opts.all === true;
+    if (wantsAll) {
+      callback(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
     }
-    rawText = new TextDecoder('utf-8', { fatal: true }).decode(combined);
-  } else {
-    rawText = await res.text();
-    const byteLength = Buffer.byteLength(rawText, 'utf8');
-    if (byteLength > maxBytes) {
-      throw new ProviderResponseTooLargeError(maxBytes, byteLength);
-    }
-  }
 
+    callback(null, pinned.address, pinned.family);
+  };
+}
+
+function parseValidatedJsonText(rawText: string): unknown {
   const trimmed = rawText.trimStart();
   if (trimmed.length === 0) {
     throw new ProviderInvalidPayloadError('EMPTY_BODY', 'Upstream returned empty body');
@@ -762,7 +724,7 @@ export type DnsLookupFn = (
 
 export interface WormsProviderOptions {
   repository?: TaxonomyRepository;
-  fetchFn?: typeof fetch;
+  httpRequestFn?: WormsHttpsRequestFn;
   dnsLookupFn?: DnsLookupFn;
   timeoutMs?: number;
   maxResponseBytes?: number;
@@ -781,7 +743,7 @@ export class WormsProvider implements TaxonomyProvider {
   public readonly sourceId = WORMS_SOURCE_ID;
 
   private readonly repository: TaxonomyRepository;
-  private readonly fetchFn: typeof fetch;
+  private readonly httpRequestFn: WormsHttpsRequestFn;
   private readonly dnsLookupFn: DnsLookupFn;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -797,7 +759,9 @@ export class WormsProvider implements TaxonomyProvider {
 
   constructor(options: WormsProviderOptions = {}) {
     this.repository = options.repository ?? new TaxonomyRepository();
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.httpRequestFn =
+      options.httpRequestFn ??
+      ((reqOptions, cb) => https.request(reqOptions, cb));
     this.dnsLookupFn =
       options.dnsLookupFn ??
       (async (hostname: string) => {
@@ -1120,24 +1084,8 @@ export class WormsProvider implements TaxonomyProvider {
       }
 
       const obs = this.normalizeRecord(record, vernaculars, ttlSeconds);
-      this.repository.upsertSourceRecordForSnapshot({
-        sourceId: WORMS_SOURCE_ID,
-        externalId: obs.externalId,
-        externalLsidOrUri: obs.externalLsidOrUri,
-        validExternalId: obs.validExternalId,
-        externalStatus: obs.externalStatusRaw,
-        externalScientificName: obs.scientificName,
-        externalAuthority: obs.scientificAuthority,
-        sourceModifiedAt: obs.sourceModifiedAt,
-        snapshotVersion: null,
-        normalizedPayload: obs.normalizedPayload,
-        payloadSha256: obs.payloadSha256,
-        attributionText: obs.attributionText,
-        fetchedAtUtc: obs.fetchedAtUtc,
-        expiresAtUtc: obs.expiresAtUtc,
-        isStale: false,
-      });
-
+      // Strictly NO SQLite writes inside WormsProvider lookup().
+      // Persistence is performed explicitly by the caller workflow (e.g. persistCandidates=true).
       observations.push(obs);
     }
 
@@ -1191,7 +1139,7 @@ export class WormsProvider implements TaxonomyProvider {
 
     return this.circuitBreaker.execute(() =>
       this.gate.run(async () => {
-        await this.assertResolvedHostSafe(url.hostname);
+        const pinnedAddress = await this.resolveAndValidatePinnedAddress(url.hostname);
 
         const controller = new AbortController();
         let timedOut = false;
@@ -1211,36 +1159,7 @@ export class WormsProvider implements TaxonomyProvider {
         callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
 
         try {
-          const response = await this.fetchFn(url.toString(), {
-            method: 'GET',
-            redirect: 'error',
-            headers: {
-              Accept: 'application/json',
-              'User-Agent': 'SmartFishingBackend/1.0 (taxonomy-discovery)',
-            },
-            signal: controller.signal,
-          });
-
-          if (response.status === 204) {
-            return [];
-          }
-
-          if (response.status === 404) {
-            if (response.body) {
-              await response.body.cancel().catch(() => undefined);
-            }
-            return [];
-          }
-
-          if (!response.ok) {
-            const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
-            if (response.body) {
-              await response.body.cancel().catch(() => undefined);
-            }
-            throw new ProviderHttpStatusError(response.status, retryAfterMs);
-          }
-
-          return await readBoundedJsonResponse(response, this.maxResponseBytes, controller.signal);
+          return await this.executePinnedHttpsRequest(url, pinnedAddress, controller.signal);
         } catch (err) {
           if (timedOut) {
             throw new ProviderTimeoutError(this.timeoutMs);
@@ -1263,29 +1182,250 @@ export class WormsProvider implements TaxonomyProvider {
     );
   }
 
-  private async assertResolvedHostSafe(hostname: string): Promise<void> {
+  private executePinnedHttpsRequest(
+    url: URL,
+    pinned: PinnedAddress,
+    signal: AbortSignal
+  ): Promise<unknown> {
+    assertAllowedWormsUrl(url.toString());
+
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let activeRes: IncomingMessage | null = null;
+      let req: ReturnType<typeof https.request> | null = null;
+
+      const finish = (outcome: { ok: true; value: unknown } | { ok: false; error: unknown }) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        if (outcome.ok) {
+          resolve(outcome.value);
+        } else {
+          reject(outcome.error);
+        }
+      };
+
+      const onAbort = () => {
+        const reason = signal.reason ?? new ProviderAbortError();
+        activeRes?.destroy();
+        req?.destroy();
+        finish({ ok: false, error: reason });
+      };
+
+      if (signal.aborted) {
+        finish({ ok: false, error: signal.reason ?? new ProviderAbortError() });
+        return;
+      }
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      const requestOptions: https.RequestOptions = {
+        protocol: 'https:',
+        host: pinned.address,
+        hostname: pinned.address,
+        port: 443,
+        family: pinned.family,
+        method: 'GET',
+        path: `${url.pathname}${url.search}`,
+        servername: WORMS_ALLOWED_HOST,
+        rejectUnauthorized: true,
+        agent: false,
+        lookup: buildPinnedLookupFn(pinned),
+        checkServerIdentity: (_host, cert) => tls.checkServerIdentity(WORMS_ALLOWED_HOST, cert),
+        headers: {
+          Host: WORMS_ALLOWED_HOST,
+          Accept: 'application/json',
+          'User-Agent': 'SmartFishingBackend/1.0 (taxonomy-discovery)',
+        },
+      };
+
+      try {
+        req = this.httpRequestFn(requestOptions, (res) => {
+          activeRes = res;
+          const statusCode = res.statusCode ?? 0;
+
+          if (statusCode === 204 || statusCode === 404) {
+            res.resume();
+            finish({ ok: true, value: [] });
+            return;
+          }
+
+          // Strict redirect: 'error' equivalent — never read or follow Location header
+          if (statusCode >= 300 && statusCode < 400) {
+            res.destroy();
+            req?.destroy();
+            finish({
+              ok: false,
+              error: new ProviderSecurityError(
+                'REDIRECT_BLOCKED',
+                'HTTP redirects are forbidden for WoRMS'
+              ),
+            });
+            return;
+          }
+
+          if (statusCode < 200 || statusCode >= 300) {
+            const retryAfterMs = parseRetryAfterMs(getHeaderString(res.headers['retry-after']));
+            res.destroy();
+            finish({
+              ok: false,
+              error: new ProviderHttpStatusError(statusCode, retryAfterMs),
+            });
+            return;
+          }
+
+          const contentType = (getHeaderString(res.headers['content-type']) ?? '').toLowerCase();
+          if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+            res.destroy();
+            finish({
+              ok: false,
+              error: new ProviderInvalidPayloadError(
+                'HTML_RESPONSE',
+                'Upstream returned HTML instead of JSON'
+              ),
+            });
+            return;
+          }
+          if (
+            contentType !== '' &&
+            !contentType.includes('application/json') &&
+            !contentType.includes('+json') &&
+            !contentType.includes('text/json')
+          ) {
+            res.destroy();
+            finish({
+              ok: false,
+              error: new ProviderInvalidPayloadError(
+                'UNEXPECTED_CONTENT_TYPE',
+                'Upstream returned non-JSON content type'
+              ),
+            });
+            return;
+          }
+
+          const rawLength = getHeaderString(res.headers['content-length'])?.trim();
+          if (rawLength && CONTENT_LENGTH_RE.test(rawLength)) {
+            const declared = Number(rawLength);
+            if (Number.isSafeInteger(declared) && declared > this.maxResponseBytes) {
+              res.destroy();
+              req?.destroy();
+              finish({
+                ok: false,
+                error: new ProviderResponseTooLargeError(this.maxResponseBytes, declared),
+              });
+              return;
+            }
+          }
+
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+
+          res.on('data', (chunk: Buffer | string) => {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+            if (buf.length === 0) return;
+
+            const nextTotal = totalBytes + buf.length;
+            if (nextTotal > this.maxResponseBytes) {
+              res.destroy();
+              req?.destroy();
+              finish({
+                ok: false,
+                error: new ProviderResponseTooLargeError(this.maxResponseBytes, nextTotal),
+              });
+              return;
+            }
+            chunks.push(buf);
+            totalBytes = nextTotal;
+          });
+
+          res.on('end', () => {
+            if (settled) return;
+            try {
+              const combined = Buffer.concat(chunks, totalBytes);
+              const rawText = new TextDecoder('utf-8', { fatal: true }).decode(combined);
+              finish({ ok: true, value: parseValidatedJsonText(rawText) });
+            } catch (err) {
+              if (err instanceof ProviderInvalidPayloadError) {
+                finish({ ok: false, error: err });
+              } else {
+                finish({
+                  ok: false,
+                  error: new ProviderInvalidPayloadError(
+                    'INVALID_ENCODING',
+                    'Upstream response is not valid UTF-8'
+                  ),
+                });
+              }
+            }
+          });
+
+          res.on('aborted', () => {
+            if (settled) return;
+            finish({
+              ok: false,
+              error: signal.aborted
+                ? (signal.reason ?? new ProviderAbortError())
+                : new ProviderInvalidPayloadError(
+                    'CONNECTION_ABORTED',
+                    'Upstream response stream was aborted'
+                  ),
+            });
+          });
+
+          res.on('error', (err) => {
+            finish({ ok: false, error: err });
+          });
+        });
+
+        req.on('error', (err) => {
+          finish({ ok: false, error: err });
+        });
+
+        req.end();
+      } catch (err) {
+        finish({ ok: false, error: err });
+      }
+    });
+  }
+
+  private async resolveAndValidatePinnedAddress(hostname: string): Promise<PinnedAddress> {
     if (hostname.toLowerCase() !== WORMS_ALLOWED_HOST) {
       throw new ProviderSecurityError('FORBIDDEN_HOST', 'Host is not in the WoRMS allowlist');
     }
     if (isIP(hostname) !== 0) {
-      if (isDisallowedIpAddress(hostname)) {
+      const version = isIP(hostname);
+      if (isDisallowedIpAddress(hostname) || (version !== 4 && version !== 6)) {
         throw new ProviderSecurityError('SSRF_BLOCKED_IP', 'Resolved IP address is forbidden');
       }
-      return;
+      return { address: hostname.trim(), family: version };
     }
 
     const addresses = await this.dnsLookupFn(hostname);
     if (!Array.isArray(addresses) || addresses.length === 0) {
       throw new ProviderSecurityError('DNS_RESOLUTION_EMPTY', 'DNS resolution returned no addresses');
     }
+
+    const validated: PinnedAddress[] = [];
     for (const entry of addresses) {
-      if (!entry || typeof entry.address !== 'string' || isDisallowedIpAddress(entry.address)) {
+      if (!entry || typeof entry.address !== 'string') {
+        throw new ProviderSecurityError(
+          'SSRF_BLOCKED_IP',
+          'Resolved host address entry is invalid'
+        );
+      }
+      const trimmed = entry.address.trim();
+      const detectedFamily = isIP(trimmed);
+      if ((detectedFamily !== 4 && detectedFamily !== 6) || isDisallowedIpAddress(trimmed)) {
         throw new ProviderSecurityError(
           'SSRF_BLOCKED_IP',
           'Resolved host address falls inside a forbidden IP range'
         );
       }
+      validated.push({ address: trimmed, family: detectedFamily });
     }
+
+    return validated[0];
   }
 
   private normalizeRecord(

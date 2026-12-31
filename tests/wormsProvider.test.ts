@@ -1,7 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { EventEmitter } from 'events';
+import type { IncomingMessage } from 'http';
+import type https from 'https';
+import type { PeerCertificate } from 'tls';
 import { closeDatabase, getDatabase } from '../src/data/database';
 import { TaxonomyRepository } from '../src/data/taxonomyRepository';
 import {
+  WORMS_ALLOWED_HOST,
+  WormsHttpsRequestFn,
   WormsProvider,
   assertAllowedWormsUrl,
   buildWormsRecordByIdUrl,
@@ -16,25 +22,148 @@ function enableSource(sourceId: 'worms' | 'fao-asfis'): void {
   db.prepare('UPDATE taxonomy_sources SET is_enabled = 1 WHERE id = ?').run(sourceId);
 }
 
-function makeJsonResponse(
-  body: unknown,
-  init: { status?: number; contentType?: string; contentLength?: string; retryAfter?: string } = {}
-): Response {
-  const text = typeof body === 'string' ? body : JSON.stringify(body);
-  const headers = new Headers();
-  if (init.contentType !== '') {
-    headers.set('content-type', init.contentType ?? 'application/json; charset=utf-8');
+interface MockResponseSpec {
+  statusCode?: number;
+  headers?: Record<string, string | string[]>;
+  body?: unknown;
+  chunks?: Array<Buffer | string>;
+  hang?: boolean;
+  onDestroy?: () => void;
+  delayMs?: number;
+}
+
+class FakeIncomingMessage extends EventEmitter {
+  public statusCode: number;
+  public headers: Record<string, string | string[]>;
+  public destroyed = false;
+  private readonly onDestroyCb?: () => void;
+
+  constructor(spec: MockResponseSpec) {
+    super();
+    this.statusCode = spec.statusCode ?? 200;
+    this.headers = Object.fromEntries(
+      Object.entries(spec.headers ?? { 'content-type': 'application/json; charset=utf-8' }).map(
+        ([k, v]) => [k.toLowerCase(), v]
+      )
+    );
+    this.onDestroyCb = spec.onDestroy;
   }
-  if (init.contentLength !== undefined) {
-    headers.set('content-length', init.contentLength);
+
+  public resume(): this {
+    return this;
   }
-  if (init.retryAfter !== undefined) {
-    headers.set('retry-after', init.retryAfter);
+
+  public destroy(): this {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      this.onDestroyCb?.();
+    }
+    return this;
   }
-  return new Response(text, {
-    status: init.status ?? 200,
-    headers,
-  });
+}
+
+class FakeClientRequest extends EventEmitter {
+  public destroyed = false;
+  private ended = false;
+  private readonly dispatch: () => void;
+
+  constructor(dispatch: () => void) {
+    super();
+    this.dispatch = dispatch;
+  }
+
+  public end(): this {
+    if (!this.ended && !this.destroyed) {
+      this.ended = true;
+      this.dispatch();
+    }
+    return this;
+  }
+
+  public destroy(): this {
+    if (!this.destroyed) {
+      this.destroyed = true;
+    }
+    return this;
+  }
+}
+
+function createMockHttpsRequest(
+  handler: (options: https.RequestOptions) => MockResponseSpec | Promise<MockResponseSpec>
+): {
+  httpRequestFn: WormsHttpsRequestFn;
+  capturedOptions: https.RequestOptions[];
+} {
+  const capturedOptions: https.RequestOptions[] = [];
+
+  const httpRequestFn: WormsHttpsRequestFn = (options, callback) => {
+    capturedOptions.push(options);
+    const req = new FakeClientRequest(() => {
+      void (async () => {
+        try {
+          const spec = await handler(options);
+          if (req.destroyed) return;
+          if (spec.hang) {
+            // Keep request open until destroyed by timeout/abort
+            return;
+          }
+          if (spec.delayMs && spec.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, spec.delayMs));
+            if (req.destroyed) return;
+          }
+
+          const res = new FakeIncomingMessage(spec);
+          callback(res as unknown as IncomingMessage);
+
+          if (res.destroyed || req.destroyed) return;
+
+          if (spec.chunks) {
+            for (const chunk of spec.chunks) {
+              if (res.destroyed || req.destroyed) return;
+              res.emit('data', chunk);
+            }
+            if (!res.destroyed && !req.destroyed) {
+              res.emit('end');
+            }
+          } else if (spec.body !== undefined) {
+            const payload =
+              typeof spec.body === 'string' ? spec.body : JSON.stringify(spec.body);
+            if (payload.length > 0) {
+              res.emit('data', Buffer.from(payload, 'utf8'));
+            }
+            if (!res.destroyed && !req.destroyed) {
+              res.emit('end');
+            }
+          } else {
+            res.emit('end');
+          }
+        } catch (err) {
+          if (!req.destroyed) {
+            req.emit('error', err);
+          }
+        }
+      })();
+    });
+    return req as unknown as ReturnType<typeof https.request>;
+  };
+
+  return { httpRequestFn, capturedOptions };
+}
+
+function getAllTaxonomyTableCounts(): Record<string, number> {
+  const db = getDatabase();
+  const tables = [
+    'taxonomy_source_records',
+    'taxonomy_candidates',
+    'taxonomy_candidate_names',
+    'taxonomy_review_events',
+    'fish_species',
+  ];
+  const counts: Record<string, number> = {};
+  for (const table of tables) {
+    counts[table] = (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+  }
+  return counts;
 }
 
 const SAMPLE_APHIA_RECORD = {
@@ -73,9 +202,10 @@ const SAMPLE_VERNACULARS = [
   { vernacular: 'قاروص', language_code: 'ara', language: 'Arabic' },
 ];
 
-const PUBLIC_DNS = async () => [{ address: '193.191.209.10', family: 4 }];
+const PUBLIC_IP = '193.191.209.10';
+const PUBLIC_DNS = async () => [{ address: PUBLIC_IP, family: 4 }];
 
-describe('WormsProvider security & resilience (offline)', () => {
+describe('WormsProvider security & resilience (offline, pinned HTTPS)', () => {
   beforeEach(() => {
     closeDatabase();
     getDatabase(':memory:');
@@ -92,7 +222,7 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(u1.toString()).toBe('https://www.marinespecies.org/rest/AphiaRecordByAphiaID/126975');
 
       const u2 = buildWormsRecordsByNameUrl('Dicentrarchus labrax', { marineOnly: true });
-      expect(u2.hostname).toBe('www.marinespecies.org');
+      expect(u2.hostname).toBe(WORMS_ALLOWED_HOST);
       expect(u2.pathname).toBe('/rest/AphiaRecordsByName/Dicentrarchus%20labrax');
       expect(u2.searchParams.get('marine_only')).toBe('true');
 
@@ -128,7 +258,7 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(() => buildWormsRecordsByNameUrl('<script>')).toThrow();
     });
 
-    it('blocks private, loopback, link-local, CGNAT, multicast, reserved, and IPv4-mapped IPv6 addresses', () => {
+    it('blocks private, loopback, link-local, CGNAT, multicast, reserved, NAT64, and IPv4-mapped IPv6 addresses', () => {
       const blocked = [
         '127.0.0.1',
         '10.0.0.5',
@@ -158,7 +288,7 @@ describe('WormsProvider security & resilience (offline)', () => {
       for (const ip of blocked) {
         expect(isDisallowedIpAddress(ip), ip).toBe(true);
       }
-      expect(isDisallowedIpAddress('193.191.209.10')).toBe(false);
+      expect(isDisallowedIpAddress(PUBLIC_IP)).toBe(false);
       expect(isDisallowedIpAddress('2001:6a8:1d80::1')).toBe(false);
     });
 
@@ -173,11 +303,196 @@ describe('WormsProvider security & resilience (offline)', () => {
     });
   });
 
-  describe('Provider execution, disabled gate, and error handling', () => {
-    it('returns DISABLED without making outbound calls when worms is disabled in DB', async () => {
-      const fetchFn = vi.fn<typeof fetch>();
-      const provider = new WormsProvider({ fetchFn, dnsLookupFn: PUBLIC_DNS });
+  describe('DNS rebinding & TLS pinning guarantees', () => {
+    it('connects to the validated public IP while preserving TLS SNI, Host header, and certificate hostname verification', async () => {
+      enableSource('worms');
+      const mock = createMockHttpsRequest((opts) => {
+        if ((opts.path ?? '').includes('AphiaRecordByAphiaID/126975')) {
+          return { body: SAMPLE_APHIA_RECORD };
+        }
+        return { body: SAMPLE_VERNACULARS };
+      });
 
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: PUBLIC_DNS,
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+
+      expect(res.status).toBe('OK');
+      expect(mock.capturedOptions).toHaveLength(2);
+
+      const opts = mock.capturedOptions[0];
+      expect(opts.protocol).toBe('https:');
+      expect(opts.host).toBe(PUBLIC_IP);
+      expect(opts.hostname).toBe(PUBLIC_IP);
+      expect(opts.port).toBe(443);
+      expect(opts.family).toBe(4);
+      expect(opts.servername).toBe(WORMS_ALLOWED_HOST);
+      expect(opts.rejectUnauthorized).toBe(true);
+      expect(opts.agent).toBe(false);
+      expect((opts.headers as Record<string, string>).Host).toBe(WORMS_ALLOWED_HOST);
+
+      // Verify checkServerIdentity strictly checks www.marinespecies.org (not the raw IP)
+      expect(typeof opts.checkServerIdentity).toBe('function');
+      const wrongCert = {
+        subject: { CN: 'evil.example' },
+        subjectaltname: 'DNS:evil.example',
+      } as unknown as PeerCertificate;
+      const validCert = {
+        subject: { CN: WORMS_ALLOWED_HOST },
+        subjectaltname: `DNS:${WORMS_ALLOWED_HOST}`,
+      } as unknown as PeerCertificate;
+      expect(opts.checkServerIdentity!(PUBLIC_IP, wrongCert)).toBeInstanceOf(Error);
+      expect(opts.checkServerIdentity!(PUBLIC_IP, validCert)).toBeUndefined();
+    });
+
+    it('blocks DNS resolving to a private IP before opening any connection', async () => {
+      enableSource('worms');
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+
+      expect(res.status).toBe('ERROR');
+      expect(res.errorCode).toBe('SSRF_BLOCKED_IP');
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('blocks DNS returning multiple IPs if even one IP is forbidden', async () => {
+      enableSource('worms');
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: async () => [
+          { address: PUBLIC_IP, family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+
+      expect(res.status).toBe('ERROR');
+      expect(res.errorCode).toBe('SSRF_BLOCKED_IP');
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('prevents DNS rebinding between validation and socket connection (single lookup pinned IP)', async () => {
+      enableSource('worms');
+      let dnsCalls = 0;
+      const dnsLookupFn = vi.fn(async () => {
+        dnsCalls++;
+        if (dnsCalls === 1) {
+          return [{ address: PUBLIC_IP, family: 4 }];
+        }
+        // Simulated attacker DNS flip to cloud metadata on any subsequent resolution
+        return [{ address: '169.254.169.254', family: 4 }];
+      });
+
+      let pinnedCallbackResult: { address?: string; family?: number; err?: Error | null } = {};
+      let allCallbackResult: Array<{ address: string; family: number }> = [];
+      let foreignHostError: Error | null = null;
+
+      const mock = createMockHttpsRequest((opts) => {
+        // Simulate Node's socket layer invoking opts.lookup for www.marinespecies.org
+        opts.lookup!(WORMS_ALLOWED_HOST, {}, (err, address, family) => {
+          pinnedCallbackResult = { err, address, family };
+        });
+        opts.lookup!(WORMS_ALLOWED_HOST, { all: true }, (_err, addresses) => {
+          allCallbackResult = addresses as unknown as Array<{ address: string; family: number }>;
+        });
+        opts.lookup!('evil.example', {}, (err) => {
+          foreignHostError = err;
+        });
+        return { body: SAMPLE_APHIA_RECORD };
+      });
+
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn,
+        minIntervalMs: 0,
+        fetchVernaculars: false,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+
+      expect(res.status).toBe('OK');
+      expect(dnsLookupFn).toHaveBeenCalledTimes(1);
+      expect(mock.capturedOptions[0].host).toBe(PUBLIC_IP);
+      expect(pinnedCallbackResult).toEqual({ err: null, address: PUBLIC_IP, family: 4 });
+      expect(allCallbackResult).toEqual([{ address: PUBLIC_IP, family: 4 }]);
+      expect(foreignHostError).toBeInstanceOf(Error);
+    });
+
+    it('blocks HTTP 3xx redirects without reading or following Location header', async () => {
+      enableSource('worms');
+      let destroyed = false;
+      const mock = createMockHttpsRequest(() => ({
+        statusCode: 302,
+        headers: {
+          location: 'http://169.254.169.254/latest/meta-data/',
+        },
+        onDestroy: () => {
+          destroyed = true;
+        },
+      }));
+
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: PUBLIC_DNS,
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+
+      expect(res.status).toBe('ERROR');
+      expect(res.errorCode).toBe('REDIRECT_BLOCKED');
+      expect(destroyed).toBe(true);
+      expect(mock.capturedOptions).toHaveLength(1);
+    });
+  });
+
+  describe('Provider execution, zero SQLite writes, L1/L2 cache, and resilience', () => {
+    it('returns DISABLED without making outbound calls or DB writes when worms is disabled', async () => {
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: PUBLIC_DNS,
+      });
+
+      const beforeCounts = getAllTaxonomyTableCounts();
       const result = await provider.lookup({
         query: 'Dicentrarchus labrax',
         queryType: 'scientific',
@@ -186,31 +501,35 @@ describe('WormsProvider security & resilience (offline)', () => {
 
       expect(result.status).toBe('DISABLED');
       expect(result.observations).toEqual([]);
-      expect(fetchFn).not.toHaveBeenCalled();
+      expect(mock.capturedOptions).toHaveLength(0);
+      expect(getAllTaxonomyTableCounts()).toEqual(beforeCounts);
     });
 
-    it('fetches, validates, normalizes, and caches record + vernaculars without following response URLs', async () => {
+    it('performs ZERO SQLite writes on uncached lookup, populates L1 memory cache, and reads pre-existing L2 cache', async () => {
       enableSource('worms');
       const maliciousRecord = {
         ...SAMPLE_APHIA_RECORD,
         url: 'https://evil-attacker.example/ssrf',
       };
-      const fetchFn = vi.fn<typeof fetch>(async (url) => {
-        const u = String(url);
-        if (u.includes('AphiaRecordByAphiaID/126975')) {
-          return makeJsonResponse(maliciousRecord);
+      const mock = createMockHttpsRequest((opts) => {
+        if ((opts.path ?? '').includes('AphiaRecordByAphiaID/126975')) {
+          return { body: maliciousRecord };
         }
-        if (u.includes('AphiaVernacularsByAphiaID/126975')) {
-          return makeJsonResponse(SAMPLE_VERNACULARS);
+        if ((opts.path ?? '').includes('AphiaVernacularsByAphiaID/126975')) {
+          return { body: SAMPLE_VERNACULARS };
         }
-        throw new Error(`Unexpected URL: ${u}`);
+        throw new Error(`Unexpected path: ${opts.path}`);
       });
 
+      const repo = new TaxonomyRepository(getDatabase());
       const provider = new WormsProvider({
-        fetchFn,
+        repository: repo,
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
       });
+
+      const beforeCounts = getAllTaxonomyTableCounts();
 
       const first = await provider.lookup({
         query: '126975',
@@ -233,14 +552,12 @@ describe('WormsProvider security & resilience (offline)', () => {
         'es',
         'ar',
       ]);
-      // Ensure caller enforced redirect: 'error'
-      expect(fetchFn).toHaveBeenCalledWith(
-        expect.stringContaining('https://www.marinespecies.org/rest/'),
-        expect.objectContaining({ redirect: 'error' })
-      );
-      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(mock.capturedOptions).toHaveLength(2);
 
-      // Second lookup hits L1 cache
+      // STRICT zero-write assertion across ALL taxonomy tables and fish_species
+      expect(getAllTaxonomyTableCounts()).toEqual(beforeCounts);
+
+      // Second lookup hits L1 memory cache (still 0 SQLite writes, 0 extra network calls)
       const second = await provider.lookup({
         query: '126975',
         queryType: 'external_id',
@@ -249,9 +566,44 @@ describe('WormsProvider security & resilience (offline)', () => {
       });
       expect(second.status).toBe('OK');
       expect(second.fromCache).toBe(true);
-      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(second.observations[0].fromCache).toBe('L1_MEMORY');
+      expect(mock.capturedOptions).toHaveLength(2);
+      expect(getAllTaxonomyTableCounts()).toEqual(beforeCounts);
 
-      // After clearing L1, hits L2 SQLite cache
+      // After clearing L1, an empty L2 still fetches upstream without writing to SQLite
+      provider.clearL1Cache();
+      const afterClear = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        externalSource: 'worms',
+        limit: 5,
+      });
+      expect(afterClear.status).toBe('OK');
+      expect(afterClear.fromCache).toBe(false);
+      expect(mock.capturedOptions).toHaveLength(4);
+      expect(getAllTaxonomyTableCounts()).toEqual(beforeCounts);
+
+      // Explicitly persisted L2 record is read cleanly without network call or extra writes
+      const obs = first.observations[0];
+      repo.upsertSourceRecordForSnapshot({
+        sourceId: 'worms',
+        externalId: obs.externalId,
+        externalLsidOrUri: obs.externalLsidOrUri,
+        validExternalId: obs.validExternalId,
+        externalStatus: obs.externalStatusRaw,
+        externalScientificName: obs.scientificName,
+        externalAuthority: obs.scientificAuthority,
+        sourceModifiedAt: obs.sourceModifiedAt,
+        snapshotVersion: null,
+        normalizedPayload: obs.normalizedPayload,
+        payloadSha256: obs.payloadSha256,
+        attributionText: obs.attributionText,
+        fetchedAtUtc: obs.fetchedAtUtc,
+        expiresAtUtc: obs.expiresAtUtc,
+        isStale: false,
+      });
+
+      const countsWithL2 = getAllTaxonomyTableCounts();
       provider.clearL1Cache();
       const third = await provider.lookup({
         query: '126975',
@@ -262,35 +614,15 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(third.status).toBe('OK');
       expect(third.fromCache).toBe(true);
       expect(third.observations[0].fromCache).toBe('L2_SQLITE');
-      expect(fetchFn).toHaveBeenCalledTimes(2);
-    });
-
-    it('blocks DNS resolving to private/loopback IP (SSRF protection)', async () => {
-      enableSource('worms');
-      const fetchFn = vi.fn<typeof fetch>();
-      const provider = new WormsProvider({
-        fetchFn,
-        dnsLookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
-        minIntervalMs: 0,
-      });
-
-      const res = await provider.lookup({
-        query: '126975',
-        queryType: 'external_id',
-        externalSource: 'worms',
-        limit: 5,
-      });
-
-      expect(res.status).toBe('ERROR');
-      expect(res.errorCode).toBe('SSRF_BLOCKED_IP');
-      expect(fetchFn).not.toHaveBeenCalled();
+      expect(mock.capturedOptions).toHaveLength(4);
+      expect(getAllTaxonomyTableCounts()).toEqual(countsWithL2);
     });
 
     it('treats HTTP 204 No Content as empty result array', async () => {
       enableSource('worms');
-      const fetchFn = vi.fn<typeof fetch>(async () => new Response(null, { status: 204 }));
+      const mock = createMockHttpsRequest(() => ({ statusCode: 204 }));
       const provider = new WormsProvider({
-        fetchFn,
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
       });
@@ -304,11 +636,15 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(res.observations).toEqual([]);
     });
 
-    it('rejects HTML response, invalid JSON, and oversized streaming body', async () => {
+    it('rejects HTML response, invalid JSON, and oversized streaming body (destroying stream)', async () => {
       enableSource('worms');
 
+      const htmlMock = createMockHttpsRequest(() => ({
+        headers: { 'content-type': 'text/html' },
+        body: '<html><body>Error</body></html>',
+      }));
       const htmlProvider = new WormsProvider({
-        fetchFn: async () => makeJsonResponse('<html><body>Error</body></html>', { contentType: 'text/html' }),
+        httpRequestFn: htmlMock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
       });
@@ -316,8 +652,12 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(htmlRes.status).toBe('ERROR');
       expect(htmlRes.errorCode).toBe('HTML_RESPONSE');
 
+      const badJsonMock = createMockHttpsRequest(() => ({
+        headers: { 'content-type': 'application/json' },
+        body: '{invalid-json',
+      }));
       const badJsonProvider = new WormsProvider({
-        fetchFn: async () => makeJsonResponse('{invalid-json', { contentType: 'application/json' }),
+        httpRequestFn: badJsonMock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
       });
@@ -326,21 +666,16 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(badJsonRes.errorCode).toBe('INVALID_JSON');
 
       // Streaming chunk overflow without Content-Length header
-      let cancelled = false;
-      const hugeStream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          controller.enqueue(new Uint8Array(600));
+      let destroyed = false;
+      const overflowMock = createMockHttpsRequest(() => ({
+        headers: { 'content-type': 'application/json' },
+        chunks: [Buffer.alloc(600, 0x61), Buffer.alloc(600, 0x62)],
+        onDestroy: () => {
+          destroyed = true;
         },
-        cancel() {
-          cancelled = true;
-        },
-      });
+      }));
       const overflowProvider = new WormsProvider({
-        fetchFn: async () =>
-          new Response(hugeStream, {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          }),
+        httpRequestFn: overflowMock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         maxResponseBytes: 1000,
         minIntervalMs: 0,
@@ -352,17 +687,19 @@ describe('WormsProvider security & resilience (offline)', () => {
       });
       expect(overflowRes.status).toBe('ERROR');
       expect(overflowRes.errorCode).toBe('RESPONSE_TOO_LARGE');
-      expect(cancelled).toBe(true);
+      expect(destroyed).toBe(true);
     });
 
     it('rejects malformed Zod payload containing markup or missing required fields', async () => {
       enableSource('worms');
+      const mock = createMockHttpsRequest(() => ({
+        body: {
+          ...SAMPLE_APHIA_RECORD,
+          scientificname: '<script>alert(1)</script>',
+        },
+      }));
       const provider = new WormsProvider({
-        fetchFn: async () =>
-          makeJsonResponse({
-            ...SAMPLE_APHIA_RECORD,
-            scientificname: '<script>alert(1)</script>',
-          }),
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
       });
@@ -378,15 +715,9 @@ describe('WormsProvider security & resilience (offline)', () => {
 
     it('enforces timeout and cancels hung requests', async () => {
       enableSource('worms');
-      const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            reject(new DOMException('aborted', 'AbortError'));
-          });
-        });
-      });
+      const mock = createMockHttpsRequest(() => ({ hang: true }));
       const provider = new WormsProvider({
-        fetchFn,
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         timeoutMs: 60,
         minIntervalMs: 0,
@@ -407,20 +738,20 @@ describe('WormsProvider security & resilience (offline)', () => {
       let inFlightCount = 0;
       let maxObservedInFlight = 0;
 
-      const fetchFn = vi.fn<typeof fetch>(async (url) => {
+      const mock = createMockHttpsRequest(async (opts) => {
         calls++;
         inFlightCount++;
         maxObservedInFlight = Math.max(maxObservedInFlight, inFlightCount);
         await new Promise((r) => setTimeout(r, 25));
         inFlightCount--;
-        if (String(url).includes('Vernacular')) {
-          return makeJsonResponse([]);
+        if ((opts.path ?? '').includes('Vernacular')) {
+          return { body: [] };
         }
-        return makeJsonResponse([SAMPLE_APHIA_RECORD]);
+        return { body: [SAMPLE_APHIA_RECORD] };
       });
 
       const provider = new WormsProvider({
-        fetchFn,
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         minIntervalMs: 0,
         maxConcurrent: 2,
@@ -450,7 +781,7 @@ describe('WormsProvider security & resilience (offline)', () => {
 
     it('opens circuit breaker after threshold failures and falls back to stale L2 cache', async () => {
       enableSource('worms');
-      let nowMs = 1_700_000_000_000;
+      const nowMs = 1_700_000_000_000;
       const repo = new TaxonomyRepository(getDatabase());
 
       // Seed an expired L2 record for AphiaID 126975
@@ -473,10 +804,13 @@ describe('WormsProvider security & resilience (offline)', () => {
         isStale: false,
       });
 
-      const fetchFn = vi.fn<typeof fetch>(async () => makeJsonResponse({ error: 'down' }, { status: 503 }));
+      const mock = createMockHttpsRequest(() => ({
+        statusCode: 503,
+        body: { error: 'down' },
+      }));
       const provider = new WormsProvider({
         repository: repo,
-        fetchFn,
+        httpRequestFn: mock.httpRequestFn,
         dnsLookupFn: PUBLIC_DNS,
         circuitFailureThreshold: 2,
         circuitCooldownMs: 60_000,
@@ -494,12 +828,12 @@ describe('WormsProvider security & resilience (offline)', () => {
       expect(r2.status).toBe('ERROR');
       expect(provider.getPassiveCircuitMetrics().state).toBe('OPEN');
 
-      // While OPEN, upstream fetch is NOT called
+      // While OPEN, upstream request is NOT called
       const r3 = await provider.lookup({ query: '126975', queryType: 'external_id', limit: 1 });
       expect(r3.status).toBe('CIRCUIT_OPEN');
       expect(r3.fromCache).toBe(true);
       expect(r3.isStale).toBe(true);
-      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(mock.capturedOptions).toHaveLength(2);
     });
   });
 });
