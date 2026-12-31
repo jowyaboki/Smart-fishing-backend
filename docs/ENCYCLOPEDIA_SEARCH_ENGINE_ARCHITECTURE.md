@@ -2,15 +2,15 @@
 
 | Métadonnée | Valeur |
 | :--- | :--- |
-| **Mission** | ENC-01 — Smart Fish Encyclopedia Search Engine |
+| **Mission** | ENC-01 — Smart Fish Encyclopedia Search Engine (avec correctifs ENC-01-R1) |
 | **Type** | Documentation uniquement — Architecture & spécification technique |
 | **Repository** | `jowyaboki/Smart-fishing-backend` |
-| **Branche de référence** | `main` *(non vérifiée localement : dépôt `.git` absent dans le workspace)* |
-| **Baseline exacte** | `e04601947cbca7014fb0af92d4f23906eb6872ba` *(fournie par le brief, non vérifiée par `git rev-parse`)* |
+| **Branche de référence** | `main` *(déviation de processus : le document ENC-01 a été publié directement sur main sans PR préalable rattachée à l'Issue #35 ; le présent document applique les corrections ENC-01-R1)* |
+| **Baseline exacte** | `e04601947cbca7014fb0af92d4f23906eb6872ba` *(fournie par le brief ; non vérifiée par `git rev-parse` en raison de l'absence de répertoire `.git` local)* |
 | **Issue associée** | https://github.com/jowyaboki/Smart-fishing-backend/issues/35 |
 | **Version de schéma SQLite actuelle** | `CURRENT_SCHEMA_VERSION = 7` (`src/data/database.ts:142`) |
-| **Date d'audit documentaire** | 2026-12-29 |
-| **Statut** | Proposition architecturale — **aucune implémentation réalisée dans ENC-01** |
+| **Date d'audit documentaire** | 2026-12-29 (révision correctrice ENC-01-R1 : 2026-12-31) |
+| **Statut** | Proposition architecturale — **aucune implémentation réalisée dans ENC-01 / ENC-01-R1** |
 
 ---
 
@@ -510,13 +510,13 @@ Chaque information est classée : **`VERIFIED`** (confirmée par documentation i
 | **Identifiants externes** | `AphiaID`, `valid_AphiaID`, `lsid` (`urn:lsid:marinespecies.org:taxname:...`), `parentNameUsageID` — `VERIFIED` | `SpecCode` (clé primaire numérique inter-tables) — `VERIFIED` | `3A_Code` (code 3 lettres), `Taxocode` (hiérarchique), groupe `ISSCAAP` — `VERIFIED` *(casse exacte des colonnes CSV à vérifier sur l'archive téléchargée : `PARTIALLY VERIFIED`)* |
 | **Champs récupérables** | `AphiaRecord`: `scientificname`, `authority`, `status`, `unacceptreason`, `rank`, `taxonRankID`, `valid_AphiaID`, `valid_name`, `valid_authority`, `kingdom`, `phylum`, `class`, `order`, `family`, `genus`, `citation`, `isMarine`, `isBrackish`, `isFreshwater`, `isTerrestrial`, `isExtinct`, `match_type`, `modified`, `url` — `VERIFIED` | Tables `species` et `comnames` (`SpecCode`, `ComName`, `Language`, `C_Code`, `StockCode`, `Transliteration`, `ComNamesRefNo`) — `PARTIALLY VERIFIED` *(schéma exact dépendant de la version de snapshot Parquet)* | ~13 000+ entrées : codes 3-alpha, `Taxocode`, `ISSCAAP`, nom scientifique, auteur/famille, noms communs en `EN`, `FR`, `ES`, `AR`, `ZH`, `RU` — `VERIFIED` *(pas de Darija marocaine)* |
 | **Attribution** | Obligation de citer WoRMS (`WoRMS Editorial Board. World Register of Marine Species. Available from https://www.marinespecies.org at VLIZ. Accessed [Date].` + `AphiaID` / champ `citation`) — `VERIFIED` | Attribution obligatoire à l'équipe FishBase / version de snapshot — `VERIFIED` | Attribution obligatoire à la FAO comme source — `VERIFIED` |
-| **Licence & redistribution** | **Open Access CC-BY** (`VERIFIED` ; version numérique exacte ex. `4.0` : `PARTIALLY VERIFIED`). **Redistribution intégrale de toute la base interdite sans accord écrit préalable** (`VERIFIED`) | **CC-BY-NC 4.0 (Non-Commercial)** : réutilisation commerciale restreinte ; autorisation écrite requise auprès de l'équipe FishBase (`VERIFIED`) | **Politique FAO DB Terms of Use** (`https://www.fao.org/contact-us/terms/db-terms-of-use`) : **CC BY 4.0** par défaut + interdiction d'usage promotionnel/trompeur et de dé-anonymisation (`VERIFIED` pour le cadre général ; `PARTIALLY VERIFIED` pour absence d'exception spécifique dans le ZIP ASFIS) |
+| **Licence & redistribution** | **Open Access CC-BY** (`VERIFIED` ; version numérique exacte ex. `4.0` : `PARTIALLY VERIFIED`). **Redistribution intégrale de toute la base interdite sans accord écrit préalable** (`VERIFIED`) | **CC-BY-NC 4.0 (Non-Commercial — `PARTIALLY VERIFIED` : cadre non-commercial général identifié mais conditions de version exacte des snapshots Parquet à confirmer par l'équipe FishBase / service juridique)** : réutilisation commerciale restreinte ; autorisation écrite requise auprès de l'équipe FishBase (`PARTIALLY VERIFIED`) | **Politique FAO DB Terms of Use** (`https://www.fao.org/contact-us/terms/db-terms-of-use`) : **CC BY 4.0** par défaut + interdiction d'usage promotionnel/trompeur et de dé-anonymisation (`VERIFIED` pour le cadre général ; `PARTIALLY VERIFIED` pour absence d'exception spécifique dans le ZIP ASFIS) |
 | **Auth / limites d'accès** | Aucune clé API requise ; **aucun rate-limit numérique officiel publié ni en-têtes `X-RateLimit-*`** (`VERIFIED`). Politique de politesse recommandée (pause 200–1000 ms, batching, cache). Gestion `204 No Content` / `400` (`VERIFIED`) | Pas d'API temps réel à interroger par requête utilisateur. Dépendance absente dans `package.json` (`VERIFIED`) | Mise à jour annuelle/périodique par fichier ZIP statique (`VERIFIED`). Taille exacte de l'archive et support `ETag`/`If-Modified-Since` : `NOT VERIFIED` |
 | **Stratégie de cache & actualisation** | Cache persistant `taxonomy_source_records` (TTL par défaut `7j` pour `AphiaRecord`, `30j` pour classification/vernaculaires), single-flight mémoire, actualisation à la demande `ADMIN` | Si activée après validation juridique : ingestion hors-ligne versionnée par snapshot Parquet, pas d'appel HTTP par requête | Import batch versionné (`snapshot_version`), diff sur `payload_sha256`, rafraîchissement manuel/planifié (trimestriel ou annuel selon nouvelle release FAO) |
 
 ### 5.2 Points de vigilance critiques
 
-1. **FishBase (`CC-BY-NC 4.0`)** : `taxonomy_sources.is_enabled` **doit** rester à `0` et `commercial_use_allowed = 0` jusqu'à confirmation juridique écrite du statut commercial de Smart Fishing (ou accord explicite de l'équipe FishBase). Aucune requête runtime vers `fishbase.ropensci.org` ne doit être ajoutée tant que cet arbitrage n'est pas clos.
+1. **FishBase (`CC-BY-NC 4.0` / `PARTIALLY VERIFIED`)** : `taxonomy_sources.is_enabled` **doit** rester à `0` et `commercial_use_allowed = 0` tant que les termes exacts de licence du dataset et le statut commercial de Smart Fishing ne sont pas formellement clarifiés par écrit avec l'équipe FishBase. Aucune requête runtime vers `fishbase.ropensci.org` ne doit être ajoutée tant que cet arbitrage n'est pas clos.
 2. **WoRMS redistribution** : ne **pas** implémenter de miroir complet/aspirateur de toute la base WoRMS ; interroger uniquement à la demande pour la curation humaine et mettre en cache les seuls taxons consultés/examinés.
 3. **WoRMS `204 No Content`** : contrairement à de nombreuses API JSON, WoRMS peut renvoyer `204` sans corps sur une recherche infructueuse — le client devra traiter `204` comme une liste vide `[]` et non comme une erreur de parsing JSON.
 4. **FAO ASFIS** : vérifier à la première exécution d'import (ENC-04) les en-têtes CSV exacts, l'encodage UTF-8 (présence éventuelle de BOM), le fichier `README`/métadonnées de licence inclus dans le ZIP, et la compatibilité des noms arabes MSA (ne pas étiqueter `Arabic_name` comme `ary-Arab` — il s'agit bien de `ar`).
