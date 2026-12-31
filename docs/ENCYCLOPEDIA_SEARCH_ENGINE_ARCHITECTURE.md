@@ -912,37 +912,76 @@ stateDiagram-v2
 
 ## 10. Migrations SQLite et compatibilité
 
-### 10.1 Stratégie de migration V8 additive
+> **État actuel du schéma dans `src/data/database.ts`** : `CURRENT_SCHEMA_VERSION = 9` (`V1` à `V9` dans `SCHEMA_MIGRATIONS`). La migration V8 a introduit les tables taxonomiques ; la migration V9 (`ENC-04-CORR`) a ensuite durci par reconstruction la contrainte référentielle et le trigger de `taxonomy_candidates.published_species_id`.
 
-- Lors de l'implémentation (**ENC-02**, pas dans ENC-01), une migration unique additive sera ajoutée à `SCHEMA_MIGRATIONS` dans `src/data/database.ts` :
+### 10.1 Stratégie de migration V8 additive (historique ENC-02)
+
+- Introduite lors d'**ENC-02** dans `SCHEMA_MIGRATIONS` (`src/data/database.ts`) :
   - `version: 8`
   - `name: 'encyclopedia_taxonomy_discovery'`
-  - `CURRENT_SCHEMA_VERSION` passera de `7` à `8`.
+  - A fait passer historiquement le schéma de `7` à `8` (avant l'ajout ultérieur de V9, cf. §10.3).
 - **Contenu V8 strictement additif** :
   1. `CREATE TABLE IF NOT EXISTS` pour les 5 tables :
      - `taxonomy_sources`
-     - `taxonomy_candidates`
+     - `taxonomy_candidates` *(créée en V8 avec `published_species_id REFERENCES fish_species(id) ON DELETE SET NULL`, durcie ensuite en V9 vers `ON DELETE RESTRICT`)*
      - `taxonomy_candidate_names`
      - `taxonomy_source_records`
      - `taxonomy_review_events`
-  2. Création des index (y compris les 2 index `UNIQUE` partiels sur `taxonomy_candidates`).
-  3. Création des triggers `BEFORE INSERT/UPDATE` (validation horodatages UTC `Z`, non-vacuité des identifiants, XOR `duplicate_of_*`, cohérence `PUBLISHED`/`WITHDRAWN`) et des triggers d'immuabilité sur `taxonomy_review_events` (`BEFORE UPDATE` / `BEFORE DELETE`, avec l'exception contrôlée `ON DELETE SET NULL` sur `actor_user_id`).
+  2. Création des index (y compris les 2 index `UNIQUE` partiels sur `taxonomy_candidates` et les 4 index secondaires sur `fish_species` pour la recherche locale indexée).
+  3. Création des triggers `BEFORE INSERT/UPDATE` (validation horodatages UTC `Z`, non-vacuité des identifiants, XOR `duplicate_of_*`, cohérence `PUBLISHED`/`WITHDRAWN`, finitude de `match_score`) et des triggers d'immuabilité sur `taxonomy_review_events` (`BEFORE UPDATE` / `BEFORE DELETE`, avec l'exception contrôlée `ON DELETE SET NULL` sur `actor_user_id`).
   4. Insertion idempotente (`INSERT OR IGNORE`) des 3 entrées de référence dans `taxonomy_sources` :
-     - `'worms'` (`provider_kind = 'REST_API'`, `is_enabled = 1` ou `0` selon flag config, `commercial_use_allowed = 1` avec restriction dump intégral documentée)
-     - `'fao-asfis'` (`provider_kind = 'BATCH_CSV'`, `is_enabled = 0` tant que aucun ZIP importé, `commercial_use_allowed = 1` sous réserves clauses FAO)
+     - `'worms'` (`provider_kind = 'REST_API'`, `is_enabled = 0` par défaut en base, `commercial_use_allowed = 1` avec restriction dump intégral documentée)
+     - `'fao-asfis'` (`provider_kind = 'BATCH_CSV'`, `is_enabled = 0` tant qu'aucun snapshot n'est activé, `commercial_use_allowed = 1` sous réserves clauses FAO)
      - `'fishbase'` (`provider_kind = 'BATCH_PARQUET'`, **`is_enabled = 0`**, **`commercial_use_allowed = 0`**)
-- **Zéro modification de `fish_species`**, `fishing_knots`, `users`, `fishing_sessions`, `catch_records`, `hydrographic_*`, `tide_validation_runs`, `auth_*`, `idempotency_keys` en V8.
+- **Zéro modification de structure** des tables existantes (`fish_species`, `fishing_knots`, `users`, `fishing_sessions`, `catch_records`, `hydrographic_*`, `tide_validation_runs`, `auth_*`, `idempotency_keys`) en V8.
 
-### 10.2 Stratégie et risques de rollback (`V8 -> V7`)
+### 10.2 Stratégie et risques de rollback (`V8 -> V7`, historique et portée actuelle)
 
-- **`rollbackMode` déclaré** : `'SCHEMA_ONLY'` (et **non** `'FULL_DATA_AND_SCHEMA'`), car la fonction `down` supprime les 5 tables `taxonomy_*`, leurs triggers et leurs index :
+- **`rollbackMode` déclaré sur V8** : `'SCHEMA_ONLY'` (et **non** `'FULL_DATA_AND_SCHEMA'`), avec un `rollbackWarning` explicite suivant la convention de V3, V4 et V6 dans `src/data/database.ts`, car `rollbackEncyclopediaTaxonomyMigrationV8` supprime les 5 tables `taxonomy_*`, leurs triggers et leurs index :
   - **Risque majeur 1 — Perte irréversible d'audit et de curation** : tous les candidats (`PENDING_REVIEW`, `APPROVED`, `REJECTED`, `DUPLICATE`, `PUBLISHED`, `WITHDRAWN`), clichés `taxonomy_source_records`, noms multilingues et événements immuables `taxonomy_review_events` sont définitivement perdus.
   - **Risque majeur 2 — Désolidarisation des espèces déjà publiées** : les lignes déjà publiées dans `fish_species` sont **conservées** (compatibilité préservée), mais perdent leur lien vers la preuve taxonomique et l'attribution source tant qu'une sauvegarde pré-rollback n'est pas restaurée.
-  - **Risque majeur 3 — Ordre de suppression FK** : le `down` doit supprimer les triggers et les tables dans l'ordre inverse des dépendances FK : `taxonomy_review_events` → `taxonomy_candidate_names` → `taxonomy_source_records` → `taxonomy_candidates` → `taxonomy_sources`.
-  - **Mitigation opérationnelle** : sauvegarde cohérente SQLite obligatoire (ex. `.backup` / copie hors écriture après arrêt propre) avant tout rollback en production.
-- Un `rollbackWarning` explicite devra être attaché à la définition de V8, suivant la convention exacte de V3, V4 et V6 dans `src/data/database.ts`.
+  - **Risque majeur 3 — Ordre de suppression FK** : le `down` V8 supprime les triggers, les index et les tables dans l'ordre inverse des dépendances FK : `taxonomy_review_events` → `taxonomy_candidate_names` → `taxonomy_source_records` → `taxonomy_candidates` → `taxonomy_sources` (plus les 4 index `idx_fish_species_*`).
+- **Réconciliation avec V9 (`CURRENT_SCHEMA_VERSION = 9`)** :
+  - Depuis l'ajout de la migration **V9** (`rollbackMode: 'NONE'`, strictement *forward-only*, cf. §10.3), **une base migrée en V9 ne peut plus exécuter de rollback vers V8 ni vers V7** via `rollbackDatabaseMigrations()` : la phase de preflight bloque toute descente traversant V9 avec `DatabaseMigrationError`.
+  - La stratégie `V8 -> V7` ne reste exécutable que sur une base encore arrêtée en V8 (ou dans les tests isolant le sous-ensemble `SCHEMA_MIGRATIONS.slice(0, 8)`). En production après passage en V9, toute marche arrière passe exclusivement par la restauration d'une sauvegarde SQLite cohérente prise avant migration.
 
-### 10.3 Disponibilité et stratégie SQLite FTS5
+### 10.3 Migration V9 — Durcissement de l'ancrage historique `published_species_id` (`ENC-04-CORR`)
+
+- **Identité et nature de la migration (`src/data/database.ts`)** :
+  - `version: 9`
+  - `name: 'taxonomy_published_species_fk_restrict'`
+  - `CURRENT_SCHEMA_VERSION` passe de `8` à **`9`**.
+  - **Migration non additive** (*table rebuild* de `taxonomy_candidates`), la V8 déjà appliquée restant strictement inchangée.
+- **Objectif et protections introduites (`applyPublishedSpeciesFkRestrictMigrationV9`)** :
+  - Préserver définitivement l'ancrage historique `taxonomy_candidates.published_species_id` afin qu'aucune suppression d'espèce officielle ni aucune mise à jour SQL ne puisse effacer la preuve qu'un candidat a déjà été publié.
+  - **Nouvelle contrainte de clé étrangère** : `published_species_id TEXT REFERENCES fish_species(id) ON DELETE RESTRICT` (remplaçant `ON DELETE SET NULL` de V8). Les autres clés étrangères de `taxonomy_candidates` restent inchangées (`decided_by_user_id` conserve `ON DELETE SET NULL` ; `primary_source_id`, `duplicate_of_candidate_id` et `duplicate_of_species_id` conservent `ON DELETE RESTRICT`). Sous SQLite / `better-sqlite3`, une suppression bloquée par `ON DELETE RESTRICT` lève l'erreur `SQLITE_CONSTRAINT_TRIGGER` avec le message `'FOREIGN KEY constraint failed'`.
+  - **Trigger d'immuabilité de `published_species_id`** : `trg_taxonomy_candidates_validate_update` (`BEFORE UPDATE ON taxonomy_candidates`) ajoute le garde :
+    `WHEN OLD.published_species_id IS NOT NULL AND NEW.published_species_id IS NOT OLD.published_species_id THEN RAISE(ABORT, 'taxonomy_candidates.published_species_id is permanent once set and cannot be cleared or replaced')`, bloquant tout effacement (`NULL`) ou remplacement d'un `published_species_id` déjà renseigné.
+- **Mécanisme d'exécution et préservation de l'intégrité (`runDatabaseMigrations`)** :
+  - La migration V9 déclare `requiresForeignKeysDisabled: true`.
+  - Avant la transaction atomique, `runDatabaseMigrations()` mémorise les valeurs courantes de `PRAGMA foreign_keys` et `PRAGMA legacy_alter_table`, puis applique temporairement :
+    1. `PRAGMA foreign_keys = OFF` (évite tout déclenchement de cascade ou blocage FK lors du `DROP TABLE taxonomy_candidates` intermédiaire).
+    2. `PRAGMA legacy_alter_table = ON` (empêche SQLite de réécrire automatiquement les clauses `REFERENCES taxonomy_candidates(id)` des tables enfants ou de l'auto-référence vers la table temporaire `taxonomy_candidates_v9` lors du `ALTER TABLE ... RENAME TO taxonomy_candidates`).
+  - À l'intérieur d'une **transaction atomique** :
+    1. Création de `taxonomy_candidates_v9` avec la nouvelle contrainte `ON DELETE RESTRICT` sur `published_species_id` et l'ensemble des `CHECK` existants.
+    2. Copie intégrale des 29 colonnes (`INSERT INTO taxonomy_candidates_v9 (...) SELECT ... FROM taxonomy_candidates`), puis `DROP TABLE taxonomy_candidates` et `ALTER TABLE taxonomy_candidates_v9 RENAME TO taxonomy_candidates`.
+    3. Recréation des 6 index de `taxonomy_candidates` (`uq_taxonomy_candidates_active_published_species`, `uq_taxonomy_candidates_primary_ext`, `idx_taxonomy_candidates_review_queue`, `idx_taxonomy_candidates_sci_key`, `idx_taxonomy_candidates_ext`, `idx_taxonomy_candidates_published_species`) et des 2 triggers (`trg_taxonomy_candidates_validate_insert`, `trg_taxonomy_candidates_validate_update`).
+    4. Exécution de **`PRAGMA foreign_key_check`** avant validation : en cas de violation (`length > 0`), `DatabaseMigrationError` est levée et annule intégralement la transaction sans modifier `user_version`.
+    5. Mise à jour atomique de `PRAGMA user_version = 9`.
+  - **Bloc `finally` systématique** : restauration inconditionnelle de `PRAGMA legacy_alter_table` puis de `PRAGMA foreign_keys` à leurs valeurs initiales (`ON` / `OFF`), y compris si la migration échoue.
+  - **Préservation garantie** : toutes les lignes existantes (`PUBLISHED`, `WITHDRAWN`, `DUPLICATE`, etc.) ainsi que les références des tables enfants (`taxonomy_source_records`, `taxonomy_candidate_names`, `taxonomy_review_events` et l'auto-référence `duplicate_of_candidate_id`) restent intactes et continuent de pointer vers `taxonomy_candidates` dans `sqlite_master` (vérifié dans `tests/databaseMigrations.test.ts`).
+- **Stratégie de rollback (`rollbackMode: 'NONE'`)** :
+  - V9 déclare explicitement `rollbackMode: 'NONE'` et ne fournit aucune fonction `down`.
+  - La migration est strictement **forward-only**.
+  - Tout appel à `rollbackDatabaseMigrations(db, 8)` (ou vers toute version `< 9`) sur une base en V9 est refusé dès le preflight par `DatabaseMigrationError` (`Migration version 9 does not support reversible rollback`), en laissant `user_version = 9`.
+  - Toute récupération nécessitant un retour à un état antérieur doit suivre une **procédure de restauration cohérente d'une sauvegarde** effectuée avant le passage en V9, et jamais une migration descendante improvisée.
+- **Conséquences fonctionnelles** :
+  - **Protection contre la suppression d'espèce** : une ligne de `fish_species` référencée par `taxonomy_candidates.published_species_id` ne peut pas être supprimée physiquement tant que son candidat conserve cette référence (qu'il soit `PUBLISHED`, `WITHDRAWN`, rouvert en `PENDING_REVIEW` ou réapprouvé en `APPROVED`). Les espèces non référencées restent supprimables.
+  - **Immutabilité de l'ancrage lors du cycle éditorial** : le retrait (`PUBLISHED → WITHDRAWN`) et la réouverture (`WITHDRAWN → PENDING_REVIEW`) conservent `published_species_id` intact ; toute tentative SQL directe de le vider ou de le remplacer est rejetée par trigger.
+  - **Interdiction de seconde publication** : un candidat ayant déjà un `published_species_id` ne peut jamais être republié (`HTTP 409 Conflict`, sans création d'une seconde espèce ni d'un second événement `PUBLISHED`).
+  - **Compatibilité avec la suppression de compte `ADMIN`** : `DELETE FROM users` continue de réussir en passant `decided_by_user_id` (`taxonomy_candidates`) et `actor_user_id` (`taxonomy_review_events`) à `NULL` via `ON DELETE SET NULL`, tout en **conservant** `published_species_id`, les candidats et l'historique d'audit.
+
+### 10.4 Disponibilité et stratégie SQLite FTS5
 
 - **Résultat de vérification empirique locale reproductible (2026-12-31)** :
   - **Environnement d'exécution** : Conteneur Linux (`appuser@container`), Node.js `v22.24.0`, `better-sqlite3` v11.10.0.
