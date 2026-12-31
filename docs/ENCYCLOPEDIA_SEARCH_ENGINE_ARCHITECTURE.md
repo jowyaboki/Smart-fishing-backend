@@ -605,7 +605,7 @@ Lorsqu'au moins un code ci-dessous est détecté, `has_provider_conflict = 1` es
 | `REJECTED` | Candidat écarté (hors périmètre, non valide, erreur de correspondance) | **Non** |
 | `DUPLICATE` | Candidat déclaré doublon d'un autre candidat ou d'une espèce existante | **Non** |
 | `PUBLISHED` | Espèce explicitement publiée dans `fish_species` avec profil de pêche validé | **Oui** (via `fish_species`) |
-| `WITHDRAWN` | Espèce publiée retirée de la curation active et/ou de la publication publique | Gestion explicite de la double distinction A/B (voir note 7.3.6) |
+| `WITHDRAWN` | Candidat publié ou validé retiré exclusivement du workflow de curation active | **Non** (statut de curation interne — n'affecte pas le catalogue public `fish_species`) |
 
 ### 7.2 Diagramme et matrice des transitions autorisées
 
@@ -641,16 +641,14 @@ stateDiagram-v2
 3. **Immuabilité de l'historique** : chaque transition écrit de manière atomique une ligne dans `taxonomy_review_events` dans la **même transaction SQLite** que l'`UPDATE` sur `taxonomy_candidates` (et l'`INSERT` sur `fish_species` lors de `PUBLISHED`).
 4. **Concurrence optimiste** : toute commande de transition exige `expectedVersion` (entier `>= 1`). L'`UPDATE` utilise `WHERE id = ? AND status = ? AND row_version = ?` et incrémente `row_version = row_version + 1`. Si `changes === 0`, la réponse est `409 Conflict` (jamais d'écrasement silencieux).
 5. **Conflits non résolus** : si `has_provider_conflict === 1`, l'approbation exige un champ `conflictResolutionNote` non vide (min 15 caractères).
-6. **Politique distincte `WITHDRAWN` (Curation vs Publication publique)** :
-   A. **Retrait de la curation** : Le candidat passe au statut `WITHDRAWN` dans `taxonomy_candidates` et n'est plus actif dans les flux de révision humaine ou d'import.
-   B. **Retrait de publication publique** : 
-      - Pour préserver l'intégrité absolue des journaux de pêche (`journal`) et des enregistrements historiques de captures (`catch_records`), **aucune suppression physique** n'est effectuée dans la table officielle `fish_species` en V8.
-      - Les identifiants historiques (`fish_species.id`) sont conservés de manière permanente pour garantir la rétrocompatibilité des clients mobiles et des contrats API existants (`GET /api/v1/encyclopedia/species` et `GET /api/v1/encyclopedia/species/:id`).
-      - Spécification détaillée par endpoint :
-        - `GET /api/v1/encyclopedia/species` : Continue de lister les espèces de la table officielle `fish_species` (garantissant la stabilité des contrats de base). Tout retrait effectif de publication publique (masquage de la liste) exige une modification des contrats existants et sera isolé dans un ticket ultérieur dédié (ex. ENC-07 ou version majeure d'API).
-        - `GET /api/v1/encyclopedia/species/:id` : Continue de résoudre l'espèce par son ID pour garantir qu'un ancien journal ou une capture enregistrée avec cet ID ne devienne pas orpheline (`404`), préservant l'intégrité référentielle des données utilisateur.
-        - `GET /api/v1/encyclopedia/search` : Pourra filtrer et exclure les candidats/espèces marqués comme retirés (`WITHDRAWN`) selon la configuration de recherche locale.
-      - Toute évolution future requérant un masquage public effectif ou une colonne d'état dédiée dans `fish_species` est strictement isolée hors de la mission ENC-01.
+6. **Sémantique exclusive de `WITHDRAWN` (Retrait du workflow de curation)** :
+   - Dans le cadre de la mission ENC-01, le statut `WITHDRAWN` représente **exclusivement le retrait d'un candidat du workflow de curation** (par exemple suite à une correction éditoriale, une réévaluation taxonomique ou un rejet tardif d'un candidat publié).
+   - **Absence d'effet de masquage public** : Le passage de `PUBLISHED` à `WITHDRAWN` dans `taxonomy_candidates` :
+     - **conserve** la ligne correspondante dans la table officielle `fish_species` ;
+     - **conserve** son identifiant historique (`fish_species.id`) ;
+     - **ne supprime aucune donnée** de journal (`journal`) ni de capture (`catch_records`) ;
+     - **ne prétend pas masquer** l'espèce dans les endpoints publics existants (`GET /api/v1/encyclopedia/species` et `GET /api/v1/encyclopedia/species/:id`), lesquels conservent strictement leur comportement d'origine et servent l'intégralité du catalogue officiel.
+   - **Retrait effectif de publication publique** : Tout retrait définitif ou masquage public d'une espèce du catalogue officiel constitue une **fonctionnalité distincte** nécessitant une décision métier formalisée, une évolution du schéma de `fish_species` et un **ticket ultérieur dédié**, hors périmètre d'ENC-01.
 7. **Idempotence** : les transitions d'écriture (`publish`, `approve`, `reject`, `duplicate`, `withdraw`) doivent supporter l'en-tête optionnel `Idempotency-Key` en réutilisant la table `idempotency_keys` existante (migration V7) avec `operation` dédiée (ex. `'encyclopedia.candidate.publish'`).
 
 ---
@@ -1013,7 +1011,7 @@ ENC-02 (Schéma V8 + Modèles + Repositories)
   - Modifié : `src/middlewares/rateLimiter.ts` (ajout `encyclopediaSearchRateLimiter`)
   - Nouveau : `tests/nameNormalization.test.ts`
   - Nouveau : `tests/encyclopediaLocalSearch.test.ts`
-- **Dépendances** : ENC-02 (pour réutiliser les types `language_tag`/`script` et exclure proprement d'éventuelles espèces `WITHDRAWN` si présentes).
+- **Dépendances** : ENC-02 (pour réutiliser les types de domaine et la structure de données taxonomiques partagées).
 - **Hors périmètre** : appels externes (WoRMS/ASFIS/FishBase), création de candidats, routes `/admin/*`, modification des 4 endpoints encyclopédie existants, activation obligatoire de FTS5.
 - **Critères d'acceptation** :
   - Jeux de tests couvrant FR/EN accents/ligatures, AR tashkīl/alef/ya/ta marbuta, Darija arabe et latine (`loubina`/`lubina`, `sergho`/`sarghou`/`7`/`3`/`9`), noms scientifiques avec auteur/sp./spp.
