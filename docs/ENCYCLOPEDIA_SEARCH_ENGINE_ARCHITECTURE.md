@@ -605,7 +605,7 @@ Lorsqu'au moins un code ci-dessous est détecté, `has_provider_conflict = 1` es
 | `REJECTED` | Candidat écarté (hors périmètre, non valide, erreur de correspondance) | **Non** (écarté de la curation) |
 | `DUPLICATE` | Candidat déclaré doublon d'un autre candidat ou d'une espèce existante | **Non** (doublon de curation) |
 | `PUBLISHED` | Espèce explicitement publiée dans `fish_species` avec profil de pêche validé | **Oui** (via `fish_species` et endpoints `/species`, `/species/:id`) |
-| `WITHDRAWN` | Candidat publié ou validé retiré du workflow de curation active | **Oui** (l'espèce publiée reste présente dans `fish_species` et accessible via `GET /species` et `GET /species/:id` — voir note 7.3.6) |
+| `WITHDRAWN` | Espèce précédemment `PUBLISHED`, retirée du workflow de curation active | **Oui** (la ligne `fish_species` reste présente et accessible via `GET /species` et `GET /species/:id` — voir note 7.3.6) |
 
 ### 7.2 Diagramme et matrice des transitions autorisées
 
