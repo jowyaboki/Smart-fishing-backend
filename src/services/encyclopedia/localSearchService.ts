@@ -62,6 +62,11 @@ export interface EncyclopediaSearchResponse {
   results: EncyclopediaSearchResultItem[];
 }
 
+export interface ParameterizedSqlQuery {
+  sql: string;
+  params: unknown[];
+}
+
 interface FishSpeciesRow {
   id: string;
   common_name: string;
@@ -108,6 +113,16 @@ interface MatchCandidate {
   matchedKey: string;
 }
 
+interface CompiledSearchQuery {
+  rawQuery: string;
+  lang: EncyclopediaSearchLanguage;
+  category?: FishSpecies['category'];
+  queryNorm: ReturnType<typeof normalizeMultilingualName>;
+  querySci: ReturnType<typeof normalizeScientificName>;
+  queryTranslit: string;
+  queryPhonetic: string;
+}
+
 const MATCH_PRIORITY: Readonly<Record<EncyclopediaSearchMatchKind, number>> = {
   EXACT_SCIENTIFIC: 1,
   EXACT_SYNONYM: 2,
@@ -118,6 +133,11 @@ const MATCH_PRIORITY: Readonly<Record<EncyclopediaSearchMatchKind, number>> = {
   TOKEN_PARTIAL: 7,
   OPEN_NOMENCLATURE: 8,
 };
+
+const MAX_PREFIX_PROBES = 24;
+const SQL_IN_CHUNK_SIZE = 200;
+const SQL_NOT_IN_MAX = 200;
+const PREFIX_UPPER_SENTINEL = '\u{10FFFF}';
 
 function parsePreferredBait(raw: string | null, recordId: string): string[] {
   const parsed = parsePersistedJson(raw, 'fish_species', 'preferred_bait', recordId);
@@ -151,7 +171,6 @@ function mapSpeciesRow(row: FishSpeciesRow): FishSpecies {
 
 function extractAliases(raw: string): string[] {
   const aliases: string[] = [raw.trim()];
-  // Split parenthetical notes like "Loubina (Loup de mer)"
   const parenMatches = raw.match(/\(([^)]+)\)/g);
   if (parenMatches) {
     const withoutParens = raw.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
@@ -161,7 +180,6 @@ function extractAliases(raw: string): string[] {
       if (inner) aliases.push(inner);
     }
   }
-  // Split slash-separated alternatives like "Meagre / Corvina"
   const expanded: string[] = [];
   for (const candidate of aliases) {
     if (candidate.includes('/')) {
@@ -179,7 +197,6 @@ function inferMoroccanAliasLanguageTag(alias: string): TaxonomyLanguageTag {
   if (/[\u0600-\u06FF]/.test(alias)) {
     return 'ary-Arab';
   }
-  // French multi-word or accented vernacular phrases commonly stored alongside Darija in seed data
   if (/\s/.test(lower) && (lower.includes(' de ') || lower.includes(' du ') || lower.includes('royale'))) {
     return 'fr';
   }
@@ -195,7 +212,6 @@ function buildSpeciesEntries(
 ): SearchableEntry[] {
   const entries: SearchableEntry[] = [];
 
-  // Scientific name (canonical + normalized)
   const sci = normalizeScientificName(species.scientificName);
   entries.push({
     field: 'scientificName',
@@ -209,7 +225,6 @@ function buildSpeciesEntries(
     arabicArticleStrippedKey: null,
   });
 
-  // Common name (English in fish_species)
   for (const alias of extractAliases(species.commonName)) {
     const norm = normalizeMultilingualName(alias, 'en');
     entries.push({
@@ -225,7 +240,6 @@ function buildSpeciesEntries(
     });
   }
 
-  // Moroccan name (may contain Darija + French alias)
   if (species.moroccanName) {
     for (const alias of extractAliases(species.moroccanName)) {
       const langTag = inferMoroccanAliasLanguageTag(alias);
@@ -244,7 +258,6 @@ function buildSpeciesEntries(
     }
   }
 
-  // Published taxonomy names ONLY (never PENDING_REVIEW, APPROVED, REJECTED, DUPLICATE, WITHDRAWN)
   for (const nameRow of publishedTaxonomyNames) {
     const isArabic = /[\u0600-\u06FF]/.test(nameRow.raw_name);
     const derivedTranslit =
@@ -268,9 +281,6 @@ function buildSpeciesEntries(
 function matchesLanguageFilter(entryLang: string, filterLang: EncyclopediaSearchLanguage): boolean {
   if (filterLang === 'all') return true;
   if (entryLang === filterLang) return true;
-  // Allow Arabic standard and Darija Arabic cross-matching when explicitly filtering Arabic
-  if (filterLang === 'ar' && entryLang === 'ar') return true;
-  if (filterLang === 'ary-Arab' && entryLang === 'ary-Arab') return true;
   return false;
 }
 
@@ -287,8 +297,6 @@ function evaluateEntryMatch(
 
   if (!qSearch) return null;
 
-  // Open nomenclature scientific query (e.g. "Diplodus sp." or "Diplodus spp.")
-  // Never falsely auto-resolve to an exact single species match.
   if (querySci.isOpenNomenclature && entry.nameType === 'SCIENTIFIC_ACCEPTED') {
     const genus = qSciKey.split(' ')[0];
     if (genus && genus.length >= 2 && entry.searchKey.startsWith(`${genus} `)) {
@@ -297,7 +305,6 @@ function evaluateEntryMatch(
     return null;
   }
 
-  // Exact scientific / synonym match
   if (entry.nameType === 'SCIENTIFIC_ACCEPTED') {
     if (qSciKey && entry.searchKey === qSciKey) {
       return { kind: 'EXACT_SCIENTIFIC', matchedKey: entry.searchKey };
@@ -307,18 +314,15 @@ function evaluateEntryMatch(
       return { kind: 'EXACT_SYNONYM', matchedKey: entry.searchKey };
     }
   } else {
-    // Exact vernacular match (normalized form equality)
     if (entry.normalizedName === qNorm) {
       return { kind: 'EXACT_VERNACULAR', matchedKey: entry.searchKey };
     }
   }
 
-  // Accent-/diacritic-/harakat-insensitive exact key equality
   if (entry.searchKey === qSearch || (qSciKey && entry.searchKey === qSciKey)) {
     return { kind: 'NORMALIZED_MATCH', matchedKey: entry.searchKey };
   }
 
-  // Secondary Arabic definite article stripped comparison (never exact match)
   if (entry.arabicArticleStrippedKey || queryNorm.arabicArticleStrippedKey) {
     const entryStem = entry.arabicArticleStrippedKey ?? entry.searchKey;
     const queryStem = queryNorm.arabicArticleStrippedKey ?? qSearch;
@@ -327,14 +331,12 @@ function evaluateEntryMatch(
     }
   }
 
-  // Transliteration / Arabizi match (Latin script only)
   if (queryNorm.script !== 'ARAB' && entry.translitKey) {
     if (entry.translitKey === queryTranslit) {
       return { kind: 'TRANSLITERATION', matchedKey: entry.translitKey };
     }
   }
 
-  // Tertiary phonetic key match for Darija/transliterated variants (e.g. sergho/sarghou, courbine/kourbina)
   if (
     queryNorm.script !== 'ARAB' &&
     entry.nameType === 'VERNACULAR' &&
@@ -345,7 +347,6 @@ function evaluateEntryMatch(
     return { kind: 'TRANSLITERATION', matchedKey: entry.phoneticKey };
   }
 
-  // Prefix match (search_key or translit_key)
   if (qSearch.length >= 2) {
     if (entry.searchKey.startsWith(qSearch)) {
       return { kind: 'PREFIX', matchedKey: qSearch };
@@ -361,14 +362,12 @@ function evaluateEntryMatch(
     }
   }
 
-  // Token-level match for multi-word names (e.g. searching "seabass" matches "European Seabass")
   if (qSearch.length >= 3) {
     const entryTokens = entry.searchKey.split(' ').filter(Boolean);
     const queryTokens = qSearch.split(' ').filter(Boolean);
     if (queryTokens.every((qt) => entryTokens.some((et) => et === qt || et.startsWith(qt)))) {
       return { kind: 'TOKEN_PARTIAL', matchedKey: qSearch };
     }
-    // Check Arabic article-stripped tokens as secondary fallback
     if (queryNorm.script === 'ARAB' && entry.arabicArticleStrippedKey) {
       const strippedEntryTokens = entry.arabicArticleStrippedKey.split(' ').filter(Boolean);
       const strippedQueryTokens = (queryNorm.arabicArticleStrippedKey ?? qSearch).split(' ').filter(Boolean);
@@ -381,8 +380,559 @@ function evaluateEntryMatch(
   return null;
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function computePrefixUpperBound(prefix: string): string {
+  return `${prefix}${PREFIX_UPPER_SENTINEL}`;
+}
+
+function pushUnique(target: string[], seen: Set<string>, value: string, max: number): void {
+  const trimmed = value.trim();
+  if (!trimmed || seen.has(trimmed) || target.length >= max) return;
+  seen.add(trimmed);
+  target.push(trimmed);
+}
+
 /**
- * Deterministic, FTS5-free local multilingual search over officially published species only.
+ * Generates a small, strictly bounded set of deterministic transliteration / orthographic
+ * prefix probes for B-tree range lookups on Latin/Darija/Arabizi catalog names.
+ */
+function buildLatinTranslitPrefixProbes(rawQuery: string, searchKey: string, translitKey: string): string[] {
+  const probes: string[] = [];
+  const seen = new Set<string>();
+
+  const seeds = [rawQuery.toLowerCase().trim(), searchKey, translitKey];
+  for (const s of seeds) {
+    pushUnique(probes, seen, s, MAX_PREFIX_PROBES);
+  }
+
+  // Stem trailing 'a' / 'e' for multi-char vernacular variants (e.g. "kourbina" -> "courbin")
+  const expandable: string[] = [...probes];
+  for (const base of expandable) {
+    if (base.length >= 5 && /[aeo]$/.test(base)) {
+      pushUnique(probes, seen, base.slice(0, -1), MAX_PREFIX_PROBES);
+    }
+  }
+
+  // Controlled single-substitution expansions for common Darija / French spellings
+  const rules: Array<[RegExp, string]> = [
+    [/ou/g, 'u'],
+    [/u/g, 'ou'],
+    [/oo/g, 'u'],
+    [/^k/g, 'c'],
+    [/^c/g, 'k'],
+    [/k/g, 'q'],
+    [/q/g, 'k'],
+    [/sh/g, 'ch'],
+    [/ch/g, 'sh'],
+    [/f/g, 'ph'],
+    [/ph/g, 'f'],
+    [/j/g, 'dj'],
+    [/o$/g, 'ou'],
+    [/ou$/g, 'o'],
+    [/a$/g, 'e'],
+    [/e$/g, 'a'],
+  ];
+
+  const queue: string[] = [translitKey, searchKey];
+  for (let qi = 0; qi < queue.length && probes.length < MAX_PREFIX_PROBES; qi++) {
+    const candidate = queue[qi];
+    if (!candidate || candidate.length < 3) continue;
+    for (const [pattern, replacement] of rules) {
+      if (probes.length >= MAX_PREFIX_PROBES) break;
+      pattern.lastIndex = 0;
+      if (!pattern.test(candidate)) continue;
+      pattern.lastIndex = 0;
+      const variant = candidate.replace(pattern, replacement);
+      if (variant !== candidate && !seen.has(variant)) {
+        pushUnique(probes, seen, variant, MAX_PREFIX_PROBES);
+        queue.push(variant);
+        if (variant.length >= 5 && /[aeo]$/.test(variant)) {
+          pushUnique(probes, seen, variant.slice(0, -1), MAX_PREFIX_PROBES);
+        }
+      }
+    }
+  }
+
+  // Handle single unstressed vowel interchange on short single words (e.g. "sergho" <-> "sarghou")
+  if (translitKey.length >= 4 && !translitKey.includes(' ') && /^[a-z]+$/.test(translitKey)) {
+    const vowelSwap = (word: string, from: string, to: string) => {
+      const idx = word.indexOf(from);
+      if (idx > 0 && idx < word.length - 1) {
+        const swapped = `${word.slice(0, idx)}${to}${word.slice(idx + 1)}`;
+        pushUnique(probes, seen, swapped, MAX_PREFIX_PROBES);
+        if (swapped.endsWith('o')) {
+          pushUnique(probes, seen, `${swapped.slice(0, -1)}ou`, MAX_PREFIX_PROBES);
+        } else if (swapped.endsWith('u')) {
+          pushUnique(probes, seen, `${swapped}o`, MAX_PREFIX_PROBES);
+          pushUnique(probes, seen, `${swapped.slice(0, -1)}o`, MAX_PREFIX_PROBES);
+          pushUnique(probes, seen, `${swapped.slice(0, -1)}ou`, MAX_PREFIX_PROBES);
+        }
+      }
+    };
+    vowelSwap(translitKey, 'e', 'a');
+    vowelSwap(translitKey, 'a', 'e');
+  }
+
+  return probes;
+}
+
+function buildTranslitExactProbes(translitKey: string): string[] {
+  const probes: string[] = [];
+  const seen = new Set<string>();
+  pushUnique(probes, seen, translitKey, 12);
+
+  if (translitKey.length >= 4) {
+    const altC = translitKey.replace(/^k/, 'c');
+    const altK = translitKey.replace(/^c/, 'k');
+    const altU = translitKey.replace(/o/g, 'u');
+    const altO = translitKey.replace(/u/g, 'o');
+    pushUnique(probes, seen, altC, 12);
+    pushUnique(probes, seen, altK, 12);
+    pushUnique(probes, seen, altU, 12);
+    pushUnique(probes, seen, altO, 12);
+    for (const base of [translitKey, altU, altO]) {
+      if (base.length >= 4 && base.endsWith('e')) {
+        pushUnique(probes, seen, base.slice(0, -1), 12);
+      } else if (base.length >= 4 && !base.endsWith('e')) {
+        pushUnique(probes, seen, `${base}e`, 12);
+      }
+      if (base.includes('a')) pushUnique(probes, seen, base.replace('a', 'e'), 12);
+      if (base.includes('e')) pushUnique(probes, seen, base.replace('e', 'a'), 12);
+    }
+  }
+
+  return probes;
+}
+
+function buildArabicPrefixProbes(searchKey: string, arabicArticleStrippedKey: string | null): string[] {
+  const probes: string[] = [];
+  const seen = new Set<string>();
+  pushUnique(probes, seen, searchKey, 8);
+  if (arabicArticleStrippedKey) {
+    pushUnique(probes, seen, arabicArticleStrippedKey, 8);
+  }
+  const words = searchKey.split(' ').filter(Boolean);
+  if (words.length > 0 && !words[0].startsWith('\u0627\u0644') && words[0].length >= 2) {
+    const withArticle = [`\u0627\u0644${words[0]}`, ...words.slice(1)].join(' ');
+    pushUnique(probes, seen, withArticle, 8);
+  }
+  return probes;
+}
+
+function compileSearchQuery(params: EncyclopediaSearchParams): CompiledSearchQuery {
+  const lang: EncyclopediaSearchLanguage = params.lang ?? 'all';
+  const rawQuery = params.q.trim();
+  const queryLangHint: TaxonomyLanguageTag = lang === 'all' ? 'und' : lang;
+  const queryNorm = normalizeMultilingualName(rawQuery, queryLangHint);
+  const querySci = normalizeScientificName(rawQuery);
+  const queryTranslit = toTranslitKey(rawQuery);
+  const queryPhonetic = toPhoneticKey(rawQuery);
+
+  return {
+    rawQuery,
+    lang,
+    category: params.category,
+    queryNorm,
+    querySci,
+    queryTranslit,
+    queryPhonetic,
+  };
+}
+
+/**
+ * Builds an indexed SQL query strictly targeting published taxonomy_candidate_names
+ * via idx_tcn_normalized_name, idx_tcn_search_key, and idx_tcn_translit_key.
+ * PENDING_REVIEW, APPROVED, REJECTED, DUPLICATE, and WITHDRAWN candidates are NEVER exposed.
+ */
+export function buildIndexedTaxonomyNameQuery(compiled: CompiledSearchQuery): ParameterizedSqlQuery | null {
+  const { queryNorm, querySci, queryTranslit, lang, category } = compiled;
+  const qSearch = queryNorm.searchKey;
+  if (!qSearch) return null;
+
+  const branches: string[] = [];
+  const params: unknown[] = [];
+
+  const buildBranch = (predicate: string, predicateParams: unknown[]): void => {
+    const filters: string[] = [
+      "tc.status = 'PUBLISHED'",
+      'tc.published_species_id IS NOT NULL',
+      predicate,
+    ];
+    const branchParams: unknown[] = [...predicateParams];
+    if (lang !== 'all') {
+      filters.push('tcn.language_tag = ?');
+      branchParams.push(lang);
+    }
+    if (category) {
+      filters.push('fs.category = ?');
+      branchParams.push(category);
+    }
+    branches.push(
+      `SELECT tc.published_species_id AS species_id
+       FROM taxonomy_candidate_names tcn
+       INNER JOIN taxonomy_candidates tc ON tc.id = tcn.candidate_id
+       INNER JOIN fish_species fs ON fs.id = tc.published_species_id
+       WHERE ${filters.join(' AND ')}`
+    );
+    params.push(...branchParams);
+  };
+
+  if (querySci.isOpenNomenclature) {
+    const genus = querySci.scientificNameKey.split(' ')[0];
+    if (!genus || genus.length < 2) return null;
+    const prefix = `${genus} `;
+    buildBranch(
+      "tcn.name_type = 'SCIENTIFIC_ACCEPTED' AND tcn.search_key >= ? AND tcn.search_key < ?",
+      [prefix, computePrefixUpperBound(prefix)]
+    );
+  } else {
+    // 1. idx_tcn_normalized_name (exact precision match)
+    if (queryNorm.normalizedName) {
+      buildBranch('tcn.normalized_name = ?', [queryNorm.normalizedName]);
+    }
+
+    // 2. idx_tcn_search_key (exact or B-tree range prefix match + Arabic definite article variants)
+    const searchProbes =
+      queryNorm.script === 'ARAB'
+        ? buildArabicPrefixProbes(qSearch, queryNorm.arabicArticleStrippedKey)
+        : Array.from(new Set([qSearch, querySci.scientificNameKey].filter(Boolean)));
+
+    for (const probe of searchProbes) {
+      if (probe.length >= 2) {
+        buildBranch('tcn.search_key >= ? AND tcn.search_key < ?', [
+          probe,
+          computePrefixUpperBound(probe),
+        ]);
+      } else {
+        buildBranch('tcn.search_key = ?', [probe]);
+      }
+    }
+
+    // 3. idx_tcn_translit_key (partial index for Latin/Darija/Arabizi transliteration)
+    if (queryNorm.script !== 'ARAB' && queryTranslit) {
+      if (queryTranslit.length >= 3) {
+        buildBranch('tcn.translit_key IS NOT NULL AND tcn.translit_key >= ? AND tcn.translit_key < ?', [
+          queryTranslit,
+          computePrefixUpperBound(queryTranslit),
+        ]);
+        const exactProbes = buildTranslitExactProbes(queryTranslit);
+        for (const probe of exactProbes) {
+          if (probe === queryTranslit) continue;
+          buildBranch('tcn.translit_key IS NOT NULL AND tcn.translit_key = ?', [probe]);
+        }
+      } else {
+        buildBranch('tcn.translit_key IS NOT NULL AND tcn.translit_key = ?', [queryTranslit]);
+      }
+    }
+  }
+
+  if (branches.length === 0) return null;
+  return {
+    sql: `SELECT DISTINCT species_id FROM (${branches.join('\nUNION\n')})`,
+    params,
+  };
+}
+
+/**
+ * Builds an indexed SQL query against fish_species using COLLATE NOCASE B-tree indexes:
+ * idx_fish_species_scientific_name_nocase, idx_fish_species_common_name_nocase,
+ * and idx_fish_species_moroccan_name_nocase.
+ */
+export function buildIndexedFishSpeciesQuery(compiled: CompiledSearchQuery): ParameterizedSqlQuery | null {
+  const { rawQuery, queryNorm, querySci, queryTranslit, lang, category } = compiled;
+  const qSearch = queryNorm.searchKey;
+  if (!qSearch) return null;
+
+  const branches: string[] = [];
+  const params: unknown[] = [];
+
+  const buildBranch = (predicate: string, predicateParams: unknown[]): void => {
+    const filters: string[] = [predicate];
+    const branchParams: unknown[] = [...predicateParams];
+    if (category) {
+      filters.push('category = ?');
+      branchParams.push(category);
+    }
+    branches.push(`SELECT id AS species_id FROM fish_species WHERE ${filters.join(' AND ')}`);
+    params.push(...branchParams);
+  };
+
+  if (querySci.isOpenNomenclature) {
+    if (lang !== 'all' && lang !== 'la-x-taxon') return null;
+    const genus = querySci.scientificNameKey.split(' ')[0];
+    if (!genus || genus.length < 2) return null;
+    const prefix = `${genus} `;
+    buildBranch(
+      'scientific_name COLLATE NOCASE >= ? AND scientific_name COLLATE NOCASE < ?',
+      [prefix, computePrefixUpperBound(prefix)]
+    );
+  } else {
+    const rawLower = rawQuery.toLowerCase();
+
+    // Scientific name index
+    if (lang === 'all' || lang === 'la-x-taxon') {
+      const sciProbes = Array.from(new Set([querySci.scientificNameKey, qSearch].filter(Boolean)));
+      for (const probe of sciProbes) {
+        if (probe.length >= 2) {
+          buildBranch(
+            'scientific_name COLLATE NOCASE >= ? AND scientific_name COLLATE NOCASE < ?',
+            [probe, computePrefixUpperBound(probe)]
+          );
+        } else {
+          buildBranch('scientific_name COLLATE NOCASE = ?', [probe]);
+        }
+      }
+    }
+
+    // English common name index
+    if (lang === 'all' || lang === 'en') {
+      const commonProbes = Array.from(
+        new Set(
+          [
+            rawLower,
+            qSearch,
+            qSearch.includes(' ') ? qSearch.replace(/ /g, '-') : '',
+          ].filter(Boolean)
+        )
+      );
+      for (const probe of commonProbes) {
+        if (probe.length >= 2) {
+          buildBranch(
+            'common_name COLLATE NOCASE >= ? AND common_name COLLATE NOCASE < ?',
+            [probe, computePrefixUpperBound(probe)]
+          );
+        } else {
+          buildBranch('common_name COLLATE NOCASE = ?', [probe]);
+        }
+      }
+    }
+
+    // Moroccan / Darija / French catalog name index (partial index WHERE moroccan_name IS NOT NULL)
+    if (lang === 'all' || lang === 'ary-Latn' || lang === 'ary-Arab' || lang === 'fr') {
+      const moroccanProbes =
+        queryNorm.script === 'ARAB'
+          ? buildArabicPrefixProbes(qSearch, queryNorm.arabicArticleStrippedKey)
+          : buildLatinTranslitPrefixProbes(rawLower, qSearch, queryTranslit);
+
+      for (const probe of moroccanProbes) {
+        if (probe.length >= 2) {
+          buildBranch(
+            'moroccan_name IS NOT NULL AND moroccan_name COLLATE NOCASE >= ? AND moroccan_name COLLATE NOCASE < ?',
+            [probe, computePrefixUpperBound(probe)]
+          );
+        } else {
+          buildBranch('moroccan_name IS NOT NULL AND moroccan_name COLLATE NOCASE = ?', [probe]);
+        }
+      }
+    }
+  }
+
+  if (branches.length === 0) return null;
+  return {
+    sql: `SELECT DISTINCT species_id FROM (${branches.join('\nUNION\n')})`,
+    params,
+  };
+}
+
+/**
+ * Secondary SQL-filtered query for non-prefix token/alias matches inside legacy fish_species
+ * text columns (e.g. "Loubina (Loup de mer)", "Meagre / Corvina", "European Seabass").
+ * Filtering happens strictly inside SQLite before any row enters memory.
+ */
+export function buildFilteredFishSpeciesTokenQuery(
+  compiled: CompiledSearchQuery,
+  excludeSpeciesIds: readonly string[] = []
+): ParameterizedSqlQuery | null {
+  const { queryNorm, querySci, queryTranslit, lang, category } = compiled;
+  const qSearch = queryNorm.searchKey;
+  if (querySci.isOpenNomenclature || qSearch.length < 3) return null;
+
+  const columns: string[] = [];
+  if (lang === 'all' || lang === 'la-x-taxon') columns.push('scientific_name');
+  if (lang === 'all' || lang === 'en') columns.push('common_name');
+  if (lang === 'all' || lang === 'ary-Latn' || lang === 'ary-Arab' || lang === 'fr') {
+    columns.push('moroccan_name');
+  }
+  if (columns.length === 0) return null;
+
+  const tokens = qSearch.split(' ').filter((t) => t.length >= 2);
+  if (tokens.length === 0) return null;
+
+  const colClauses: string[] = [];
+  const params: unknown[] = [];
+
+  for (const col of columns) {
+    const tokenConds = tokens.map((tok) => {
+      const variants =
+        col === 'moroccan_name' && queryNorm.script !== 'ARAB' && tok.length >= 4
+          ? buildLatinTranslitPrefixProbes(tok, tok, toTranslitKey(tok)).slice(0, 8)
+          : [tok];
+      if (variants.length === 1) {
+        params.push(`%${escapeLikePattern(variants[0])}%`);
+        return `${col} LIKE ? ESCAPE '\\'`;
+      }
+      const orParts = variants.map((v) => {
+        params.push(`%${escapeLikePattern(v)}%`);
+        return `${col} LIKE ? ESCAPE '\\'`;
+      });
+      return `(${orParts.join(' OR ')})`;
+    });
+    const nullGuard = col === 'moroccan_name' ? 'moroccan_name IS NOT NULL AND ' : '';
+    colClauses.push(`(${nullGuard}${tokenConds.join(' AND ')})`);
+  }
+
+  // Handle single-word translit query matching an alias inside moroccan_name (e.g. "kourbina" in "Sar (Courbine)")
+  if (
+    (lang === 'all' || lang === 'ary-Latn' || lang === 'fr') &&
+    queryNorm.script !== 'ARAB' &&
+    tokens.length === 1 &&
+    queryTranslit.length >= 4 &&
+    queryTranslit !== tokens[0]
+  ) {
+    const extraVariants = buildLatinTranslitPrefixProbes(queryTranslit, queryTranslit, queryTranslit).slice(0, 4);
+    for (const v of extraVariants) {
+      params.push(`%${escapeLikePattern(v)}%`);
+      colClauses.push(`(moroccan_name IS NOT NULL AND moroccan_name LIKE ? ESCAPE '\\')`);
+    }
+  }
+
+  const whereParts: string[] = [`(${colClauses.join(' OR ')})`];
+  if (category) {
+    whereParts.push('category = ?');
+    params.push(category);
+  }
+  if (excludeSpeciesIds.length > 0 && excludeSpeciesIds.length <= SQL_NOT_IN_MAX) {
+    const placeholders = excludeSpeciesIds.map(() => '?').join(', ');
+    whereParts.push(`id NOT IN (${placeholders})`);
+    params.push(...excludeSpeciesIds);
+  }
+
+  return {
+    sql: `SELECT id AS species_id FROM fish_species WHERE ${whereParts.join(' AND ')}`,
+    params,
+  };
+}
+
+/**
+ * Secondary SQL-filtered query for non-prefix token matches inside published taxonomy_candidate_names
+ * (e.g. searching "قاروص" against "القاروص الاوروبي" or "seabass" against a multi-word vernacular name).
+ * Filtering happens strictly inside SQLite with PUBLISHED visibility enforced.
+ */
+export function buildFilteredTaxonomyTokenQuery(
+  compiled: CompiledSearchQuery,
+  excludeSpeciesIds: readonly string[] = []
+): ParameterizedSqlQuery | null {
+  const { queryNorm, querySci, lang, category } = compiled;
+  const qSearch = queryNorm.searchKey;
+  if (querySci.isOpenNomenclature || qSearch.length < 3) return null;
+
+  const baseTokens = (queryNorm.arabicArticleStrippedKey ?? qSearch)
+    .split(' ')
+    .filter((t) => t.length >= 2);
+  if (baseTokens.length === 0) return null;
+
+  const params: unknown[] = [];
+  const tokenConds = baseTokens.map((tok) => {
+    params.push(`%${escapeLikePattern(tok)}%`);
+    return `tcn.search_key LIKE ? ESCAPE '\\'`;
+  });
+
+  const filters: string[] = [
+    "tc.status = 'PUBLISHED'",
+    'tc.published_species_id IS NOT NULL',
+    ...tokenConds,
+  ];
+  if (lang !== 'all') {
+    filters.push('tcn.language_tag = ?');
+    params.push(lang);
+  }
+  if (category) {
+    filters.push('fs.category = ?');
+    params.push(category);
+  }
+  if (excludeSpeciesIds.length > 0 && excludeSpeciesIds.length <= SQL_NOT_IN_MAX) {
+    const placeholders = excludeSpeciesIds.map(() => '?').join(', ');
+    filters.push(`tc.published_species_id NOT IN (${placeholders})`);
+    params.push(...excludeSpeciesIds);
+  }
+
+  return {
+    sql: `SELECT DISTINCT tc.published_species_id AS species_id
+          FROM taxonomy_candidate_names tcn
+          INNER JOIN taxonomy_candidates tc ON tc.id = tcn.candidate_id
+          INNER JOIN fish_species fs ON fs.id = tc.published_species_id
+          WHERE ${filters.join(' AND ')}`,
+    params,
+  };
+}
+
+export function buildHydrateSpeciesByIdsQuery(speciesIds: readonly string[]): ParameterizedSqlQuery {
+  const placeholders = speciesIds.map(() => '?').join(', ');
+  return {
+    sql: `SELECT * FROM fish_species WHERE id IN (${placeholders}) ORDER BY common_name ASC, id ASC`,
+    params: [...speciesIds],
+  };
+}
+
+export function buildHydratePublishedNamesBySpeciesIdsQuery(
+  speciesIds: readonly string[]
+): ParameterizedSqlQuery {
+  const placeholders = speciesIds.map(() => '?').join(', ');
+  return {
+    sql: `SELECT
+            tc.published_species_id AS species_id,
+            tcn.name_type,
+            tcn.language_tag,
+            tcn.raw_name,
+            tcn.normalized_name,
+            tcn.search_key,
+            tcn.translit_key
+          FROM taxonomy_candidates tc
+          INNER JOIN taxonomy_candidate_names tcn ON tcn.candidate_id = tc.id
+          WHERE tc.status = 'PUBLISHED'
+            AND tc.published_species_id IN (${placeholders})
+          ORDER BY tc.published_species_id ASC, tcn.is_preferred DESC, tcn.id ASC`,
+    params: [...speciesIds],
+  };
+}
+
+function hydrateSpeciesByIds(db: DatabaseType, speciesIds: readonly string[]): FishSpeciesRow[] {
+  const rows: FishSpeciesRow[] = [];
+  for (let i = 0; i < speciesIds.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = speciesIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const q = buildHydrateSpeciesByIdsQuery(chunk);
+    const part = db.prepare(q.sql).all(...q.params) as FishSpeciesRow[];
+    rows.push(...part);
+  }
+  return rows;
+}
+
+function hydratePublishedNamesBySpeciesIds(
+  db: DatabaseType,
+  speciesIds: readonly string[]
+): Map<string, PublishedTaxonomyNameRow[]> {
+  const bySpecies = new Map<string, PublishedTaxonomyNameRow[]>();
+  for (let i = 0; i < speciesIds.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = speciesIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const q = buildHydratePublishedNamesBySpeciesIdsQuery(chunk);
+    const part = db.prepare(q.sql).all(...q.params) as PublishedTaxonomyNameRow[];
+    for (const row of part) {
+      const list = bySpecies.get(row.species_id) ?? [];
+      list.push(row);
+      bySpecies.set(row.species_id, list);
+    }
+  }
+  return bySpecies;
+}
+
+/**
+ * Deterministic, FTS5-free indexed SQL multilingual search over officially published species only.
+ * Phase 1 uses B-tree indexes on taxonomy_candidate_names and fish_species.
+ * Phase 2 executes SQL-filtered token/alias lookups strictly inside SQLite for non-prefix matches.
+ * Phase 3 hydrates ONLY matched species rows by primary key.
  * Never persists raw user queries and never exposes unpublished taxonomy candidates.
  */
 export class LocalEncyclopediaSearchService {
@@ -394,15 +944,9 @@ export class LocalEncyclopediaSearchService {
 
   public search(params: EncyclopediaSearchParams): EncyclopediaSearchResponse {
     const db = this.db ?? getDatabase();
-    const lang: EncyclopediaSearchLanguage = params.lang ?? 'all';
     const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
-
-    const rawQuery = params.q.trim();
-    const queryLangHint: TaxonomyLanguageTag = lang === 'all' ? 'und' : lang;
-    const queryNorm = normalizeMultilingualName(rawQuery, queryLangHint);
-    const querySci = normalizeScientificName(rawQuery);
-    const queryTranslit = toTranslitKey(rawQuery);
-    const queryPhonetic = toPhoneticKey(rawQuery);
+    const compiled = compileSearchQuery(params);
+    const { rawQuery, lang, queryNorm, querySci, queryTranslit, queryPhonetic } = compiled;
 
     if (!queryNorm.searchKey) {
       return {
@@ -415,20 +959,48 @@ export class LocalEncyclopediaSearchService {
       };
     }
 
-    // Fetch published species only from fish_species
-    const speciesSql = params.category
-      ? 'SELECT * FROM fish_species WHERE category = ? ORDER BY common_name ASC, id ASC'
-      : 'SELECT * FROM fish_species ORDER BY common_name ASC, id ASC';
-    const speciesRows = (
-      params.category
-        ? db.prepare(speciesSql).all(params.category)
-        : db.prepare(speciesSql).all()
-    ) as FishSpeciesRow[];
+    const hasTaxonomyTables = Boolean(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'taxonomy_candidate_names'")
+        .get()
+    );
 
-    if (speciesRows.length === 0) {
+    // Phase 1: Indexed SQL candidate species ID selection
+    const candidateSpeciesIds = new Set<string>();
+
+    const tcnIndexQuery = hasTaxonomyTables ? buildIndexedTaxonomyNameQuery(compiled) : null;
+    if (tcnIndexQuery) {
+      const matched = db.prepare(tcnIndexQuery.sql).all(...tcnIndexQuery.params) as Array<{ species_id: string }>;
+      for (const row of matched) candidateSpeciesIds.add(row.species_id);
+    }
+
+    const fsIndexQuery = buildIndexedFishSpeciesQuery(compiled);
+    if (fsIndexQuery) {
+      const matched = db.prepare(fsIndexQuery.sql).all(...fsIndexQuery.params) as Array<{ species_id: string }>;
+      for (const row of matched) candidateSpeciesIds.add(row.species_id);
+    }
+
+    // Phase 2: Secondary SQL-filtered token/alias lookup for non-prefix matches (still filtered in SQL)
+    const alreadyFound = Array.from(candidateSpeciesIds);
+
+    const fsTokenQuery = buildFilteredFishSpeciesTokenQuery(compiled, alreadyFound);
+    if (fsTokenQuery) {
+      const matched = db.prepare(fsTokenQuery.sql).all(...fsTokenQuery.params) as Array<{ species_id: string }>;
+      for (const row of matched) candidateSpeciesIds.add(row.species_id);
+    }
+
+    const tcnTokenQuery = hasTaxonomyTables
+      ? buildFilteredTaxonomyTokenQuery(compiled, Array.from(candidateSpeciesIds))
+      : null;
+    if (tcnTokenQuery) {
+      const matched = db.prepare(tcnTokenQuery.sql).all(...tcnTokenQuery.params) as Array<{ species_id: string }>;
+      for (const row of matched) candidateSpeciesIds.add(row.species_id);
+    }
+
+    if (candidateSpeciesIds.size === 0) {
       return {
         query: rawQuery,
-        normalizedQuery: queryNorm.searchKey,
+        normalizedQuery: querySci.isOpenNomenclature ? querySci.scientificNameKey : queryNorm.searchKey,
         searchBackend: 'indexed_sql',
         count: 0,
         ambiguous: false,
@@ -436,41 +1008,12 @@ export class LocalEncyclopediaSearchService {
       };
     }
 
-    // Fetch ONLY names linked to explicitly PUBLISHED taxonomy candidates.
-    // PENDING_REVIEW, APPROVED, REJECTED, DUPLICATE, and WITHDRAWN candidates are NEVER exposed.
-    const publishedNamesBySpecies = new Map<string, PublishedTaxonomyNameRow[]>();
-    const hasTaxonomyTables = Boolean(
-      db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'taxonomy_candidate_names'")
-        .get()
-    );
-
-    if (hasTaxonomyTables) {
-      const nameRows = db
-        .prepare(
-          `SELECT
-             tc.published_species_id AS species_id,
-             tcn.name_type,
-             tcn.language_tag,
-             tcn.raw_name,
-             tcn.normalized_name,
-             tcn.search_key,
-             tcn.translit_key
-           FROM taxonomy_candidate_names tcn
-           INNER JOIN taxonomy_candidates tc ON tc.id = tcn.candidate_id
-           INNER JOIN fish_species fs ON fs.id = tc.published_species_id
-           WHERE tc.status = 'PUBLISHED'
-             AND tc.published_species_id IS NOT NULL
-           ORDER BY tc.published_species_id ASC, tcn.is_preferred DESC, tcn.id ASC`
-        )
-        .all() as PublishedTaxonomyNameRow[];
-
-      for (const row of nameRows) {
-        const list = publishedNamesBySpecies.get(row.species_id) ?? [];
-        list.push(row);
-        publishedNamesBySpecies.set(row.species_id, list);
-      }
-    }
+    // Phase 3: Hydrate ONLY matched candidate species and their PUBLISHED taxonomy names
+    const matchedIds = Array.from(candidateSpeciesIds);
+    const speciesRows = hydrateSpeciesByIds(db, matchedIds);
+    const publishedNamesBySpecies = hasTaxonomyTables
+      ? hydratePublishedNamesBySpeciesIds(db, matchedIds)
+      : new Map<string, PublishedTaxonomyNameRow[]>();
 
     const bestMatches: MatchCandidate[] = [];
 
@@ -549,3 +1092,5 @@ export class LocalEncyclopediaSearchService {
     };
   }
 }
+
+export { compileSearchQuery as __compileSearchQueryForTesting };

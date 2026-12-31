@@ -1849,6 +1849,17 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
       db.prepare('PRAGMA table_info("fish_species")').all() as Array<{ name: string }>
     ).map((c) => c.name);
     expect(fishCols).toEqual(EXPECTED_FISH_SPECIES_COLUMNS);
+
+    const expectedFishIndexes = [
+      'idx_fish_species_scientific_name_nocase',
+      'idx_fish_species_common_name_nocase',
+      'idx_fish_species_moroccan_name_nocase',
+    ];
+    for (const indexName of expectedFishIndexes) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)
+      ).toBeDefined();
+    }
   });
 
   it('upgrades V7 -> V8 additively while preserving fish_species, users, sessions, catches, and idempotency keys', () => {
@@ -1970,15 +1981,34 @@ describe('ENC-02: migration V8 encyclopedia_taxonomy_discovery', () => {
       ).toBeUndefined();
     }
 
+    for (const indexName of [
+      'idx_fish_species_scientific_name_nocase',
+      'idx_fish_species_common_name_nocase',
+      'idx_fish_species_moroccan_name_nocase',
+    ]) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)
+      ).toBeUndefined();
+    }
+
     expect(db.prepare('SELECT * FROM fish_species ORDER BY id').all()).toEqual(speciesBefore);
 
-    // Reapplying V8 succeeds cleanly and re-seeds institutional sources
+    // Reapplying V8 succeeds cleanly, restores fish_species indexes, and re-seeds institutional sources
     const reapplied = runDatabaseMigrations(db);
     expect(reapplied.appliedVersions).toEqual([8]);
     expect(getSchemaVersion(db)).toBe(8);
     expect(
       (db.prepare('SELECT COUNT(*) AS c FROM taxonomy_sources').get() as { c: number }).c
     ).toBe(3);
+    for (const indexName of [
+      'idx_fish_species_scientific_name_nocase',
+      'idx_fish_species_common_name_nocase',
+      'idx_fish_species_moroccan_name_nocase',
+    ]) {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)
+      ).toBeDefined();
+    }
   });
 
   it('enforces CHECK, JSON, SHA-256, UNIQUE, partial UNIQUE, and FK constraints on V8 tables', () => {

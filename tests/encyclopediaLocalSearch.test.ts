@@ -16,6 +16,14 @@ import {
 import { createEncyclopediaRouter } from '../src/routes/encyclopediaRoutes';
 import { errorHandler } from '../src/middlewares/errorHandler';
 import { normalizeMultilingualName, normalizeScientificName } from '../src/services/encyclopedia/nameNormalization';
+import {
+  LocalEncyclopediaSearchService,
+  __compileSearchQueryForTesting,
+  buildHydratePublishedNamesBySpeciesIdsQuery,
+  buildHydrateSpeciesByIdsQuery,
+  buildIndexedFishSpeciesQuery,
+  buildIndexedTaxonomyNameQuery,
+} from '../src/services/encyclopedia/localSearchService';
 
 const TS = '2026-12-31T11:00:00.000Z';
 
@@ -389,5 +397,263 @@ describe('Encyclopedia Local Multilingual Search API (ENC-02)', () => {
     const knotMissing = await request(app).get('/api/v1/encyclopedia/knots/nope');
     expect(knotMissing.status).toBe(404);
     expect(knotMissing.body).toEqual({ error: 'Knot not found' });
+  });
+});
+
+function seedBulkDecoyCatalog(db: DatabaseType, count: number): void {
+  const repo = new TaxonomyRepository(db);
+  const insertSpecies = db.prepare(
+    `INSERT INTO fish_species (
+      id, common_name, scientific_name, moroccan_name, category, preferred_bait,
+      optimal_tide, optimal_water_temp_min, optimal_water_temp_max, optimal_wind_max_kmh,
+      description, min_legal_size_cm
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  for (let i = 0; i < count; i++) {
+    const id = `decoy-sp-${i}`;
+    insertSpecies.run(
+      id,
+      `Decoy Reef Fish ${i}`,
+      `Decoyus specimen${i}`,
+      `Deko${i}`,
+      i % 2 === 0 ? 'rock' : 'beach',
+      '["Sardine"]',
+      'Rising',
+      15,
+      22,
+      25,
+      'Decoy published row for indexed SQL query plan verification.',
+      20
+    );
+
+    const candidate = repo.createCandidate({
+      id: `decoy-tc-${i}`,
+      status: 'PUBLISHED',
+      canonicalScientificName: `Decoyus specimen${i}`,
+      scientificNameKey: `decoyus specimen${i}`,
+      publishedSpeciesId: id,
+      publishedAtUtc: TS,
+      createdAtUtc: TS,
+      updatedAtUtc: TS,
+    });
+
+    const norm = normalizeMultilingualName(`Deko${i}`, 'ary-Latn');
+    repo.addCandidateName({
+      candidateId: candidate.id,
+      nameType: 'VERNACULAR',
+      languageTag: 'ary-Latn',
+      script: 'LATN',
+      rawName: norm.rawName,
+      normalizedName: norm.normalizedName,
+      searchKey: norm.searchKey,
+      translitKey: norm.translitKey,
+      provenanceOrigin: 'EDITORIAL_CURATED',
+      createdAtUtc: TS,
+    });
+  }
+
+  // Add a published candidate exercising Arabizi + Darija variants (sergho / 7addad / 9arous)
+  const extraPub = repo.createCandidate({
+    id: 'tc-pub-bream-variants',
+    status: 'PUBLISHED',
+    canonicalScientificName: 'Diplodus sargus',
+    scientificNameKey: 'diplodus sargus',
+    publishedSpeciesId: 'white-seabream',
+    publishedAtUtc: TS,
+    createdAtUtc: TS,
+    updatedAtUtc: TS,
+  });
+  for (const variant of ['Sarghou', 'Sergho', '9arous', '7out']) {
+    const norm = normalizeMultilingualName(variant, 'ary-Latn');
+    repo.addCandidateName({
+      candidateId: extraPub.id,
+      nameType: 'VERNACULAR',
+      languageTag: 'ary-Latn',
+      script: 'LATN',
+      rawName: norm.rawName,
+      normalizedName: norm.normalizedName,
+      searchKey: norm.searchKey,
+      translitKey: norm.translitKey,
+      provenanceOrigin: 'EDITORIAL_CURATED',
+      createdAtUtc: TS,
+    });
+  }
+}
+
+function explainDetails(db: DatabaseType, sql: string, params: unknown[]): string[] {
+  const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+  return rows.map((r) => r.detail);
+}
+
+describe('ENC-02-R1: Indexed SQL local search verification', () => {
+  let db: DatabaseType;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    setDatabaseForTesting(db);
+    seedPublishedTaxonomyNames(db);
+    seedBulkDecoyCatalog(db, 150);
+    db.exec('ANALYZE');
+  });
+
+  afterEach(() => {
+    closeDatabase();
+  });
+
+  it('uses idx_tcn_normalized_name, idx_tcn_search_key, and idx_tcn_translit_key in EXPLAIN QUERY PLAN', () => {
+    const latinCompiled = __compileSearchQueryForTesting({ q: 'sergho', lang: 'ary-Latn' });
+    const tcnQuery = buildIndexedTaxonomyNameQuery(latinCompiled);
+    expect(tcnQuery).not.toBeNull();
+    const tcnPlan = explainDetails(db, tcnQuery!.sql, tcnQuery!.params).join('\n');
+
+    expect(tcnPlan).toContain('idx_tcn_normalized_name');
+    expect(tcnPlan).toContain('idx_tcn_search_key');
+    expect(tcnPlan).toContain('idx_tcn_translit_key');
+    expect(tcnPlan).not.toMatch(/\bSCAN (?:tcn|taxonomy_candidate_names)\b/);
+    expect(tcnPlan).not.toMatch(/\bSCAN (?:fs|fish_species)\b/);
+
+    // Arabic query uses idx_tcn_normalized_name and idx_tcn_search_key
+    const arCompiled = __compileSearchQueryForTesting({ q: 'القاروص', lang: 'ar' });
+    const arQuery = buildIndexedTaxonomyNameQuery(arCompiled);
+    expect(arQuery).not.toBeNull();
+    const arPlan = explainDetails(db, arQuery!.sql, arQuery!.params).join('\n');
+
+    expect(arPlan).toContain('idx_tcn_normalized_name');
+    expect(arPlan).toContain('idx_tcn_search_key');
+    expect(arPlan).not.toMatch(/\bSCAN (?:tcn|taxonomy_candidate_names)\b/);
+
+    // Open nomenclature query uses idx_tcn_search_key without full table scan
+    const openCompiled = __compileSearchQueryForTesting({ q: 'Diplodus sp.' });
+    const openTcn = buildIndexedTaxonomyNameQuery(openCompiled);
+    expect(openTcn).not.toBeNull();
+    const openTcnPlan = explainDetails(db, openTcn!.sql, openTcn!.params).join('\n');
+    expect(openTcnPlan).toContain('idx_tcn_search_key');
+    expect(openTcnPlan).not.toMatch(/\bSCAN (?:tcn|taxonomy_candidate_names)\b/);
+  });
+
+  it('uses fish_species COLLATE NOCASE indexes and PK hydration indexes in EXPLAIN QUERY PLAN', () => {
+    const compiled = __compileSearchQueryForTesting({ q: 'loubina' });
+    const fsQuery = buildIndexedFishSpeciesQuery(compiled);
+    expect(fsQuery).not.toBeNull();
+    const fsPlan = explainDetails(db, fsQuery!.sql, fsQuery!.params).join('\n');
+
+    expect(fsPlan).toContain('idx_fish_species_scientific_name_nocase');
+    expect(fsPlan).toContain('idx_fish_species_common_name_nocase');
+    expect(fsPlan).toContain('idx_fish_species_moroccan_name_nocase');
+    expect(fsPlan).not.toMatch(/\bSCAN fish_species\b/);
+
+    // Hydration queries strictly use primary key / unique published index lookups
+    const hydrateFs = buildHydrateSpeciesByIdsQuery(['sea-bass', 'white-seabream']);
+    const hydrateFsPlan = explainDetails(db, hydrateFs.sql, hydrateFs.params).join('\n');
+    expect(hydrateFsPlan).toContain('sqlite_autoindex_fish_species_1');
+    expect(hydrateFsPlan).not.toMatch(/\bSCAN fish_species\b/);
+
+    const hydrateNames = buildHydratePublishedNamesBySpeciesIdsQuery(['sea-bass', 'white-seabream']);
+    const hydrateNamesPlan = explainDetails(db, hydrateNames.sql, hydrateNames.params).join('\n');
+    expect(hydrateNamesPlan).toContain('uq_taxonomy_candidates_active_published_species');
+    expect(hydrateNamesPlan).toContain('idx_tcn_candidate');
+    expect(hydrateNamesPlan).not.toMatch(/\bSCAN (?:tcn|taxonomy_candidate_names)\b/);
+  });
+
+  it('filters candidates in SQL before loading rows into memory (never executes full-table loads)', () => {
+    const recorded: Array<{ sql: string; rowsReturned: number }> = [];
+    const originalPrepare = db.prepare.bind(db);
+
+    const spyingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const stmt = originalPrepare(sql);
+            return new Proxy(stmt, {
+              get(sTarget, sProp) {
+                if (sProp === 'all') {
+                  return (...args: unknown[]) => {
+                    const rows = sTarget.all(...args) as unknown[];
+                    recorded.push({ sql, rowsReturned: rows.length });
+                    return rows;
+                  };
+                }
+                const value = Reflect.get(sTarget, sProp, sTarget);
+                return typeof value === 'function' ? value.bind(sTarget) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as DatabaseType;
+
+    const service = new LocalEncyclopediaSearchService(spyingDb);
+
+    // 1. Indexed exact match loads only 1 fish_species row out of 156 total rows
+    recorded.length = 0;
+    const loubina = service.search({ q: 'loubina' });
+    expect(loubina.searchBackend).toBe('indexed_sql');
+    expect(loubina.count).toBe(1);
+    expect(loubina.results[0].species.id).toBe('sea-bass');
+
+    for (const entry of recorded) {
+      expect(entry.sql).not.toMatch(/SELECT \* FROM fish_species\s+(?:WHERE category = \?\s+)?ORDER BY/i);
+      expect(entry.rowsReturned).toBeLessThanOrEqual(5);
+    }
+    const hydratedSpeciesCalls = recorded.filter((r) => r.sql.includes('SELECT * FROM fish_species WHERE id IN'));
+    expect(hydratedSpeciesCalls).toHaveLength(1);
+    expect(hydratedSpeciesCalls[0].rowsReturned).toBe(1);
+
+    // 2. Unpublished candidate token returns 0 rows and never calls hydration
+    recorded.length = 0;
+    const pending = service.search({ q: 'PendingFishToken' });
+    expect(pending.count).toBe(0);
+    expect(recorded.every((r) => r.rowsReturned === 0)).toBe(true);
+    expect(recorded.some((r) => r.sql.includes('SELECT * FROM fish_species WHERE id IN'))).toBe(false);
+
+    // 3. Alias/token partial match ("corvina") filters inside SQL and loads only 1 species row
+    recorded.length = 0;
+    const corvina = service.search({ q: 'corvina' });
+    expect(corvina.count).toBe(1);
+    expect(corvina.results[0].species.id).toBe('meagre');
+    const corvinaHydrate = recorded.filter((r) => r.sql.includes('SELECT * FROM fish_species WHERE id IN'));
+    expect(corvinaHydrate).toHaveLength(1);
+    expect(corvinaHydrate[0].rowsReturned).toBe(1);
+
+    // 4. Transliteration query ("lubina") filters inside SQL and loads only 1 species row
+    recorded.length = 0;
+    const lubina = service.search({ q: 'lubina' });
+    expect(lubina.count).toBe(1);
+    expect(lubina.results[0].species.id).toBe('sea-bass');
+    expect(lubina.results[0].match.kind).toBe('TRANSLITERATION');
+    const lubinaHydrate = recorded.filter((r) => r.sql.includes('SELECT * FROM fish_species WHERE id IN'));
+    expect(lubinaHydrate).toHaveLength(1);
+    expect(lubinaHydrate[0].rowsReturned).toBe(1);
+  });
+
+  it('preserves multilingual, Arabizi, phonetic, alias, token-partial, and Arabic article-less recall at scale', () => {
+    const service = new LocalEncyclopediaSearchService(db);
+
+    expect(service.search({ q: 'sarrghou' }).results.map((r) => r.species.id)).toContain('white-seabream');
+    expect(service.search({ q: 'sarrghou' }).results.find((r) => r.species.id === 'white-seabream')?.match.kind).toBe('TRANSLITERATION');
+    expect(service.search({ q: 'sergho' }).results.map((r) => r.species.id)).toContain('white-seabream');
+    expect(service.search({ q: 'kourbine' }).results[0].species.id).toBe('meagre');
+    expect(service.search({ q: '9arous' }).results.map((r) => r.species.id)).toContain('white-seabream');
+    expect(service.search({ q: '7out' }).results.map((r) => r.species.id)).toContain('white-seabream');
+    expect(service.search({ q: 'seabass' }).results[0].species.id).toBe('sea-bass');
+    expect(service.search({ q: 'haddad' }).results[0].species.id).toBe('two-banded-bream');
+    expect(service.search({ q: 'قاروص', lang: 'ar' }).results[0].species.id).toBe('sea-bass');
+    expect(service.search({ q: 'Morone labrax' }).results[0].match.kind).toBe('EXACT_SYNONYM');
+    expect(service.search({ q: 'Diplodus sp.' }).ambiguous).toBe(true);
+    expect(service.search({ q: 'Diplodus sp.' }).results.map((r) => r.species.id)).toEqual([
+      'two-banded-bream',
+      'white-seabream',
+    ]);
+    expect(service.search({ q: 'Deko42' }).count).toBe(1);
+    expect(service.search({ q: 'Deko42' }).results[0].species.id).toBe('decoy-sp-42');
+
+    // Unpublished statuses remain completely hidden across the 150+ row catalog
+    for (const secret of ['PendingFishToken', 'ApprovedFishToken', 'RejectedFishToken', 'DuplicateFishToken', 'WithdrawnFishToken']) {
+      expect(service.search({ q: secret }).count).toBe(0);
+    }
   });
 });
