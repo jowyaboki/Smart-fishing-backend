@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { Resolver as DnsResolver } from 'dns/promises';
 import { EventEmitter } from 'events';
 import type { IncomingMessage } from 'http';
 import type https from 'https';
@@ -481,6 +482,298 @@ describe('WormsProvider security & resilience (offline, pinned HTTPS)', () => {
       expect(res.errorCode).toBe('REDIRECT_BLOCKED');
       expect(destroyed).toBe(true);
       expect(mock.capturedOptions).toHaveLength(1);
+    });
+  });
+
+  describe('DNS timeout, abort cancellation, and cleanup guarantees', () => {
+    it('guarantees TIMEOUT when DNS never resolves and never opens an HTTPS connection', async () => {
+      enableSource('worms');
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: () => new Promise(() => {
+          // Intentionally never settles and ignores AbortSignal
+        }),
+        timeoutMs: 45,
+        minIntervalMs: 0,
+      });
+
+      const started = Date.now();
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+      });
+      const elapsed = Date.now() - started;
+
+      expect(res.status).toBe('TIMEOUT');
+      expect(res.errorCode).toBe('TIMEOUT');
+      expect(mock.capturedOptions).toHaveLength(0);
+      expect(elapsed).toBeLessThan(1000);
+      expect(provider.getPassiveCircuitMetrics().totalFailures).toBe(1);
+    });
+
+    it('times out when DNS resolves after timeoutMs and never opens HTTPS even after late resolution', async () => {
+      enableSource('worms');
+      let lateDnsResolved = false;
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: () =>
+          new Promise((resolve) => {
+            setTimeout(() => {
+              lateDnsResolved = true;
+              resolve([{ address: PUBLIC_IP, family: 4 }]);
+            }, 120);
+          }),
+        timeoutMs: 35,
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+      });
+
+      expect(res.status).toBe('TIMEOUT');
+      expect(res.errorCode).toBe('TIMEOUT');
+      expect(mock.capturedOptions).toHaveLength(0);
+
+      // Wait until the delayed DNS promise finishes and confirm no background HTTPS connection opens
+      await new Promise((r) => setTimeout(r, 140));
+      expect(lateDnsResolved).toBe(true);
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('shares a single global timeout budget across DNS resolution and HTTPS request', async () => {
+      enableSource('worms');
+      const mock = createMockHttpsRequest(() => ({
+        delayMs: 45,
+        body: SAMPLE_APHIA_RECORD,
+      }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: async () => {
+          await new Promise((r) => setTimeout(r, 45));
+          return [{ address: PUBLIC_IP, family: 4 }];
+        },
+        timeoutMs: 65,
+        minIntervalMs: 0,
+        fetchVernaculars: false,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+      });
+
+      expect(res.status).toBe('TIMEOUT');
+      expect(res.errorCode).toBe('TIMEOUT');
+      expect(mock.capturedOptions).toHaveLength(1);
+    });
+
+    it('aborts in-flight DNS on explicit caller cancellation, returns ABORTED (never TIMEOUT), opens no HTTPS, and does not trip circuit breaker', async () => {
+      enableSource('worms');
+      const callerController = new AbortController();
+      let receivedSignal: AbortSignal | undefined;
+      let dnsAbortListenerTriggered = false;
+      let lateDnsResolved = false;
+
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: (_hostname, signal) => {
+          receivedSignal = signal;
+          return new Promise((resolve) => {
+            const onAbort = () => {
+              dnsAbortListenerTriggered = true;
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              lateDnsResolved = true;
+              resolve([{ address: PUBLIC_IP, family: 4 }]);
+            }, 150);
+          });
+        },
+        timeoutMs: 500,
+        minIntervalMs: 0,
+      });
+
+      const lookupPromise = provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+        signal: callerController.signal,
+      });
+
+      // Trigger abort while DNS is still in flight
+      await new Promise((r) => setTimeout(r, 20));
+      callerController.abort();
+
+      const res = await lookupPromise;
+      expect(res.status).toBe('ERROR');
+      expect(res.errorCode).toBe('ABORTED');
+      expect(receivedSignal?.aborted).toBe(true);
+      expect(dnsAbortListenerTriggered).toBe(true);
+      expect(mock.capturedOptions).toHaveLength(0);
+      expect(provider.getPassiveCircuitMetrics().totalFailures).toBe(0);
+
+      // Wait for late DNS settlement and confirm still no HTTPS connection opened
+      await new Promise((r) => setTimeout(r, 170));
+      expect(lateDnsResolved).toBe(true);
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('returns ABORTED immediately without calling DNS or HTTPS when signal is already aborted', async () => {
+      enableSource('worms');
+      const callerController = new AbortController();
+      callerController.abort();
+
+      const dnsLookupFn = vi.fn(async () => [{ address: PUBLIC_IP, family: 4 }]);
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn,
+        timeoutMs: 500,
+        minIntervalMs: 0,
+      });
+
+      const res = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+        signal: callerController.signal,
+      });
+
+      expect(res.status).toBe('ERROR');
+      expect(res.errorCode).toBe('ABORTED');
+      expect(dnsLookupFn).not.toHaveBeenCalled();
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('cancels the default dns/promises Resolver on timeout and caller abort', async () => {
+      enableSource('worms');
+      const resolve4Spy = vi
+        .spyOn(DnsResolver.prototype, 'resolve4')
+        .mockImplementation(() => new Promise(() => {}));
+      const resolve6Spy = vi
+        .spyOn(DnsResolver.prototype, 'resolve6')
+        .mockImplementation(() => new Promise(() => {}));
+      const cancelSpy = vi
+        .spyOn(DnsResolver.prototype, 'cancel')
+        .mockImplementation(() => {});
+
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        timeoutMs: 40,
+        minIntervalMs: 0,
+      });
+
+      // 1) Timeout path calls resolver.cancel()
+      const timeoutRes = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+      });
+      expect(timeoutRes.status).toBe('TIMEOUT');
+      expect(timeoutRes.errorCode).toBe('TIMEOUT');
+      expect(resolve4Spy).toHaveBeenCalledTimes(1);
+      expect(resolve6Spy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(mock.capturedOptions).toHaveLength(0);
+
+      // 2) Caller abort path calls resolver.cancel() and returns ABORTED
+      const abortController = new AbortController();
+      const abortPromise = provider.lookup({
+        query: '126976',
+        queryType: 'external_id',
+        limit: 1,
+        signal: abortController.signal,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      abortController.abort();
+
+      const abortRes = await abortPromise;
+      expect(abortRes.status).toBe('ERROR');
+      expect(abortRes.errorCode).toBe('ABORTED');
+      expect(cancelSpy).toHaveBeenCalledTimes(2);
+      expect(mock.capturedOptions).toHaveLength(0);
+    });
+
+    it('cleans up timeout timers and abort listeners, and releases the concurrency gate after DNS timeout or abort', async () => {
+      enableSource('worms');
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+      let shouldHangDns = true;
+      let dnsAttempt = 0;
+
+      const mock = createMockHttpsRequest(() => ({ body: SAMPLE_APHIA_RECORD }));
+      const provider = new WormsProvider({
+        httpRequestFn: mock.httpRequestFn,
+        dnsLookupFn: () => {
+          dnsAttempt++;
+          if (shouldHangDns) {
+            return new Promise(() => {});
+          }
+          return Promise.resolve([{ address: PUBLIC_IP, family: 4 }]);
+        },
+        timeoutMs: 40,
+        maxConcurrent: 1,
+        minIntervalMs: 0,
+        fetchVernaculars: false,
+      });
+
+      // 1) DNS timeout with listener spy
+      const timeoutController = new AbortController();
+      const addSpy1 = vi.spyOn(timeoutController.signal, 'addEventListener');
+      const removeSpy1 = vi.spyOn(timeoutController.signal, 'removeEventListener');
+
+      const rTimeout = await provider.lookup({
+        query: '126975',
+        queryType: 'external_id',
+        limit: 1,
+        signal: timeoutController.signal,
+      });
+      expect(rTimeout.status).toBe('TIMEOUT');
+      expect(addSpy1).toHaveBeenCalled();
+      expect(removeSpy1.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+
+      // 2) DNS abort with listener spy
+      const abortController = new AbortController();
+      const removeSpy2 = vi.spyOn(abortController.signal, 'removeEventListener');
+      const clearsBeforeAbort = clearTimeoutSpy.mock.calls.length;
+
+      const rAbortPromise = provider.lookup({
+        query: '126976',
+        queryType: 'external_id',
+        limit: 1,
+        signal: abortController.signal,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      abortController.abort();
+
+      const rAbort = await rAbortPromise;
+      expect(rAbort.status).toBe('ERROR');
+      expect(rAbort.errorCode).toBe('ABORTED');
+      expect(removeSpy2.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeAbort);
+
+      // 3) Gate (maxConcurrent: 1) MUST be free for subsequent healthy request
+      shouldHangDns = false;
+      const rOk = await provider.lookup({
+        query: '126977',
+        queryType: 'external_id',
+        limit: 1,
+      });
+      expect(rOk.status).toBe('OK');
+      expect(dnsAttempt).toBe(3);
+      expect(mock.capturedOptions).toHaveLength(1);
+      expect(mock.capturedOptions[0].host).toBe(PUBLIC_IP);
+      expect(mock.capturedOptions[0].servername).toBe(WORMS_ALLOWED_HOST);
+      expect(mock.capturedOptions[0].rejectUnauthorized).toBe(true);
     });
   });
 

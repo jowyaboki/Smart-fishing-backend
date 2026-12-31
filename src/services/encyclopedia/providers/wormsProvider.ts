@@ -1,4 +1,4 @@
-import { lookup as dnsLookup } from 'dns/promises';
+import { Resolver as DnsResolver } from 'dns/promises';
 import type { IncomingMessage } from 'http';
 import https from 'https';
 import { isIP } from 'net';
@@ -718,8 +718,117 @@ function parseValidatedJsonText(rawText: string): unknown {
   }
 }
 
+function raceWithAbortSignal<T>(
+  work: () => Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new ProviderAbortError());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(signal.reason ?? new ProviderAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    let promise: Promise<T>;
+    try {
+      promise = work();
+    } catch (err) {
+      signal.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+      return;
+    }
+
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+async function defaultCancellableDnsLookup(
+  hostname: string,
+  signal?: AbortSignal
+): Promise<Array<{ address: string; family: number }>> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new ProviderAbortError();
+  }
+
+  const resolver = new DnsResolver({ tries: 1 });
+  let cancelled = false;
+  const onAbort = () => {
+    cancelled = true;
+    resolver.cancel();
+  };
+
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const [v4Result, v6Result] = await Promise.allSettled([
+      resolver.resolve4(hostname),
+      resolver.resolve6(hostname),
+    ]);
+
+    if (cancelled || signal?.aborted) {
+      throw signal?.reason ?? new ProviderAbortError();
+    }
+
+    const addresses: Array<{ address: string; family: number }> = [];
+    if (v4Result.status === 'fulfilled') {
+      for (const address of v4Result.value) {
+        addresses.push({ address, family: 4 });
+      }
+    }
+    if (v6Result.status === 'fulfilled') {
+      for (const address of v6Result.value) {
+        addresses.push({ address, family: 6 });
+      }
+    }
+
+    if (addresses.length > 0) {
+      return addresses;
+    }
+
+    const firstError =
+      v4Result.status === 'rejected'
+        ? v4Result.reason
+        : v6Result.status === 'rejected'
+          ? v6Result.reason
+          : new ProviderSecurityError(
+              'DNS_RESOLUTION_EMPTY',
+              'DNS resolution returned no addresses'
+            );
+    throw firstError;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export type DnsLookupFn = (
-  hostname: string
+  hostname: string,
+  signal?: AbortSignal
 ) => Promise<Array<{ address: string; family: number }>>;
 
 export interface WormsProviderOptions {
@@ -762,12 +871,7 @@ export class WormsProvider implements TaxonomyProvider {
     this.httpRequestFn =
       options.httpRequestFn ??
       ((reqOptions, cb) => https.request(reqOptions, cb));
-    this.dnsLookupFn =
-      options.dnsLookupFn ??
-      (async (hostname: string) => {
-        const results = await dnsLookup(hostname, { all: true, verbatim: true });
-        return Array.isArray(results) ? results : [results];
-      });
+    this.dnsLookupFn = options.dnsLookupFn ?? defaultCancellableDnsLookup;
     this.timeoutMs = options.timeoutMs ?? config.wormsTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? config.wormsMaxResponseBytes;
     this.cacheTtlSeconds = options.cacheTtlSeconds ?? config.wormsCacheTtlSeconds;
@@ -1139,39 +1243,62 @@ export class WormsProvider implements TaxonomyProvider {
 
     return this.circuitBreaker.execute(() =>
       this.gate.run(async () => {
-        const pinnedAddress = await this.resolveAndValidatePinnedAddress(url.hostname);
+        if (callerSignal?.aborted) {
+          throw new ProviderAbortError();
+        }
 
         const controller = new AbortController();
-        let timedOut = false;
+        let abortCause: 'timeout' | 'caller' | null = null;
+
         const timeoutTimer = setTimeout(() => {
-          timedOut = true;
+          if (abortCause !== null) return;
+          abortCause = 'timeout';
           controller.abort(new ProviderTimeoutError(this.timeoutMs));
         }, this.timeoutMs);
 
         const onCallerAbort = () => {
+          if (abortCause !== null) return;
+          abortCause = 'caller';
+          clearTimeout(timeoutTimer);
           controller.abort(new ProviderAbortError());
         };
 
-        if (callerSignal?.aborted) {
-          clearTimeout(timeoutTimer);
-          throw new ProviderAbortError();
-        }
         callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
 
         try {
+          const pinnedAddress = await this.resolveAndValidatePinnedAddress(
+            url.hostname,
+            controller.signal
+          );
+
+          if (abortCause === 'caller' || callerSignal?.aborted) {
+            throw new ProviderAbortError();
+          }
+          if (abortCause === 'timeout' || controller.signal.aborted) {
+            throw controller.signal.reason instanceof ProviderAbortError
+              ? controller.signal.reason
+              : new ProviderTimeoutError(this.timeoutMs);
+          }
+
           return await this.executePinnedHttpsRequest(url, pinnedAddress, controller.signal);
         } catch (err) {
-          if (timedOut) {
+          if (abortCause === 'caller') {
+            throw new ProviderAbortError();
+          }
+          if (abortCause === 'timeout') {
             throw new ProviderTimeoutError(this.timeoutMs);
           }
           if (callerSignal?.aborted || err instanceof ProviderAbortError) {
             throw new ProviderAbortError();
           }
+          if (err instanceof ProviderTimeoutError) {
+            throw err;
+          }
           if (err instanceof Error && err.name === 'TimeoutError') {
             throw new ProviderTimeoutError(this.timeoutMs);
           }
           if (err instanceof Error && err.name === 'AbortError') {
-            throw new ProviderTimeoutError(this.timeoutMs);
+            throw new ProviderAbortError();
           }
           throw err;
         } finally {
@@ -1389,7 +1516,10 @@ export class WormsProvider implements TaxonomyProvider {
     });
   }
 
-  private async resolveAndValidatePinnedAddress(hostname: string): Promise<PinnedAddress> {
+  private async resolveAndValidatePinnedAddress(
+    hostname: string,
+    signal: AbortSignal
+  ): Promise<PinnedAddress> {
     if (hostname.toLowerCase() !== WORMS_ALLOWED_HOST) {
       throw new ProviderSecurityError('FORBIDDEN_HOST', 'Host is not in the WoRMS allowlist');
     }
@@ -1401,7 +1531,10 @@ export class WormsProvider implements TaxonomyProvider {
       return { address: hostname.trim(), family: version };
     }
 
-    const addresses = await this.dnsLookupFn(hostname);
+    const addresses = await raceWithAbortSignal(
+      () => this.dnsLookupFn(hostname, signal),
+      signal
+    );
     if (!Array.isArray(addresses) || addresses.length === 0) {
       throw new ProviderSecurityError('DNS_RESOLUTION_EMPTY', 'DNS resolution returned no addresses');
     }
