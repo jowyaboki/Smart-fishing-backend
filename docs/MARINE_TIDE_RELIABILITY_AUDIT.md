@@ -3,7 +3,7 @@
 **Ticket :** `MARINE-TIDES-01` (correctif documentaire `MARINE-TIDES-01-CORR`, Issue GitHub `#40`)  
 **Dépôt :** `jowyaboki/Smart-fishing-backend`  
 **Branche de base :** `main`  
-**Baseline initiale :** `82209d91630735d88d2af67a24075c6403073364` | **Commit audité :** `9dfa4b73ccf588c9ba0391604b812e1be37a4494`  
+**Baseline initiale :** `82209d91630735d88d2af67a24075c6403073364` | **Commit audité :** `c684b8cf54d0a24bf3f6fc0ddaec98e115bed399`  
 **Nature du livrable :** Audit scientifique et spécification technique Backend (lecture seule sur le code applicatif ; aucune modification de code, de schéma SQLite, de constantes ou de configuration).  
 **Statut de validation empirique du moteur :** `EMPIRICAL_VALIDATION_STATUS = 'NOT_VERIFIED'` | `isCalibrationEnabled = false`
 
@@ -141,13 +141,17 @@ Trois défauts mathématiques et algorithmiques sont démontrés dans ce bloc :
    - **Reproduction directe sur le provider pour `casablanca-port` (`33.6, -7.6`) autour du `2026-11-07T00:00:00Z` :**
      Il convient de distinguer rigoureusement les **événements générés sur deux fenêtres journalières distinctes (`tideEvents`)** et l'**état instantané (`currentTide`)** évalué à 1 milliseconde d'intervalle :
      - **A. Comparaison des `tideEvents` générés pour deux requêtes calendaires consécutives :**
-       - Requête `2026-11-06T23:59:59.999Z` (`daysSinceEpoch = 9800`, `dailyLunarLagHours = 9.5628 h`, `firstHighWaterHours = 11.6628 h >= 6.2103 h`, `t0 = 5.4525 h`) $\implies$ le 4e événement généré (`tideEvents[3]`, qui déborde après minuit UTC) est **`2026-11-07T00:05:00.240Z` (`type: 'High'`, `heightMeters: 3.38`)**.
-       - Requête `2026-11-07T00:00:00.000Z` (`daysSinceEpoch = 9801`, `dailyLunarLagHours = 10.4028 h`, `firstHighWaterHours = 0.0822 h < 6.2103 h`, `t0 = 0.0822 h` forcé `'Low'`) $\implies$ le 1er événement généré (`tideEvents[0]`) est **`2026-11-07T00:04:55.920Z` (`type: 'Low'`, `heightMeters: 0.60`)**.
-       - Il s'agit de **deux événements discrets issus de deux journées UTC consécutives** (`J` débordant sur `J+1` vs `J+1`), distants de **`4,32 secondes`**, mais avec **polarité inversée (`High` vs `Low`) et un écart de `2,78 m`** (`3.38 m` vs `0.60 m`) dû à la fois au bug d'inversion sur `t0` et au saut journalier du facteur vives-eaux.
+       - Requête `2026-11-06T23:59:59.999Z` (`daysSinceEpoch = 9800`, `dailyLunarLagHours = 9.5628 h`, `firstHighWaterHours = 11.6628 h >= 6.2103 h`, `t0 = 5.4525 h`, `springNeapFactor = 0.452494`, `currentAmplitude = 1.2751 m`) $\implies$ `High = 3.38 m`, `Low = 0.82 m` ; le 4e événement généré (`tideEvents[3]`, qui déborde après minuit UTC) est **`2026-11-07T00:05:00.240Z` (`type: 'High'`, `heightMeters: 3.38`)**.
+       - Requête `2026-11-07T00:00:00.000Z` (`daysSinceEpoch = 9801`, `dailyLunarLagHours = 10.4028 h`, `firstHighWaterHours = 0.0822 h < 6.2103 h`, `t0 = 0.0822 h` forcé `'Low'`, `springNeapFactor = 0.662202`, `currentAmplitude = 1.4953 m`) $\implies$ `High = 3.60 m`, `Low = 0.60 m` ; le 1er événement généré (`tideEvents[0]`) est **`2026-11-07T00:04:55.920Z` (`type: 'Low'`, `heightMeters: 0.60`)**.
+       - Ces deux `tideEvents` sont **deux événements discrets issus de deux journées UTC consécutives** (`J` débordant sur `J+1` vs `J+1`), distants de **`4,32 secondes`** mais de **polarités opposées (`High` vs `Low`)**, avec un écart total de **`-2,78 m`** (`0.60 m - 3.38 m`).
+       - **Décomposition causale contrôlée de l'écart de `-2,78 m` :**
+         1. *Effet isolé de l'inversion `High -> Low` (à amplitude maintenue constante sur celle du 6 nov., `currentAmplitude = 1.2751 m`) :* `Low (6 nov.) - High (6 nov.) = 0.82 m - 3.38 m =` **`-2,56 m`** (`92,1 %` de l'écart total).
+         2. *Effet isolé de l'évolution journalière d'amplitude (`springNeapFactor` passant de `0.452494` à `0.662202`, à polarité maintenue constante) :* `High (7 nov.) - High (6 nov.) = 3.60 m - 3.38 m = +0,22 m` et `Low (7 nov.) - Low (6 nov.) = 0.60 m - 0.82 m =` **`-0,22 m`** (`7,9 %` de l'écart total).
+         3. *Identité additive :* `-2.78 m = -2.56 m` (inversion `High -> Low`) `+ (-0.22 m)` (hausse de l'amplitude entre le 6 et le 7 nov.). L'écart de `2,78 m` ne doit donc pas être attribué globalement au facteur vives-eaux.
      - **B. Discontinuité de l'état instantané `currentTide` à la frontière de minuit UTC (`1 ms` d'écart) :**
-       - À `2026-11-06T23:59:59.999Z`, l'exécution du code retourne `currentTide = { type: 'Rising', heightMeters: 3.35 }` (interpolation linéaire vers `tideEvents[3]` = `High 3.38 m`).
-       - À `2026-11-07T00:00:00.000Z` (`1 ms` plus tard), l'exécution du code retourne `currentTide = { type: 'Falling', heightMeters: 0.60 }` (figé sur `tideEvents[0]` = `Low 0.60 m`), puis à `2026-11-07T00:05:00.000Z`, `currentTide = { type: 'Rising', heightMeters: 0.60 }`.
-       - La série instantanée `currentTide(t)` subit donc à `00:00:00.000Z` une **discontinuité réelle de `-2,75 m` et un renversement instantané `Rising -> Falling` en `1 ms`**, et l'inversion `High <-> Low` persiste sur toute la séquence `2026-11-07` $\to$ `2026-11-14` jusqu'à ce que `firstHighWaterHours` repasse au-dessus de `6.2103 h` le `2026-11-15` (`6.8022 h`).
+       - À `2026-11-06T23:59:59.999Z`, l'exécution du code retourne `currentTide = { type: 'Rising', heightMeters: 3.35 }` (interpolation linéaire vers `tideEvents[3]` = `High 3.38 m`, soit `0,03 m` sous le sommet du 6 nov.).
+       - À `2026-11-07T00:00:00.000Z` (`1 ms` plus tard), l'exécution du code retourne `currentTide = { type: 'Falling', heightMeters: 0.60 }` (clamping plat sur `tideEvents[0]` = `Low 0.60 m` du 7 nov.), puis à `2026-11-07T00:05:00.000Z`, `currentTide = { type: 'Rising', heightMeters: 0.60 }`.
+       - La série instantanée `currentTide(t)` subit donc à `00:00:00.000Z` une **discontinuité réelle de `-2,75 m` et un renversement instantané `Rising -> Falling` en `1 ms`** (résultant de l'inversion `High -> Low` de `-2,56 m`, de la variation d'amplitude de `-0,22 m` et du passage d'une valeur interpolée `0,03 m` sous la pleine mer au plateau figé sur la basse mer), et l'inversion `High <-> Low` persiste sur toute la séquence `2026-11-07` $\to$ `2026-11-14` jusqu'au repassage de `firstHighWaterHours` au-dessus de `6.2103 h` le `2026-11-15` (`6.8022 h`).
 
 2. **Dérive systématique de `0.84 h/j` et effet exact de `Math.floor` avec l'époque `18:14:00Z` :** *(conséquence démontrée du code)*
    - Avec la période `12.4206 h` utilisée dans le code (`2 * 12.4206 - 24 = 0.8412 h/j`, ou `0.8412024 h/j` pour $M_2$ à `12.4206012 h`), la constante tronquée `0.84` introduit une erreur systématique de **`-0.0012 h/jour`**, soit environ **`4,4 heures` de dérive cumulée par décennie** (`11,76 heures` cumulées après `daysSinceEpoch = 9800` le `2026-11-06`, correspondant modulo `12.4206 h` à un déphasage résiduel de `~0.66 h`, soit `~40 min` à cette date précise tout en dérivant continuellement à travers tout le cycle).
@@ -344,11 +348,16 @@ Les tickets ci-dessous sont strictement atomiques, non chevauchants, bornés au 
    - **Affirmation soutenue :** Vérifie la structure exacte d'une prédiction harmonique standard, le retard lunaire moyen d'environ `50 min/j`, la durée minimale de `30 jours` pour les cycles principaux et la nécessité d'**1 an** pour observer directement l'ensemble des 37 constituants.
    - **Limites d'accès / vérification :** Document de vulgarisation technique sans référence spécifique aux côtes marocaines ni seuils de RMSE acceptables.
 
-4. **NOAA CO-OPS — *Tidal Analysis and Prediction* (`NOAA Special Publication NOS CO-OPS 3`)**
-   - **Organisme :** U.S. Department of Commerce / NOAA / National Ocean Service / CO-OPS (Silver Spring, MD).
-   - **URL directe :** `https://tidesandcurrents.noaa.gov/publications/Tidal_Analysis_and_Predictions.pdf`
-   - **Édition / Date :** Publication technique `NOS CO-OPS 3`, 378 pages numérotées (le texte extrait des pages liminaires du PDF ne mentionne pas explicitement le nom de l'auteur principal ni l'année d'édition en couverture ; des références internes citent des travaux jusqu'en 2004–2006).
-   - **Sections / Pages pertinentes consultées directement :**
+4. **Bruce B. Parker (NOAA CO-OPS) — *Tidal Analysis and Prediction* (`NOAA Special Publication NOS CO-OPS 3`)**
+   - **Organisme / Auteur :** Bruce B. Parker, U.S. Department of Commerce / National Oceanic and Atmospheric Administration (NOAA) / National Ocean Service (NOS) / Center for Operational Oceanographic Products and Services (CO-OPS), Silver Spring, MD.
+   - **Titre exact et série :** *Tidal Analysis and Prediction* — `NOAA Special Publication NOS CO-OPS 3`.
+   - **Date de publication :** Juillet 2007 (378 pages numérotées).
+   - **URLs institutionnelles et exemplaire consulté :**
+     - Dépôt institutionnel NOAA (fiche) : `https://repository.library.noaa.gov/view/noaa/50576`
+     - PDF du dépôt institutionnel NOAA : `https://repository.library.noaa.gov/view/noaa/50576/noaa_50576_DS1.pdf`
+     - Exemplaire PDF officiel téléchargé et lu directement : `https://tidesandcurrents.noaa.gov/publications/Tidal_Analysis_and_Predictions.pdf`
+   - **Distinction métadonnées vs lecture effective :** L'identification complète de l'auteur (Bruce B. Parker) et de la date de publication (juillet 2007) provient des métadonnées du dépôt institutionnel NOAA (`repository.library.noaa.gov/view/noaa/50576`). Les deux URL `repository.library.noaa.gov` ont renvoyé un code `HTTP 403` lors des requêtes directes depuis l'environnement d'audit ; en revanche, l'intégralité des passages techniques cités ci-dessous a été extraite et vérifiée directement dans le PDF officiel `Tidal_Analysis_and_Predictions.pdf` hébergé sur `tidesandcurrents.noaa.gov` (`HTTP 200`).
+   - **Sections / Pages pertinentes effectivement lues :**
      - Sec. 1 & 2 (pp. 2, 11, 58–60) : distorsions non linéaires en petits fonds ($M_4, MS_4$).
      - Sec. 2.2 (Fig. 2.18, pp. 41–42) : cycle nodal de `18.6 years` et facteurs nodaux.
      - Sec. 2.1.3 (pp. 47–48) : formules d'âge d'inégalité et formules approchées des marnages ($2(M_2+S_2)$, $2(M_2-S_2)$ d'après Doodson & Warburg 1941, p. 95, et Zetler 1959).
@@ -356,7 +365,7 @@ Les tickets ci-dessous sont strictement atomiques, non chevauchants, bornés au 
      - Sec. 9.3.1 (p. 299) : interpolation cosinusoïdale entre extrema.
      - Table A.2 (pp. 339–345) : `M2` = période `12.4206 h`, fréquence `1.9323 cpd`, vitesse angulaire `28.9841042°/h` ; `S2` = `12.0000 h`, `30.0000000°/h`.
    - **Affirmation soutenue :** Vérifie rigoureusement la période et la vitesse angulaire de $M_2$, la nécessité d'environ 1 an (`365–369 j`) pour séparer les paires proches sans inférence, l'insuffisance de `29.53 j` pour $S_2/K_2$ et $K_1/P_1$, le rôle du cycle nodal 18,6 ans et la dépendance vives/mortes-eaux envers $M_2$ et $S_2$.
-   - **Limites d'accès / vérification :** Certaines équations encadrées ou symboles spéciaux de la page 47 (formule d'âge de phase $S_2^\circ - M_2^\circ$) n'ont pas été extraits intégralement par le décodeur texte Ghostscript ; ce manuel ne contient aucune constante ni seuil de validation spécifique au littoral marocain.
+   - **Limites d'accès / vérification :** Les pages `repository.library.noaa.gov` n'ont pas pu être relues directement (`HTTP 403`) ; par ailleurs, dans le PDF `tidesandcurrents.noaa.gov` extrait via Ghostscript, certaines équations encadrées ou symboles spéciaux de la page 47 (formule d'âge de phase $S_2^\circ - M_2^\circ$) n'ont pas été décodés intégralement, et ce manuel ne contient aucune constante ni seuil de validation spécifique au littoral marocain.
 
 5. **IAG / IUGG (Helmut Moritz) — *Geodetic Reference System 1980***
    - **Organisme / Auteur :** International Union of Geodesy and Geophysics (IUGG, Résolution n° 7, XVIIe Assemblée générale, Canberra, décembre 1979) / International Association of Geodesy (IAG) / Helmut Moritz.
