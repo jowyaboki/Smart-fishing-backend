@@ -177,6 +177,27 @@ const envSchema = z
         });
         return z.NEVER;
       }),
+    WORMS_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(4000),
+    WORMS_MAX_RESPONSE_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1024)
+      .max(10 * 1024 * 1024)
+      .default(1_048_576),
+    WORMS_MIN_INTERVAL_MS: z.coerce.number().int().min(0).max(10_000).default(250),
+    WORMS_CACHE_TTL_SECONDS: z.coerce.number().int().min(60).max(31_536_000).default(86_400),
+    ASFIS_MAX_ZIP_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1024)
+      .max(200 * 1024 * 1024)
+      .default(26_214_400),
+    ASFIS_MAX_UNCOMPRESSED_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1024)
+      .max(500 * 1024 * 1024)
+      .default(104_857_600),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
@@ -259,6 +280,12 @@ export type AppConfig = {
   geminiApiKey: string;
   corsOrigin: string;
   trustProxy: boolean | number | string;
+  wormsTimeoutMs: number;
+  wormsMaxResponseBytes: number;
+  wormsMinIntervalMs: number;
+  wormsCacheTtlSeconds: number;
+  asfisMaxZipBytes: number;
+  asfisMaxUncompressedBytes: number;
 };
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
@@ -316,6 +343,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     geminiApiKey: data.GEMINI_API_KEY,
     corsOrigin: finalCors!,
     trustProxy: data.TRUST_PROXY,
+    wormsTimeoutMs: data.WORMS_TIMEOUT_MS,
+    wormsMaxResponseBytes: data.WORMS_MAX_RESPONSE_BYTES,
+    wormsMinIntervalMs: data.WORMS_MIN_INTERVAL_MS,
+    wormsCacheTtlSeconds: data.WORMS_CACHE_TTL_SECONDS,
+    asfisMaxZipBytes: data.ASFIS_MAX_ZIP_BYTES,
+    asfisMaxUncompressedBytes: data.ASFIS_MAX_UNCOMPRESSED_BYTES,
   };
 }
 

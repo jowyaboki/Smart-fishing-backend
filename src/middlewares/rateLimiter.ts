@@ -263,3 +263,42 @@ export const fishingScoreRateLimiter = createFishingScoreRateLimiter();
 export const hydrographicReadRateLimiter = createHydrographicReadRateLimiter();
 export const encyclopediaSearchRateLimiter = createEncyclopediaSearchRateLimiter();
 
+export const ENCYCLOPEDIA_ADMIN_DISCOVERY_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+export const ENCYCLOPEDIA_ADMIN_DISCOVERY_RATE_LIMIT_MAX = 10; // 10 discovery calls per user per minute
+
+export function createEncyclopediaAdminDiscoveryRateLimiter(options?: {
+  windowMs?: number;
+  max?: number;
+  skipInTests?: boolean;
+}): RateLimitRequestHandler {
+  const windowMs = options?.windowMs ?? ENCYCLOPEDIA_ADMIN_DISCOVERY_RATE_LIMIT_WINDOW_MS;
+  const max = options?.max ?? ENCYCLOPEDIA_ADMIN_DISCOVERY_RATE_LIMIT_MAX;
+  const skipInTests = options?.skipInTests ?? false;
+
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false },
+    keyGenerator: (req: AuthenticatedRequest) => {
+      if (req.user?.id && typeof req.user.id === 'string' && req.user.id.trim() !== '') {
+        return `user:${req.user.id}`;
+      }
+      return ipKeyGenerator(req.ip || '127.0.0.1');
+    },
+    message: {
+      error: 'Too many taxonomy discovery requests. Please try again shortly.',
+    },
+    skip: (_req: Request, _res: Response) => {
+      if (skipInTests && process.env.NODE_ENV === 'test') {
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+export const encyclopediaAdminDiscoveryRateLimiter = createEncyclopediaAdminDiscoveryRateLimiter();
+
+

@@ -718,4 +718,294 @@ export class TaxonomyRepository {
       .all(candidateId) as TaxonomyReviewEventRow[];
     return rows.map(mapReviewEventRow);
   }
+
+  // ---------------------------------------------------------------------------
+  // ENC-03 Discovery & Importer helpers (NO publication, NO FishBase activation)
+  // ---------------------------------------------------------------------------
+
+  public updateSourceSyncMetadata(
+    sourceId: string,
+    update: { lastSnapshotVersion: string | null; lastSyncedAtUtc: string }
+  ): TaxonomySource | null {
+    const existing = this.getSourceById(sourceId);
+    if (!existing) {
+      return null;
+    }
+    this.db
+      .prepare(
+        `UPDATE taxonomy_sources
+         SET last_snapshot_version = ?,
+             last_synced_at_utc = ?,
+             updated_at_utc = ?
+         WHERE id = ?`
+      )
+      .run(update.lastSnapshotVersion, update.lastSyncedAtUtc, nowUtcIso(), sourceId);
+    return this.getSourceById(sourceId);
+  }
+
+  public findCandidateByPrimaryExternalId(
+    sourceId: string,
+    externalId: string
+  ): TaxonomyCandidate | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidates
+         WHERE primary_source_id = ? AND primary_external_id = ?
+         ORDER BY created_at_utc ASC, id ASC
+         LIMIT 1`
+      )
+      .get(sourceId, externalId) as TaxonomyCandidateRow | undefined;
+    return row ? mapCandidateRow(row) : null;
+  }
+
+  public findCandidatesByScientificNameKey(scientificNameKey: string): TaxonomyCandidate[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidates
+         WHERE scientific_name_key = ?
+         ORDER BY created_at_utc ASC, id ASC`
+      )
+      .all(scientificNameKey) as TaxonomyCandidateRow[];
+    return rows.map(mapCandidateRow);
+  }
+
+  public findCandidateNamesBySearchKeys(
+    searchKeys: readonly string[],
+    limit: number = 50
+  ): TaxonomyCandidateName[] {
+    const uniqueKeys = [...new Set(searchKeys.filter((k) => k.trim().length > 0))];
+    if (uniqueKeys.length === 0) {
+      return [];
+    }
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const placeholders = uniqueKeys.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidate_names
+         WHERE search_key IN (${placeholders})
+         ORDER BY is_preferred DESC, id ASC
+         LIMIT ?`
+      )
+      .all(...uniqueKeys, safeLimit) as TaxonomyCandidateNameRow[];
+    return rows.map(mapCandidateNameRow);
+  }
+
+  /**
+   * Updates descriptive and scoring metadata ONLY for a PENDING_REVIEW candidate.
+   * Never transitions status and never touches published_species_id.
+   */
+  public refreshPendingCandidateMetadata(
+    candidateId: string,
+    patch: {
+      scientificAuthority?: string | null;
+      taxonomicRank?: string | null;
+      taxonomicStatus?: TaxonomicStatus;
+      acceptedScientificName?: string | null;
+      classification?: TaxonomyClassification | null;
+      environmentFlags?: TaxonomyEnvironmentFlags | null;
+      matchScore: number;
+      matchBreakdown: Record<string, unknown>;
+      hasProviderConflict: boolean;
+      conflictFlags: string[];
+      updatedAtUtc?: string;
+    }
+  ): TaxonomyCandidate | null {
+    const updatedAtUtc = patch.updatedAtUtc ?? nowUtcIso();
+    const result = this.db
+      .prepare(
+        `UPDATE taxonomy_candidates
+         SET scientific_authority = COALESCE(?, scientific_authority),
+             taxonomic_rank = COALESCE(?, taxonomic_rank),
+             taxonomic_status = COALESCE(?, taxonomic_status),
+             accepted_scientific_name = COALESCE(?, accepted_scientific_name),
+             classification_json = COALESCE(?, classification_json),
+             environment_flags_json = COALESCE(?, environment_flags_json),
+             match_score = ?,
+             match_breakdown_json = ?,
+             has_provider_conflict = ?,
+             conflict_flags_json = ?,
+             row_version = row_version + 1,
+             updated_at_utc = ?
+         WHERE id = ? AND status = 'PENDING_REVIEW'`
+      )
+      .run(
+        patch.scientificAuthority ?? null,
+        patch.taxonomicRank ?? null,
+        patch.taxonomicStatus ?? null,
+        patch.acceptedScientificName ?? null,
+        patch.classification ? JSON.stringify(patch.classification) : null,
+        patch.environmentFlags ? JSON.stringify(patch.environmentFlags) : null,
+        Math.max(0, Math.min(100, Math.round(patch.matchScore))),
+        JSON.stringify(patch.matchBreakdown),
+        patch.hasProviderConflict ? 1 : 0,
+        JSON.stringify(patch.conflictFlags),
+        updatedAtUtc,
+        candidateId
+      );
+
+    if (result.changes === 0) {
+      return null;
+    }
+    return this.getCandidateById(candidateId);
+  }
+
+  public ensureCandidateName(input: CreateTaxonomyCandidateNameInput): {
+    name: TaxonomyCandidateName;
+    created: boolean;
+  } {
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_candidate_names
+         WHERE candidate_id = ?
+           AND name_type = ?
+           AND language_tag = ?
+           AND normalized_name = ?
+         LIMIT 1`
+      )
+      .get(
+        input.candidateId,
+        input.nameType,
+        input.languageTag,
+        input.normalizedName
+      ) as TaxonomyCandidateNameRow | undefined;
+
+    if (existing) {
+      return { name: mapCandidateNameRow(existing), created: false };
+    }
+    return { name: this.addCandidateName(input), created: true };
+  }
+
+  public findLatestSourceRecord(
+    sourceId: string,
+    externalId: string
+  ): TaxonomySourceRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE source_id = ? AND external_id = ?
+         ORDER BY fetched_at_utc DESC, id DESC
+         LIMIT 1`
+      )
+      .get(sourceId, externalId) as TaxonomySourceRecordRow | undefined;
+    return row ? mapSourceRecordRow(row) : null;
+  }
+
+  public findSourceRecordsByScientificName(
+    sourceId: string,
+    query: string,
+    limit: number = 25
+  ): TaxonomySourceRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return [];
+    }
+    const escaped = trimmed.replace(/[\\%_]/g, '\\$&');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE source_id = ?
+           AND (
+             external_scientific_name = ? COLLATE NOCASE
+             OR external_scientific_name LIKE ? ESCAPE '\\' COLLATE NOCASE
+           )
+         ORDER BY
+           CASE WHEN external_scientific_name = ? COLLATE NOCASE THEN 0 ELSE 1 END ASC,
+           fetched_at_utc DESC,
+           id ASC
+         LIMIT ?`
+      )
+      .all(sourceId, trimmed, `${escaped}%`, trimmed, safeLimit) as TaxonomySourceRecordRow[];
+    return rows.map(mapSourceRecordRow);
+  }
+
+  public listRecentSourceRecordsBySource(
+    sourceId: string,
+    limit: number = 200
+  ): TaxonomySourceRecord[] {
+    const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE source_id = ?
+         ORDER BY fetched_at_utc DESC, id ASC
+         LIMIT ?`
+      )
+      .all(sourceId, safeLimit) as TaxonomySourceRecordRow[];
+    return rows.map(mapSourceRecordRow);
+  }
+
+  public findSourceRecordByHash(
+    sourceId: string,
+    externalId: string,
+    payloadSha256: string,
+    snapshotVersion: string | null
+  ): TaxonomySourceRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM taxonomy_source_records
+         WHERE source_id = ?
+           AND external_id = ?
+           AND payload_sha256 = ?
+           AND (
+             (snapshot_version IS NULL AND ? IS NULL)
+             OR snapshot_version = ?
+           )
+         LIMIT 1`
+      )
+      .get(
+        sourceId,
+        externalId,
+        payloadSha256,
+        snapshotVersion,
+        snapshotVersion
+      ) as TaxonomySourceRecordRow | undefined;
+    return row ? mapSourceRecordRow(row) : null;
+  }
+
+  public upsertSourceRecordForSnapshot(input: CreateTaxonomySourceRecordInput): {
+    record: TaxonomySourceRecord;
+    created: boolean;
+  } {
+    const existing = this.findSourceRecordByHash(
+      input.sourceId,
+      input.externalId,
+      input.payloadSha256,
+      input.snapshotVersion ?? null
+    );
+    if (existing) {
+      if (input.candidateId && !existing.candidateId) {
+        this.linkSourceRecordToCandidate(existing.id, input.candidateId);
+        return { record: this.getSourceRecordById(existing.id)!, created: false };
+      }
+      return { record: existing, created: false };
+    }
+    return { record: this.recordSourceObservation(input), created: true };
+  }
+
+  public linkSourceRecordToCandidate(recordId: string, candidateId: string): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE taxonomy_source_records
+         SET candidate_id = ?
+         WHERE id = ? AND (candidate_id IS NULL OR candidate_id = ?)`
+      )
+      .run(candidateId, recordId, candidateId);
+    return result.changes > 0;
+  }
+
+  public markSourceRecordStale(recordId: string, isStale: boolean): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE taxonomy_source_records
+         SET is_stale = ?
+         WHERE id = ?`
+      )
+      .run(isStale ? 1 : 0, recordId);
+    return result.changes > 0;
+  }
+
+  public runInTransaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
 }

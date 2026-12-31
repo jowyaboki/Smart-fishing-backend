@@ -11,6 +11,8 @@ import fishingRoutes from './routes/fishingRoutes';
 import journalRoutes from './routes/journalRoutes';
 import aiRoutes from './routes/aiRoutes';
 import encyclopediaRoutes from './routes/encyclopediaRoutes';
+import { createEncyclopediaAdminRouter } from './routes/encyclopediaAdminRoutes';
+import { TaxonomyDiscoveryService } from './services/encyclopedia/taxonomyDiscoveryService';
 import { createHydrographicRouter } from './routes/hydrographicRoutes';
 import { errorHandler } from './middlewares/errorHandler';
 import { requestIdMiddleware } from './middlewares/requestId';
@@ -65,6 +67,7 @@ export interface CreateAppOptions {
   enableMorganInTest?: boolean;
   jobWorker?: HydrographicValidationJobWorker | null;
   operationTracker?: OperationTracker;
+  taxonomyDiscoveryService?: TaxonomyDiscoveryService;
   /**
    * Optional hook invoked after the standard route registrations and before the
    * 404 handler. Integration tests use it to register routes that exercise the
@@ -189,6 +192,12 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use('/api/v1/fishing', fishingRoutes);
   app.use('/api/v1/journal', journalRoutes);
   app.use('/api/v1/ai', aiRoutes);
+  app.use(
+    '/api/v1/encyclopedia/admin',
+    createEncyclopediaAdminRouter({
+      discoveryService: options?.taxonomyDiscoveryService ?? new TaxonomyDiscoveryService(),
+    })
+  );
   app.use('/api/v1/encyclopedia', encyclopediaRoutes);
   app.use('/api/v1/hydrographic', createHydrographicRouter({ jobWorker }));
 
