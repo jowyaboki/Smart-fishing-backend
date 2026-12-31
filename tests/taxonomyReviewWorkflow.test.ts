@@ -1,10 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import request from 'supertest';
 import Database, { Database as DatabaseType } from 'better-sqlite3';
 import express from 'express';
 import { createApp } from '../src/app';
-import { closeDatabase, setDatabaseForTesting } from '../src/data/database';
+import { closeDatabase, getDatabase, setDatabaseForTesting } from '../src/data/database';
 import { TaxonomyRepository } from '../src/data/taxonomyRepository';
+import {
+  ReviewConflictError,
+  TaxonomyReviewService,
+} from '../src/services/encyclopedia/taxonomyReviewService';
 import { metricsService } from '../src/services/observability/metricsService';
 
 const TS = '2026-12-31T10:00:00.000Z';
@@ -990,6 +998,353 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
         .listReviewEventsByCandidate(c.id)
         .filter((e) => e.eventType === 'PUBLISHED');
       expect(publishedEvents).toHaveLength(1);
+    });
+
+    it('applique BEGIN IMMEDIATE à la transaction racine de publish() (création, rejeu et conflit payload)', async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-enc04r2-imm-'));
+      const tempDbPath = path.join(tempDir, 'publish-imm.db');
+      const sqlLog: string[] = [];
+      closeDatabase();
+      const tracedDb = new Database(tempDbPath, {
+        verbose: (message) => {
+          sqlLog.push(String(message).trim());
+        },
+      });
+      tracedDb.pragma('journal_mode = WAL');
+      setDatabaseForTesting(tracedDb);
+
+      try {
+        expect(tracedDb.pragma('journal_mode', { simple: true })).toBe('wal');
+        expect(tracedDb.pragma('busy_timeout', { simple: true })).toBe(5000);
+
+        tracedDb
+          .prepare(
+            "INSERT INTO users (id, email, password_hash, name, role, created_at) VALUES (?, ?, ?, ?, 'ADMIN', ?)"
+          )
+          .run('imm-admin', 'imm-admin@example.com', 'hash', 'Imm Admin', TS);
+
+        const fileRepo = new TaxonomyRepository(tracedDb);
+        const created = seedPendingCandidate(fileRepo, {
+          scientificName: 'Pagrus pagrus test',
+          externalId: '991100',
+        });
+        const approved = fileRepo.transitionCandidateStatusAtomic({
+          candidateId: created.id,
+          fromStatus: 'PENDING_REVIEW',
+          toStatus: 'APPROVED',
+          expectedVersion: 1,
+          eventType: 'APPROVED',
+          actorUserId: 'imm-admin',
+          actorRoleSnapshot: 'ADMIN',
+          decidedAtUtc: TS,
+        });
+        expect(approved).not.toBeNull();
+
+        const reviewService = new TaxonomyReviewService({ repository: fileRepo });
+        const publishInput = {
+          candidateId: created.id,
+          expectedVersion: 2,
+          speciesId: 'imm-root-species-a',
+          fishingProfile: VALID_PROFILE,
+          editorialConfirmation: true,
+          actor: { userId: 'imm-admin', role: 'ADMIN', requestId: 'req-imm-1' },
+          idempotencyKey: 'idem-imm-root-1',
+        };
+
+        // 1. Création initiale : transaction racine BEGIN IMMEDIATE englobant lecture clé + écritures + COMMIT
+        sqlLog.length = 0;
+        const first = reviewService.publish(publishInput);
+        expect(first.status).toBe(201);
+
+        const rootBeginIdx = sqlLog.indexOf('BEGIN IMMEDIATE');
+        const readKeyIdx = sqlLog.findIndex(
+          (s) => s.startsWith('SELECT') && s.includes('FROM idempotency_keys')
+        );
+        const insertSpeciesIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO fish_species'));
+        const updateCandIdx = sqlLog.findIndex((s) => s.includes('UPDATE taxonomy_candidates'));
+        const insertEventIdx = sqlLog.findIndex((s) =>
+          s.includes('INSERT INTO taxonomy_review_events')
+        );
+        const insertKeyIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO idempotency_keys'));
+        const commitIdx = sqlLog.indexOf('COMMIT');
+
+        expect(rootBeginIdx).toBe(0);
+        expect(sqlLog).not.toContain('BEGIN');
+        expect(readKeyIdx).toBeGreaterThan(rootBeginIdx);
+        expect(insertSpeciesIdx).toBeGreaterThan(readKeyIdx);
+        expect(updateCandIdx).toBeGreaterThan(insertSpeciesIdx);
+        expect(insertEventIdx).toBeGreaterThan(updateCandIdx);
+        expect(insertKeyIdx).toBeGreaterThan(insertEventIdx);
+        expect(commitIdx).toBeGreaterThan(insertKeyIdx);
+
+        // 2. Rejeu exact : résolu sous BEGIN IMMEDIATE avant toute écriture de publication
+        sqlLog.length = 0;
+        const replay = reviewService.publish(publishInput);
+        expect(replay.status).toBe(201);
+        expect(replay.body).toEqual(first.body);
+        expect(sqlLog[0]).toBe('BEGIN IMMEDIATE');
+        expect(sqlLog).not.toContain('BEGIN');
+        expect(sqlLog.some((s) => s.includes('INSERT INTO fish_species'))).toBe(false);
+        expect(sqlLog.some((s) => s.includes('INSERT INTO taxonomy_review_events'))).toBe(false);
+
+        // 3. Même clé avec payload différent -> 409 sous BEGIN IMMEDIATE sans nouvelle espèce
+        sqlLog.length = 0;
+        const mismatch = reviewService.publish({
+          ...publishInput,
+          speciesId: 'imm-root-species-b',
+        });
+        expect(mismatch.status).toBe(409);
+        expect(sqlLog[0]).toBe('BEGIN IMMEDIATE');
+        expect(sqlLog).not.toContain('BEGIN');
+        expect(sqlLog.some((s) => s.includes('INSERT INTO fish_species'))).toBe(false);
+
+        // 4. Nouvelle clé après publication -> ReviewConflictError (409), sans clé enregistrée
+        sqlLog.length = 0;
+        expect(() =>
+          reviewService.publish({
+            ...publishInput,
+            speciesId: 'imm-root-species-c',
+            idempotencyKey: 'idem-imm-root-rejected',
+          })
+        ).toThrow(ReviewConflictError);
+        expect(sqlLog[0]).toBe('BEGIN IMMEDIATE');
+        expect(sqlLog).not.toContain('BEGIN');
+        expect(sqlLog.indexOf('ROLLBACK')).toBeGreaterThan(0);
+
+        const rejectedKeyCount = (
+          tracedDb
+            .prepare('SELECT COUNT(*) AS count FROM idempotency_keys WHERE idempotency_key = ?')
+            .get('idem-imm-root-rejected') as { count: number }
+        ).count;
+        expect(rejectedKeyCount).toBe(0);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('sérialise deux publications concurrentes via deux connexions SQLite indépendantes sur le même fichier WAL', async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-enc04r2-wal-'));
+      const tempDbPath = path.join(tempDir, 'concurrent-publish.db');
+
+      closeDatabase();
+      const setupDb = getDatabase(tempDbPath);
+      expect(setupDb.pragma('journal_mode', { simple: true })).toBe('wal');
+      expect(setupDb.pragma('busy_timeout', { simple: true })).toBe(5000);
+
+      setupDb
+        .prepare(
+          "INSERT INTO users (id, email, password_hash, name, role, created_at) VALUES (?, ?, ?, ?, 'ADMIN', ?)"
+        )
+        .run('wal-admin', 'wal-admin@example.com', 'hash', 'WAL Admin', TS);
+
+      const setupRepo = new TaxonomyRepository(setupDb);
+      const created = seedPendingCandidate(setupRepo, {
+        scientificName: 'Umbrina cirrosa test',
+        externalId: '992200',
+      });
+      setupRepo.transitionCandidateStatusAtomic({
+        candidateId: created.id,
+        fromStatus: 'PENDING_REVIEW',
+        toStatus: 'APPROVED',
+        expectedVersion: 1,
+        eventType: 'APPROVED',
+        actorUserId: 'wal-admin',
+        actorRoleSnapshot: 'ADMIN',
+        decidedAtUtc: TS,
+      });
+
+      const speciesCountBefore = (
+        setupDb.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+
+      const workerScript = `
+        import readline from 'readline';
+        import { getDatabase, closeDatabase } from './src/data/database.ts';
+        import { TaxonomyRepository } from './src/data/taxonomyRepository.ts';
+        import { TaxonomyReviewService } from './src/services/encyclopedia/taxonomyReviewService.ts';
+
+        const cfg = JSON.parse(process.argv[1]);
+        const db = getDatabase(cfg.dbPath);
+        const service = new TaxonomyReviewService({ repository: new TaxonomyRepository(db) });
+
+        const rl = readline.createInterface({ input: process.stdin });
+        process.stdout.write('READY\\n');
+
+        rl.once('line', () => {
+          try {
+            const outcome = service.publish({
+              candidateId: cfg.candidateId,
+              expectedVersion: 2,
+              speciesId: cfg.speciesId,
+              fishingProfile: cfg.fishingProfile,
+              editorialConfirmation: true,
+              actor: { userId: 'wal-admin', role: 'ADMIN', requestId: cfg.requestId },
+              idempotencyKey: cfg.idempotencyKey,
+            });
+            process.stdout.write(JSON.stringify({ ok: true, status: outcome.status, speciesId: cfg.speciesId }) + '\\n');
+          } catch (err) {
+            process.stdout.write(JSON.stringify({
+              ok: false,
+              status: err && typeof err.statusCode === 'number' ? err.statusCode : 500,
+              errorName: err && err.name ? err.name : 'Error',
+              errorMessage: err && err.message ? err.message : String(err),
+              speciesId: cfg.speciesId,
+            }) + '\\n');
+          } finally {
+            closeDatabase();
+            rl.close();
+          }
+        });
+      `;
+
+      const spawnWorker = (cfg: {
+        dbPath: string;
+        candidateId: string;
+        speciesId: string;
+        idempotencyKey: string;
+        requestId: string;
+        fishingProfile: typeof VALID_PROFILE;
+      }) => {
+        const child = spawn(
+          process.execPath,
+          ['--import', 'tsx', '--input-type=module', '-e', workerScript, JSON.stringify(cfg)],
+          {
+            cwd: process.cwd(),
+            env: { ...process.env, NODE_ENV: 'test' },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }
+        );
+
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const ready = new Promise<void>((resolve, reject) => {
+          let buf = '';
+          const onData = (chunk: Buffer) => {
+            buf += chunk.toString();
+            if (buf.includes('READY\n')) {
+              child.stdout.off('data', onData);
+              resolve();
+            }
+          };
+          child.stdout.on('data', onData);
+          child.once('error', reject);
+          child.once('exit', (code) => {
+            if (!buf.includes('READY\n')) {
+              reject(new Error(`Worker exited before READY (code ${code}): ${stderr}`));
+            }
+          });
+        });
+
+        const result = new Promise<{
+          ok: boolean;
+          status: number;
+          errorName?: string;
+          errorMessage?: string;
+          speciesId: string;
+        }>((resolve, reject) => {
+          let out = '';
+          child.stdout.on('data', (chunk) => {
+            out += chunk.toString();
+          });
+          child.once('error', reject);
+          child.once('close', (code) => {
+            const lines = out
+              .trim()
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l.startsWith('{'));
+            if (lines.length === 0) {
+              reject(new Error(`Worker produced no JSON result (code ${code}): ${out} ${stderr}`));
+              return;
+            }
+            resolve(JSON.parse(lines[lines.length - 1]));
+          });
+        });
+
+        return { child, ready, result };
+      };
+
+      try {
+        const workerA = spawnWorker({
+          dbPath: tempDbPath,
+          candidateId: created.id,
+          speciesId: 'wal-concurrent-species-a',
+          idempotencyKey: 'idem-wal-concurrent-a',
+          requestId: 'req-wal-a',
+          fishingProfile: VALID_PROFILE,
+        });
+        const workerB = spawnWorker({
+          dbPath: tempDbPath,
+          candidateId: created.id,
+          speciesId: 'wal-concurrent-species-b',
+          idempotencyKey: 'idem-wal-concurrent-b',
+          requestId: 'req-wal-b',
+          fishingProfile: VALID_PROFILE,
+        });
+
+        await Promise.all([workerA.ready, workerB.ready]);
+        workerA.child.stdin.write('GO\n');
+        workerB.child.stdin.write('GO\n');
+        workerA.child.stdin.end();
+        workerB.child.stdin.end();
+
+        const [resA, resB] = await Promise.all([workerA.result, workerB.result]);
+        const sorted = [resA, resB].sort((x, y) => x.status - y.status);
+        const winner = sorted[0];
+        const loser = sorted[1];
+
+        expect(winner.status).toBe(201);
+        expect(loser.status).toBe(409);
+        expect(loser.errorName).toBe('ReviewConflictError');
+
+        const speciesCountAfter = (
+          setupDb.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+        ).count;
+        expect(speciesCountAfter).toBe(speciesCountBefore + 1);
+
+        const winnerSpeciesExists = setupRepo.speciesExistsById(winner.speciesId);
+        const loserSpeciesExists = setupRepo.speciesExistsById(loser.speciesId);
+        expect(winnerSpeciesExists).toBe(true);
+        expect(loserSpeciesExists).toBe(false);
+
+        const publishedEvents = setupRepo
+          .listReviewEventsByCandidate(created.id)
+          .filter((e) => e.eventType === 'PUBLISHED');
+        expect(publishedEvents).toHaveLength(1);
+        expect(publishedEvents[0].publishedSpeciesId).toBe(winner.speciesId);
+
+        const updatedCandidate = setupRepo.getCandidateById(created.id)!;
+        expect(updatedCandidate.status).toBe('PUBLISHED');
+        expect(updatedCandidate.rowVersion).toBe(3);
+        expect(updatedCandidate.publishedSpeciesId).toBe(winner.speciesId);
+
+        const winnerKey = winner.speciesId.endsWith('-a')
+          ? 'idem-wal-concurrent-a'
+          : 'idem-wal-concurrent-b';
+        const loserKey = winnerKey === 'idem-wal-concurrent-a'
+          ? 'idem-wal-concurrent-b'
+          : 'idem-wal-concurrent-a';
+
+        const winnerKeyCount = (
+          setupDb
+            .prepare('SELECT COUNT(*) AS count FROM idempotency_keys WHERE idempotency_key = ?')
+            .get(winnerKey) as { count: number }
+        ).count;
+        const loserKeyCount = (
+          setupDb
+            .prepare('SELECT COUNT(*) AS count FROM idempotency_keys WHERE idempotency_key = ?')
+            .get(loserKey) as { count: number }
+        ).count;
+        expect(winnerKeyCount).toBe(1);
+        expect(loserKeyCount).toBe(0);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
     });
   });
 });

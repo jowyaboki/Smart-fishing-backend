@@ -13,7 +13,7 @@ import {
   TaxonomyWithdrawReasonCode,
 } from '../../domain/taxonomyModels';
 import type { FishSpecies } from '../../domain/models';
-import { runIdempotent } from '../idempotencyService';
+import { IdempotencyTransactionMode, runIdempotent } from '../idempotencyService';
 import { nowUtcIso } from '../../utils/temporal';
 
 export class ReviewNotFoundError extends Error {
@@ -215,7 +215,8 @@ export class TaxonomyReviewService {
     idempotencyKey: string | undefined,
     payload: unknown,
     responseStatus: number,
-    execute: () => T
+    execute: () => T,
+    options?: { transactionMode?: IdempotencyTransactionMode }
   ): ReviewCommandOutcome<T> {
     if (!idempotencyKey) {
       return { status: responseStatus, body: execute() };
@@ -223,6 +224,7 @@ export class TaxonomyReviewService {
 
     const result = runIdempotent(actor.userId, operation, idempotencyKey, payload, execute, {
       responseStatus,
+      transactionMode: options?.transactionMode,
     });
     if (!result) {
       return { status: responseStatus, body: execute() };
@@ -548,7 +550,8 @@ export class TaxonomyReviewService {
             'Publication conflict with an existing species or active published candidate'
           );
         }
-      }
+      },
+      { transactionMode: 'immediate' }
     );
   }
 

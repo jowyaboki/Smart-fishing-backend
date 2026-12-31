@@ -275,4 +275,113 @@ describe('Idempotency service — functional guarantees (P0-04-T1)', () => {
       expect(keyRows.c).toBe(1);
     });
   });
+
+  // ---- K. Mode de transaction racine (deferred vs immediate) ----
+  describe('K. Mode de transaction racine (deferred vs immediate)', () => {
+    it('keeps BEGIN (deferred) by default and uses BEGIN IMMEDIATE only when explicitly requested', () => {
+      const sqlLog: string[] = [];
+      const tracedDb = new Database(':memory:', {
+        verbose: (message) => {
+          sqlLog.push(String(message).trim());
+        },
+      });
+      setDatabaseForTesting(tracedDb);
+
+      try {
+        sqlLog.length = 0;
+        const deferredRes = runIdempotent(
+          'u-mode',
+          'journal.sessions.create',
+          'k-deferred',
+          { title: 'Deferred' },
+          () => ({ id: 'def-1' })
+        );
+        expect(deferredRes?.status).toBe(201);
+        expect(sqlLog).toContain('BEGIN');
+        expect(sqlLog).not.toContain('BEGIN IMMEDIATE');
+
+        sqlLog.length = 0;
+        const immediateRes = runIdempotent(
+          'u-mode',
+          'encyclopedia.candidate.publish',
+          'k-immediate',
+          { speciesId: 'sp-1' },
+          () => {
+            tracedDb
+              .prepare(
+                'INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)'
+              )
+              .run('u-imm-tx', 'imm@example.com', 'hash', 'Imm', '2026-12-31T10:00:00.000Z');
+            return { id: 'sp-1' };
+          },
+          { transactionMode: 'immediate' }
+        );
+        expect(immediateRes?.status).toBe(201);
+
+        const beginIdx = sqlLog.indexOf('BEGIN IMMEDIATE');
+        const selectIdx = sqlLog.findIndex((s) => s.includes('FROM idempotency_keys') && s.startsWith('SELECT'));
+        const insertUserIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO users'));
+        const insertKeyIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO idempotency_keys'));
+        const commitIdx = sqlLog.indexOf('COMMIT');
+
+        expect(beginIdx).toBe(0);
+        expect(sqlLog).not.toContain('BEGIN');
+        expect(selectIdx).toBeGreaterThan(beginIdx);
+        expect(insertUserIdx).toBeGreaterThan(selectIdx);
+        expect(insertKeyIdx).toBeGreaterThan(insertUserIdx);
+        expect(commitIdx).toBeGreaterThan(insertKeyIdx);
+      } finally {
+        tracedDb.close();
+        setDatabaseForTesting(db);
+      }
+    });
+
+    it('rethrows non-unique SQLite errors directly without re-reading or converting to 409', () => {
+      const sqlLog: string[] = [];
+      const tracedDb = new Database(':memory:', {
+        verbose: (message) => {
+          sqlLog.push(String(message).trim());
+        },
+      });
+      setDatabaseForTesting(tracedDb);
+
+      try {
+        // Seed an existing key with same hash to prove a non-unique error does NOT trigger catch replay
+        runIdempotent(
+          'u-err',
+          'op.err',
+          'k-busy',
+          { v: 1 },
+          () => ({ ok: true }),
+          { transactionMode: 'immediate' }
+        );
+
+        sqlLog.length = 0;
+        const busyError = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+        expect(() =>
+          runIdempotent(
+            'u-err',
+            'op.err',
+            'k-other-busy',
+            { v: 2 },
+            () => {
+              throw busyError;
+            },
+            { transactionMode: 'immediate' }
+          )
+        ).toThrow('database is locked');
+
+        // Rollback occurred and no post-catch SELECT re-read was executed
+        const rollbackIdx = sqlLog.indexOf('ROLLBACK');
+        expect(rollbackIdx).toBeGreaterThan(-1);
+        const selectsAfterRollback = sqlLog
+          .slice(rollbackIdx + 1)
+          .filter((s) => s.startsWith('SELECT') && s.includes('idempotency_keys'));
+        expect(selectsAfterRollback).toHaveLength(0);
+      } finally {
+        tracedDb.close();
+        setDatabaseForTesting(db);
+      }
+    });
+  });
 });

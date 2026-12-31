@@ -34,22 +34,54 @@ export interface IdempotentResult {
   body: unknown;
 }
 
+export type IdempotencyTransactionMode = 'deferred' | 'immediate';
+
+export interface IdempotentOptions {
+  responseStatus?: number;
+  transactionMode?: IdempotencyTransactionMode;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const code = (err as { code?: unknown }).code;
+  if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+    return true;
+  }
+  const message = (err as { message?: unknown }).message;
+  return (
+    typeof message === 'string' &&
+    (message.includes('UNIQUE constraint failed') ||
+      message.includes('PRIMARY KEY constraint failed'))
+  );
+}
+
 export function runIdempotent<T>(
   userId: string,
   operation: string,
   key: string | undefined,
   payload: unknown,
   create: () => T,
-  options?: { responseStatus?: number }
+  options?: IdempotentOptions
 ): { idempotent: boolean; status: number; body: unknown } | null {
   if (!key) return null;
   const responseStatus = options?.responseStatus ?? 201;
+  const transactionMode: IdempotencyTransactionMode = options?.transactionMode ?? 'deferred';
   const db = getDatabase();
   const hash = computeRequestHash(payload);
   const now = nowUtcIso();
 
-  // opportunistic cleanup bounded
-  db.prepare('DELETE FROM idempotency_keys WHERE id IN (SELECT id FROM idempotency_keys WHERE expires_at_utc < ? LIMIT ?)').run(now, CLEANUP_LIMIT);
+  const cleanupExpired = () => {
+    db.prepare(
+      'DELETE FROM idempotency_keys WHERE id IN (SELECT id FROM idempotency_keys WHERE expires_at_utc < ? LIMIT ?)'
+    ).run(now, CLEANUP_LIMIT);
+  };
+
+  // Preserve exact default behavior for existing deferred callers
+  if (transactionMode === 'deferred') {
+    cleanupExpired();
+  }
 
   const readExisting = () =>
     db
@@ -57,6 +89,9 @@ export function runIdempotent<T>(
       .get(userId, operation, key) as any;
 
   const txn = db.transaction(() => {
+    if (transactionMode === 'immediate') {
+      cleanupExpired();
+    }
     const existing = readExisting();
     if (existing) {
       if (existing.expires_at_utc <= now) {
@@ -78,19 +113,21 @@ export function runIdempotent<T>(
   });
 
   try {
-    const r: any = txn();
+    const r: any = transactionMode === 'immediate' ? txn.immediate() : txn();
     if (r?.conflict) return { idempotent: true, status: 409, body: { error: 'Idempotency key reused with a different request payload' } };
     if (r?.replay) return { idempotent: true, status: r.status, body: r.body };
     if (r?.created) return { idempotent: true, status: r.status, body: r.body };
     return null;
-  } catch (err: any) {
-    // unique constraint conflict -> re-read
-    const existing = readExisting();
-    if (existing) {
-      if (existing.request_hash !== hash) {
-        return { idempotent: true, status: 409, body: { error: 'Idempotency key reused with a different request payload' } };
+  } catch (err: unknown) {
+    if (isUniqueConstraintError(err)) {
+      // unique constraint conflict -> re-read to distinguish idempotency key collision from other table conflicts
+      const existing = readExisting();
+      if (existing) {
+        if (existing.request_hash !== hash) {
+          return { idempotent: true, status: 409, body: { error: 'Idempotency key reused with a different request payload' } };
+        }
+        return { idempotent: true, status: existing.response_status, body: JSON.parse(existing.response_body) };
       }
-      return { idempotent: true, status: existing.response_status, body: JSON.parse(existing.response_body) };
     }
     throw err;
   }
