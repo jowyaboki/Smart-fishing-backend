@@ -799,20 +799,26 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
       expect((await publish({ ...VALID_PROFILE, unexpectedKey: 'forbidden' })).status).toBe(400);
     });
 
-    it('reproduit la réserve : un candidat retiré puis rouvert et approuvé peut actuellement publier une seconde ligne fish_species sous un autre speciesId', async () => {
+    it('interdit toute republication après retrait (ENC-04-R2), préserve le rejeu idempotent initial et ne crée aucun effet de bord', async () => {
       const c = await seedApprovedCandidate('Lithognathus mormyrus');
+      const speciesCountBefore = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+      const firstPublishPayload = {
+        expectedVersion: 2,
+        speciesId: 'repub-species-a',
+        fishingProfile: VALID_PROFILE,
+        editorialConfirmation: true,
+      };
 
-      // 1. Première publication sous speciesId A
+      // 1. Première publication sous speciesId A avec clé d’idempotence
       const pubA = await request(app)
         .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({
-          expectedVersion: 2,
-          speciesId: 'repub-species-a',
-          fishingProfile: VALID_PROFILE,
-          editorialConfirmation: true,
-        });
+        .set('Idempotency-Key', 'idem-repub-original')
+        .send(firstPublishPayload);
       expect(pubA.status).toBe(201);
+      expect(pubA.body.candidate.publishedSpeciesId).toBe('repub-species-a');
 
       // 2. Retrait PUBLISHED -> WITHDRAWN
       const withdraw = await request(app)
@@ -821,7 +827,7 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
         .send({
           expectedVersion: 3,
           reasonCode: 'EDITORIAL_CORRECTION',
-          note: 'Retrait pour reproduction du scénario de republication.',
+          note: 'Retrait pour vérification de l’invariant ENC-04-R2.',
         });
       expect(withdraw.status).toBe(200);
       expect(withdraw.body.candidate.publishedSpeciesId).toBe('repub-species-a');
@@ -833,7 +839,7 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
         .send({
           expectedVersion: 4,
           reasonCode: 'CORRECTION',
-          note: 'Réouverture post-retrait pour reproduction.',
+          note: 'Réouverture post-retrait pour revue éditoriale.',
         });
       expect(reopen.status).toBe(200);
       expect(reopen.body.candidate.publishedSpeciesId).toBe('repub-species-a');
@@ -845,23 +851,145 @@ describe('ENC-04 Taxonomy Review Workflow, Concurrency, Idempotency & Audit', ()
         .send({ expectedVersion: 5 });
       expect(reapprove.status).toBe(200);
       expect(reapprove.body.candidate.publishedSpeciesId).toBe('repub-species-a');
+      expect(reapprove.body.candidate.rowVersion).toBe(6);
 
-      // 5. Seconde publication sous speciesId B (comportement actuel : autorisé sans blocage)
-      const pubB = await request(app)
+      // 5. Rejeu légitime de la première publication avec sa clé initiale -> HTTP 201 identique
+      const replayOriginal = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-repub-original')
+        .send(firstPublishPayload);
+      expect(replayOriginal.status).toBe(201);
+      expect(replayOriginal.body).toEqual(pubA.body);
+
+      // 6. Seconde publication sous speciesId B sans Idempotency-Key -> HTTP 409
+      const pubBNoKey = await request(app)
         .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
           expectedVersion: 6,
           speciesId: 'repub-species-b',
-          fishingProfile: VALID_PROFILE,
+          fishingProfile: { ...VALID_PROFILE, commonName: 'Nom modifié interdit' },
           editorialConfirmation: true,
         });
-      expect(pubB.status).toBe(201);
-      expect(pubB.body.candidate.publishedSpeciesId).toBe('repub-species-b');
+      expect(pubBNoKey.status).toBe(409);
 
-      // Les deux lignes fish_species coexistent avec le même scientific_name
+      // 7. Seconde publication sous speciesId B avec nouvelle Idempotency-Key -> HTTP 409
+      const pubBNewKey = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-repub-second')
+        .send({
+          expectedVersion: 6,
+          speciesId: 'repub-species-b',
+          fishingProfile: { ...VALID_PROFILE, commonName: 'Nom modifié interdit' },
+          editorialConfirmation: true,
+        });
+      expect(pubBNewKey.status).toBe(409);
+
+      // 8. Tentative de republication sous le même speciesId A sans la clé initiale -> HTTP 409
+      const pubASameId = await request(app)
+        .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          expectedVersion: 6,
+          speciesId: 'repub-species-a',
+          fishingProfile: { ...VALID_PROFILE, commonName: 'Ecrasement interdit' },
+          editorialConfirmation: true,
+        });
+      expect(pubASameId.status).toBe(409);
+
+      // 9. Vérification directe au niveau transactionnel du repository SQLite
+      const directRepoResult = repo.publishCandidateAtomically({
+        candidateId: c.id,
+        expectedVersion: 6,
+        speciesId: 'repub-species-direct',
+        fishingProfile: VALID_PROFILE,
+        actorUserId: adminUserId,
+        actorRoleSnapshot: 'ADMIN',
+      });
+      expect(directRepoResult).toEqual({
+        outcome: 'CONFLICT',
+        reason: 'ALREADY_PUBLISHED',
+      });
+
+      // 10. Aucun effet de bord après les refus
+      const afterCandidate = repo.getCandidateById(c.id)!;
+      expect(afterCandidate.status).toBe('APPROVED');
+      expect(afterCandidate.rowVersion).toBe(6);
+      expect(afterCandidate.publishedSpeciesId).toBe('repub-species-a');
+
       expect(repo.speciesExistsById('repub-species-a')).toBe(true);
-      expect(repo.speciesExistsById('repub-species-b')).toBe(true);
+      expect(repo.speciesExistsById('repub-species-b')).toBe(false);
+      expect(repo.speciesExistsById('repub-species-direct')).toBe(false);
+
+      const speciesRowA = db
+        .prepare('SELECT common_name FROM fish_species WHERE id = ?')
+        .get('repub-species-a') as { common_name: string };
+      expect(speciesRowA.common_name).toBe(VALID_PROFILE.commonName);
+
+      const speciesCountAfter = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+      expect(speciesCountAfter).toBe(speciesCountBefore + 1);
+
+      const publishedEvents = repo
+        .listReviewEventsByCandidate(c.id)
+        .filter((e) => e.eventType === 'PUBLISHED');
+      expect(publishedEvents).toHaveLength(1);
+      expect(publishedEvents[0].publishedSpeciesId).toBe('repub-species-a');
+
+      // La clé refusée ne doit pas être enregistrée dans idempotency_keys
+      const rejectedIdem = db
+        .prepare('SELECT COUNT(*) AS count FROM idempotency_keys WHERE idempotency_key = ?')
+        .get('idem-repub-second') as { count: number };
+      expect(rejectedIdem.count).toBe(0);
+    });
+
+    it('garantit qu’une seule publication réussit lors de deux requêtes concurrentes sur le même candidat', async () => {
+      const c = await seedApprovedCandidate('Dentex macrophthalmus');
+      const speciesCountBefore = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+
+      const [res1, res2] = await Promise.all([
+        request(app)
+          .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .set('Idempotency-Key', 'idem-concurrent-a')
+          .send({
+            expectedVersion: 2,
+            speciesId: 'concurrent-species-a',
+            fishingProfile: VALID_PROFILE,
+            editorialConfirmation: true,
+          }),
+        request(app)
+          .post(`/api/v1/encyclopedia/admin/candidates/${c.id}/publish`)
+          .set('Authorization', `Bearer ${adminToken}`)
+          .set('Idempotency-Key', 'idem-concurrent-b')
+          .send({
+            expectedVersion: 2,
+            speciesId: 'concurrent-species-b',
+            fishingProfile: VALID_PROFILE,
+            editorialConfirmation: true,
+          }),
+      ]);
+
+      expect([res1.status, res2.status].sort((a, b) => a - b)).toEqual([201, 409]);
+
+      const speciesCountAfter = (
+        db.prepare('SELECT COUNT(*) AS count FROM fish_species').get() as { count: number }
+      ).count;
+      expect(speciesCountAfter).toBe(speciesCountBefore + 1);
+
+      const existsA = repo.speciesExistsById('concurrent-species-a');
+      const existsB = repo.speciesExistsById('concurrent-species-b');
+      expect(existsA !== existsB).toBe(true);
+
+      const publishedEvents = repo
+        .listReviewEventsByCandidate(c.id)
+        .filter((e) => e.eventType === 'PUBLISHED');
+      expect(publishedEvents).toHaveLength(1);
     });
   });
 });

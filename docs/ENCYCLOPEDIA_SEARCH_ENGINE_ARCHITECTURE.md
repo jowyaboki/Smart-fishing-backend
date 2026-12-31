@@ -261,7 +261,7 @@ Représente une entité taxonomique candidate soumise à examen humain avant tou
 | `has_provider_conflict` | `INTEGER` | NON | `0` | `CHECK (IN (0, 1))` |
 | `conflict_flags_json` | `TEXT` | NON | `'[]'` | `CHECK (json_valid(...) = 1 AND json_type(...) = 'array')` — codes de conflit inter-sources |
 | `editorial_draft_json` | `TEXT` | OUI | `NULL` | Brouillon éditorial optionnel du profil de pêche (jamais auto-rempli depuis les APIs externes ; voir section 3) |
-| `published_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE SET NULL` — renseigné uniquement lors de `PUBLISHED` (ou conservé en historique si `WITHDRAWN`) |
+| `published_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE SET NULL` — renseigné uniquement lors de la première publication (`PUBLISHED`), conservé définitivement après retrait/réouverture ; empêche toute seconde publication |
 | `duplicate_of_candidate_id` | `TEXT` | OUI | `NULL` | **FK** `taxonomy_candidates(id) ON DELETE RESTRICT` — requis (XOR `duplicate_of_species_id`) si `status = 'DUPLICATE'` |
 | `duplicate_of_species_id` | `TEXT` | OUI | `NULL` | **FK** `fish_species(id) ON DELETE RESTRICT` — requis (XOR `duplicate_of_candidate_id`) si `status = 'DUPLICATE'` |
 | `decision_reason_code` | `TEXT` | OUI | `NULL` | Code motif de la dernière décision (`REJECTED`, `DUPLICATE`, `WITHDRAWN`, etc.) |
@@ -649,6 +649,7 @@ stateDiagram-v2
      - **ne supprime aucune donnée** de journal (`journal`) ni de capture (`catch_records`) ;
      - **ne prétend pas masquer** l'espèce dans les endpoints publics existants (`GET /api/v1/encyclopedia/species` et `GET /api/v1/encyclopedia/species/:id`), lesquels conservent strictement leur comportement d'origine et servent l'intégralité du catalogue officiel.
    - **Retrait effectif de publication publique** : Tout retrait définitif ou masquage public d'une espèce du catalogue officiel constitue une **fonctionnalité distincte** nécessitant une décision métier formalisée, une évolution du schéma de `fish_species` et un **ticket ultérieur dédié**, hors périmètre d'ENC-01.
+   - **Publication unique définitive (`ENC-04-R2`)** : `published_species_id` est conservé définitivement après la première publication. La transition `WITHDRAWN → PENDING_REVIEW` permet une nouvelle revue éditoriale, mais **jamais** une nouvelle publication. Toute tentative de republication d'un candidat possédant déjà un `published_species_id` est refusée atomiquement dans la transaction SQLite avec HTTP `409 Conflict` (sans modifier `fish_species`, `published_species_id`, `row_version` ni créer d'événement `PUBLISHED`). Toute correction ultérieure d'une espèce déjà publiée nécessitera un mécanisme éditorial distinct, explicitement conçu et audité.
 7. **Idempotence** : les transitions d'écriture (`publish`, `approve`, `reject`, `duplicate`, `withdraw`) doivent supporter l'en-tête optionnel `Idempotency-Key` en réutilisant la table `idempotency_keys` existante (migration V7) avec `operation` dédiée (ex. `'encyclopedia.candidate.publish'`).
 
 ---
@@ -844,11 +845,11 @@ stateDiagram-v2
     - `minLegalSizeReference`: `z.string().trim().min(5).max(300).optional()` *(obligatoire si `minLegalSizeCm` est fourni)*
   - `editorialConfirmation`: `z.literal(true)`
   - `note`: `z.string().trim().max(2000).optional()`
-- **Précondition** : `candidate.status === 'APPROVED'` (sinon `409 Conflict`).
-- **Transaction atomique** :
-  1. Vérifier `expectedVersion` et l'absence de `fish_species.id === speciesId`.
+- **Précondition** : `candidate.status === 'APPROVED'` et `candidate.published_species_id IS NULL` (sinon `409 Conflict` ; le rejeu légitime avec la même `Idempotency-Key` initiale retourne toujours `201`).
+- **Transaction atomique (`BEGIN IMMEDIATE`)** :
+  1. Vérifier `expectedVersion`, `status === 'APPROVED'`, `published_species_id IS NULL` (un candidat déjà publié ne peut jamais être republié, même après `WITHDRAWN → PENDING_REVIEW → APPROVED`) et l'absence de `fish_species.id === speciesId`.
   2. Insérer la nouvelle ligne dans `fish_species` (le `scientific_name` provient exclusivement de `candidate.canonical_scientific_name`, non écrasable ici).
-  3. Mettre à jour `taxonomy_candidates` (`status = 'PUBLISHED'`, `published_species_id = speciesId`, `published_at_utc`, `row_version + 1`).
+  3. Mettre à jour `taxonomy_candidates` (`status = 'PUBLISHED'`, `published_species_id = speciesId`, `published_at_utc`, `row_version + 1`) avec condition `WHERE id = ? AND status = 'APPROVED' AND row_version = ? AND published_species_id IS NULL`.
   4. Insérer `PUBLISHED` dans `taxonomy_review_events` (incluant `minLegalSizeReference` dans `metadata_json`).
 - **Réponse `201 Created`** : `{ species, candidate, event }`.
 - **Erreurs** : `400`, `401`, `403`, `404`, `409` (non `APPROVED`, `speciesId` déjà existant, `expectedVersion` périmé), `429`.

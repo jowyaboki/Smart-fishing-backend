@@ -1168,19 +1168,26 @@ export class TaxonomyRepository {
     publishedAtUtc?: string;
   }):
     | { outcome: 'OK'; species: FishSpecies; candidate: TaxonomyCandidate; event: TaxonomyReviewEvent }
-    | { outcome: 'CONFLICT'; reason: 'STATUS_OR_VERSION_MISMATCH' | 'SPECIES_ID_EXISTS' } {
-    return this.runInTransaction(() => {
+    | {
+        outcome: 'CONFLICT';
+        reason: 'STATUS_OR_VERSION_MISMATCH' | 'SPECIES_ID_EXISTS' | 'ALREADY_PUBLISHED';
+      } {
+    const tx = this.db.transaction(() => {
       const candidate = this.getCandidateById(params.candidateId);
       if (
         !candidate ||
         candidate.status !== 'APPROVED' ||
         candidate.rowVersion !== params.expectedVersion
       ) {
-        return { outcome: 'CONFLICT', reason: 'STATUS_OR_VERSION_MISMATCH' as const };
+        return { outcome: 'CONFLICT' as const, reason: 'STATUS_OR_VERSION_MISMATCH' as const };
+      }
+
+      if (candidate.publishedSpeciesId !== null) {
+        return { outcome: 'CONFLICT' as const, reason: 'ALREADY_PUBLISHED' as const };
       }
 
       if (this.speciesExistsById(params.speciesId)) {
-        return { outcome: 'CONFLICT', reason: 'SPECIES_ID_EXISTS' as const };
+        return { outcome: 'CONFLICT' as const, reason: 'SPECIES_ID_EXISTS' as const };
       }
 
       const now = params.publishedAtUtc ?? nowUtcIso();
@@ -1216,7 +1223,7 @@ export class TaxonomyRepository {
           minLegalSizeCm
         );
 
-      // 2. Atomically transition candidate to PUBLISHED with optimistic lock
+      // 2. Atomically transition candidate to PUBLISHED with optimistic lock and single-publish guard
       const updateResult = this.db
         .prepare(
           `UPDATE taxonomy_candidates
@@ -1229,7 +1236,10 @@ export class TaxonomyRepository {
                decided_at_utc = ?,
                row_version = row_version + 1,
                updated_at_utc = ?
-           WHERE id = ? AND status = 'APPROVED' AND row_version = ?`
+           WHERE id = ?
+             AND status = 'APPROVED'
+             AND row_version = ?
+             AND published_species_id IS NULL`
         )
         .run(
           params.speciesId,
@@ -1287,7 +1297,9 @@ export class TaxonomyRepository {
         ...(minLegalSizeCm !== null ? { minLegalSizeCm } : {}),
       };
 
-      return { outcome: 'OK', species, candidate: updatedCandidate, event };
+      return { outcome: 'OK' as const, species, candidate: updatedCandidate, event };
     });
+
+    return tx.immediate();
   }
 }

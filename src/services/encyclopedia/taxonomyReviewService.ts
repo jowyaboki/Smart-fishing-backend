@@ -524,6 +524,11 @@ export class TaxonomyReviewService {
           });
 
           if (outcome.outcome === 'CONFLICT') {
+            if (outcome.reason === 'ALREADY_PUBLISHED') {
+              throw new ReviewConflictError(
+                'Candidate has already been published and cannot be published again'
+              );
+            }
             if (outcome.reason === 'SPECIES_ID_EXISTS') {
               throw new ReviewConflictError(
                 `A public species with id '${input.speciesId}' already exists`
